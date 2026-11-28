@@ -4,7 +4,12 @@
 > [Niecke/infrastructure](https://github.com/Niecke/infrastructure) repository
 > (tracked in #178). This file documents the intent of the rules.
 
-Create these under **Security → WAF → Custom rules** for the `niecke-it.de` zone.
+Create these under **Security → WAF → Custom rules** for the `lumios.at` zone.
+
+The old hosts `lumios.niecke-it.de`, `lumios-app.niecke-it.de` and
+`lumios-api.niecke-it.de` (zone `niecke-it.de`) only answer with a permanent
+redirect to the same path on the new host (`ingress.redirects` in the Helm
+chart), so they need no rules beyond that redirect.
 
 ---
 
@@ -16,7 +21,7 @@ Only allow known routes to reach the backend. Block everything else.
 
 **Expression:**
 ```
-(http.host eq "lumios-api.niecke-it.de" and
+(http.host eq "api.lumios.at" and
 not starts_with(http.request.uri.path, "/api/") and
 not starts_with(http.request.uri.path, "/auth/") and
 not starts_with(http.request.uri.path, "/admin/") and
@@ -41,7 +46,7 @@ static assets, the API proxy, or client-side routes (served via index.html fallb
 
 **Expression:**
 ```
-(http.host eq "lumios-app.niecke-it.de" and
+(http.host eq "app.lumios.at" and
 not starts_with(http.request.uri.path, "/api/") and
 not starts_with(http.request.uri.path, "/assets/") and
 not http.request.uri.path eq "/" and
@@ -65,7 +70,7 @@ Static site with only a few pages.
 
 **Expression:**
 ```
-(http.host eq "lumios.niecke-it.de" and
+(http.host eq "lumios.at" and
 not http.request.uri.path eq "/" and
 not http.request.uri.path eq "/impressum.html" and
 not http.request.uri.path eq "/style.css" and

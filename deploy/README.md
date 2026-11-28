@@ -26,10 +26,10 @@ merge the release-please pull request → tag vX.Y.Z
 Production runs on the k3s node; the staging runs on the private Talos cluster
 (see "Staging (Talos, private)"):
 
-| | Namespace | Hosts (`.niecke-it.de`) | Chart from | Image tag written by |
+| | Namespace | Hosts | Chart from | Image tag written by |
 |---|---|---|---|---|
-| `deploy/flux/staging/` | `lumios-staging` | `lumios-staging`, `lumios-app-staging`, `lumios-api-staging` | `charts/lumios` on `main` | `promote.yml`, every merge. Values and image tags of the staging, included by `staging-talos/`; **not applied on k3s** |
-| `deploy/flux/prod/` | `lumios` | `lumios`, `lumios-app`, `lumios-api` | `oci://ghcr.io/niecke/lumios/charts/lumios`, pinned to the release | `release.yml`, every `vX.Y.Z` tag |
+| `deploy/flux/staging/` | `lumios-staging` | `lumios-staging`, `lumios-app-staging`, `lumios-api-staging` (`.niecke-it.de`) | `charts/lumios` on `main` | `promote.yml`, every merge. Values and image tags of the staging, included by `staging-talos/`; **not applied on k3s** |
+| `deploy/flux/prod/` | `lumios` | `lumios.at`, `app.lumios.at`, `api.lumios.at`; the old `lumios`, `lumios-app`, `lumios-api` (`.niecke-it.de`) and `www.lumios.at` redirect permanently to them (`ingress.redirects`) | `oci://ghcr.io/niecke/lumios/charts/lumios`, pinned to the release | `release.yml`, every `vX.Y.Z` tag |
 | `deploy/flux/staging-talos/` | `lumios-staging` on the Talos cluster | same as `staging/` | `charts/lumios` on `main` | the same as `staging/`, via `promote.yml`; this is the staging |
 
 `deploy/flux/base/` holds the shared GitRepository and the Flux Kustomization.
@@ -398,13 +398,14 @@ has no CORS settings, so apply it with the bucket's access key:
 cat > cors.json <<'EOF2'
 {
   "CORSRules": [{
-    "AllowedOrigins": ["https://lumios-app.niecke-it.de"],
+    "AllowedOrigins": ["https://app.lumios.at", "https://lumios-app.niecke-it.de"],
     "AllowedMethods": ["PUT"],
     "AllowedHeaders": ["Content-Type"],
     "MaxAgeSeconds": 3600
   }]
 }
 EOF2
+# The old origin stays while lumios-app.niecke-it.de still redirects to app.lumios.at.
 # Staging bucket lumios-staging (Talos kubeconfig for any kubectl): use https://lumios-app-staging.niecke-it.de
 aws s3api put-bucket-cors --bucket lumios \
   --endpoint-url https://<region>.your-objectstorage.com \
@@ -416,7 +417,7 @@ preflight (expect `200`/`204` with `access-control-allow-origin` in the answer):
 
 ```bash
 curl -si -X OPTIONS "https://<region>.your-objectstorage.com/lumios/cors-test" \
-  -H "Origin: https://lumios-app.niecke-it.de" \
+  -H "Origin: https://app.lumios.at" \
   -H "Access-Control-Request-Method: PUT" \
   -H "Access-Control-Request-Headers: content-type" | head -20
 ```
