@@ -159,7 +159,7 @@ SENTRY_TRACES_SAMPLE_RATE = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.0"))
 
 # Brevo transactional email
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "")
-MAIL_SENDER_EMAIL = os.getenv("MAIL_SENDER_EMAIL", "lumios@niecke-it.de")
+MAIL_SENDER_EMAIL = os.getenv("MAIL_SENDER_EMAIL", "lumios@lumios.at")
 MAIL_SENDER_NAME = os.getenv("MAIL_SENDER_NAME", "Lumios")
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "")
 # Brevo contact list ID for the waitlist (0 = not configured, only logs)
@@ -181,7 +181,7 @@ TRUSTED_PROXY_COUNT = max(1, int(os.getenv("TRUSTED_PROXY_COUNT", 1)))
 CURRENT_AGB_VERSION = os.getenv("CURRENT_AGB_VERSION", "1.0")
 
 # Origin of the landing page — allowed to make cross-origin requests to /api/v1/public/*
-LANDINGPAGE_URL = os.getenv("LANDINGPAGE_URL", "https://lumios.niecke-it.de")
+LANDINGPAGE_URL = os.getenv("LANDINGPAGE_URL", "https://lumios.at")
 
 # FAIL-FAST: Check required vars
 REQUIRED_VARS = ["POSTGRES_PASSWORD", "SECRET_KEY", "JWT_SECRET"]

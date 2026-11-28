@@ -83,7 +83,7 @@ def _html(body: str) -> str:
         f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
         f"<style>{_BASE_STYLE}</style></head>"
         f"<body><div class='wrap'>{body}"
-        f"<p class='foot'>Lumios · lumios.niecke-it.de</p></div></body></html>"
+        f"<p class='foot'>Lumios · lumios.at</p></div></body></html>"
     )
 
 
