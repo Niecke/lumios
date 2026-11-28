@@ -7,8 +7,8 @@ ARG BUILD_TIMESTAMP=unknown
 ENV GIT_SHA=${GIT_SHA}
 ENV BUILD_TIMESTAMP=${BUILD_TIMESTAMP}
 
-ENV APP_URL=https://lumios-app.niecke-it.de
-ENV BACKEND_URL=https://lumios-api.niecke-it.de
+ENV APP_URL=https://app.lumios.at
+ENV BACKEND_URL=https://api.lumios.at
 
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY src/ /usr/share/nginx/html/
