@@ -100,7 +100,7 @@ backend:
     frontendClientId: ""
     clientSecret: ""
   mail:
-    senderEmail: lumios@niecke-it.de
+    senderEmail: lumios@lumios.at
     senderName: Lumios
     adminEmail: ""
     # 0 disables the waitlist sync.
@@ -200,9 +200,13 @@ ingress:
   enabled: true
   className: traefik
   hosts:
-    landingpage: lumios.niecke-it.de
-    frontend: lumios-app.niecke-it.de
-    backend: lumios-api.niecke-it.de
+    landingpage: lumios.at
+    frontend: app.lumios.at
+    backend: api.lumios.at
+  # Old host -> new host. Each gets its own Ingress, certificate and a
+  # permanent redirectRegex Middleware that keeps path and query.
+  redirects: {}
+  #  lumios.niecke-it.de: lumios.at
   tls:
     enabled: true
     clusterIssuer: letsencrypt
