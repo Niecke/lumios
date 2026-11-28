@@ -262,6 +262,19 @@ jobs:
           [ "$(video_env staging-talos backend PUBLIC_BASE_URL)" = https://lumios-api-staging.niecke-it.de ]
           [ "$(grep -c 'kind: CronJob' "$RUNNER_TEMP/prod.yaml")" -eq 5 ]
 
+          # Production serves on lumios.at; the old niecke-it.de hosts and www
+          # answer with a permanent redirect that keeps path and query. The
+          # staging environments and the chart defaults set no redirects.
+          [ "$(yq -N 'select(.kind == "Ingress") | .spec.rules[].host' "$RUNNER_TEMP/prod.yaml" | sort -u | tr '\n' ' ')" = "api.lumios.at app.lumios.at lumios-api.niecke-it.de lumios-app.niecke-it.de lumios.at lumios.niecke-it.de www.lumios.at " ]
+          [ "$(video_env prod backend PUBLIC_BASE_URL)" = https://api.lumios.at ]
+          [ "$(video_env prod backend FRONTEND_URL)" = https://app.lumios.at ]
+          [ "$(video_env prod backend LANDINGPAGE_URL)" = https://lumios.at ]
+          [ "$(yq -N 'select(.kind == "Middleware" and .spec.redirectRegex.permanent == true) | .metadata.name' "$RUNNER_TEMP/prod.yaml" | wc -l)" -eq 4 ]
+          [ "$(yq -N 'select(.kind == "Middleware" and .spec.redirectRegex.regex == "^https?://lumios-app\\.niecke-it\\.de/(.*)") | .spec.redirectRegex.replacement' "$RUNNER_TEMP/prod.yaml")" = 'https://app.lumios.at/${1}' ]
+          for env in default staging staging-talos; do
+            [ "$(yq -N 'select(.kind == "Middleware" and .spec.redirectRegex != null) | .metadata.name' "$RUNNER_TEMP/$env.yaml" | wc -l)" -eq 0 ]
+          done
+
   # The sha under test. For a pull_request event github.sha is the ephemeral
   # merge commit, which no image should ever be tagged with — promote looks the
   # images up by the PR head sha after the merge.
