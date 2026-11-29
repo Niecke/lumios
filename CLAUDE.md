@@ -2,7 +2,7 @@
 
 Photo library platform for professional photographers. Photographers upload libraries and share them with customers via unique links. Customers view watermarked previews and mark favourites. Photographer is notified when a customer completes their selection.
 
-Domain: **lumios.niecke-it.de** (landing page), **lumios-app.niecke-it.de** (app) | Open source
+Domain: **lumios.at** (landing page), **app.lumios.at** (app), **api.lumios.at** (API); the old `*.niecke-it.de` hosts redirect permanently | Open source
 
 ---
 
@@ -212,7 +212,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `SENTRY_RELEASE` | `$APP_VERSION` | Sentry release (`lumios-backend@<tag>` from the chart) |
 | `SENTRY_TRACES_SAMPLE_RATE` | `0.0` | Sentry trace sampling; 0 = errors only |
 | `BREVO_API_KEY` | — | Brevo transactional email API key |
-| `MAIL_SENDER_EMAIL` | `lumios@niecke-it.de` | Sender email address |
+| `MAIL_SENDER_EMAIL` | `hello@lumios.at` | Sender email address |
 | `MAIL_SENDER_NAME` | `Lumios` | Sender display name |
 | `BACKUP_DATABASE_BUCKET` / `BACKUP_PHOTOS_BUCKET` | — | Off-site backup buckets listed by the admin System page; empty = "not configured" |
 | `BACKUP_DATABASE_ACCESS_KEY` / `_SECRET_KEY`, `BACKUP_PHOTOS_ACCESS_KEY` / `_SECRET_KEY` | — | **Read-only** HMAC keys of the two backup buckets (Helm: `backup.readOnly.*`) |
@@ -224,7 +224,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `FAILED_LOGIN_BLOCK_MINUTES` | `15` | How long a client IP stays blocked (Redis TTL; in-memory fallback without Redis) |
 | `TRUSTED_PROXY_COUNT` | `1` | Proxies appending to `X-Forwarded-For`; the client IP is that many entries from the right (login lockout) |
 | `CURRENT_AGB_VERSION` | `1.0` | Current Terms of Service version |
-| `LANDINGPAGE_URL` | `https://lumios.niecke-it.de` | Landing page origin (CORS allowlist) |
+| `LANDINGPAGE_URL` | `https://lumios.at` | Landing page origin (CORS allowlist) |
 | `MAX_CONTENT_LENGTH` | `20MB` | Max upload size |
 | `RUN_MIGRATIONS` | `true` | Read by `entrypoint.py`: run `flask db upgrade` before starting Gunicorn. The Helm chart sets `false` on the backend Deployment; the migrate Job (regular Job on a first install, `pre-upgrade` hook on upgrades) runs `entrypoint.py migrate` instead |
 
@@ -500,7 +500,7 @@ The SPA is available in German (default) and English with `i18next` + `react-i18
 ## Share Link Mechanism
 
 ```
-URL: https://lumios-app.niecke-it.de/library/<uuid>
+URL: https://app.lumios.at/library/<uuid>
 - No authentication required
 - Backend validates UUID exists and library is active
 - Writes audit_log entry on access
@@ -744,12 +744,15 @@ Production and staging run on the Talos cluster: production is public through `t
 ## Cloudflare and Ingress Setup
 
 ```
-lumios.niecke-it.de       → landingpage Service
-lumios-app.niecke-it.de   → frontend Service (/api/ → backend Service)
-lumios-api.niecke-it.de   → backend Service
-(staging: lumios-staging, lumios-app-staging, lumios-api-staging)
+lumios.at                 → landingpage Service
+app.lumios.at             → frontend Service (/api/ → backend Service)
+api.lumios.at             → backend Service
+(staging: lumios-staging, lumios-app-staging, lumios-api-staging on .niecke-it.de)
+lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumios.at
+                          → permanent redirect to the same path on the new host
 ```
 
+- The redirects come from `ingress.redirects` (old host → new host, set in `deploy/flux/prod/helmrelease.yaml`, rendered on Talos through `deploy/flux/prod-talos/`): per entry one Ingress with its own certificate and a Traefik `redirectRegex` Middleware (`permanent: true`) that keeps path and query
 - DNS records point at the Talos load balancers; Cloudflare may proxy them
 - Traefik (running in the Talos cluster) is the ingress controller, one Ingress per host plus Traefik Middlewares (`charts/lumios/templates/ingress.yaml`)
 - cert-manager issues one Let's Encrypt certificate per host (ClusterIssuer `letsencrypt`)

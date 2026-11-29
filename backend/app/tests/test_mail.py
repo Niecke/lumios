@@ -259,7 +259,7 @@ GOLDEN_REGISTRATION_DE = (
     "           Sie können sich jetzt mit <strong>a@test.com</strong> anmelden.</p>\n"
     "        <a href=\"{url}/login\" style=\"{style}\">Zur Anmeldung</a>\n"
     "        <p>Falls Sie diese E-Mail nicht erwartet haben, können Sie sie ignorieren.</p>\n"
-    "    <p class='foot'>Lumios · lumios.niecke-it.de</p></div></body></html>"
+    "    <p class='foot'>Lumios · lumios.at</p></div></body></html>"
 )
 
 # (sender, args, {lang: (subject marker, body marker)})

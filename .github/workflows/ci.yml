@@ -260,7 +260,6 @@ jobs:
           # Hetzner volumes on the production hosts.
           [ "$(yq -N 'select(.kind == "Ingress") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
           [ "$(yq -N 'select(.kind == "Ingress") | .spec.ingressClassName' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = traefik-public ]
-          [ "$(yq -N 'select(.kind == "Ingress") | .spec.rules[].host' "$RUNNER_TEMP/prod-talos.yaml" | sort -u | tr '\n' ' ')" = "lumios-api.niecke-it.de lumios-app.niecke-it.de lumios.niecke-it.de " ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$RUNNER_TEMP/prod-talos.yaml")" = hcloud-volumes ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.resources.requests.storage' "$RUNNER_TEMP/prod-talos.yaml")" = 10Gi ]
 
@@ -336,6 +335,19 @@ jobs:
             --set highAvailability.topologySpread.enabled=false > "$RUNNER_TEMP/ha-off.yaml"
           [ "$(pdb_names ha-off)" = "" ]
           [ "$(spread_count ha-off)" -eq 0 ]
+
+          # Production serves on lumios.at; the old niecke-it.de hosts and www
+          # answer with a permanent redirect that keeps path and query. The
+          # staging environments and the chart defaults set no redirects.
+          [ "$(yq -N 'select(.kind == "Ingress") | .spec.rules[].host' "$RUNNER_TEMP/prod-talos.yaml" | sort -u | tr '\n' ' ')" = "api.lumios.at app.lumios.at lumios-api.niecke-it.de lumios-app.niecke-it.de lumios.at lumios.niecke-it.de www.lumios.at " ]
+          [ "$(video_env prod-talos backend PUBLIC_BASE_URL)" = https://api.lumios.at ]
+          [ "$(video_env prod-talos backend FRONTEND_URL)" = https://app.lumios.at ]
+          [ "$(video_env prod-talos backend LANDINGPAGE_URL)" = https://lumios.at ]
+          [ "$(yq -N 'select(.kind == "Middleware" and .spec.redirectRegex.permanent == true) | .metadata.name' "$RUNNER_TEMP/prod-talos.yaml" | wc -l)" -eq 4 ]
+          [ "$(yq -N 'select(.kind == "Middleware" and .metadata.name == "lumios-redirect-lumios-app-niecke-it-de") | .spec.redirectRegex.replacement' "$RUNNER_TEMP/prod-talos.yaml")" = 'https://app.lumios.at/${1}' ]
+          for env in default staging staging-talos; do
+            [ "$(yq -N 'select(.kind == "Middleware" and .spec.redirectRegex != null) | .metadata.name' "$RUNNER_TEMP/$env.yaml" | wc -l)" -eq 0 ]
+          done
 
   # The sha under test. For a pull_request event github.sha is the ephemeral
   # merge commit, which no image should ever be tagged with — promote looks the

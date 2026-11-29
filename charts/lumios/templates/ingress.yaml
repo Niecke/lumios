@@ -146,4 +146,60 @@ spec:
 ---
 {{- end }}
 {{- end }}
+{{- /*
+Old host -> new host, from ingress.redirects. Each old host gets its own
+Ingress (and so its own Certificate and Secret) whose only middleware is a
+permanent redirectRegex that keeps path and query. No compress, noindex or
+basic auth: the redirect answers before any of them would matter. The rule
+still needs a backend; the landing page is named but never reached.
+The regex matches any host: the Ingress rule already pins it, and a fixed
+pattern would miss a request with a port or an upper-case Host header.
+*/}}
+{{- range $from, $to := .Values.ingress.redirects }}
+{{- $name := printf "%s-redirect-%s" $fullName ($from | replace "." "-") }}
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "lumios.labels" $ | nindent 4 }}
+spec:
+  redirectRegex:
+    regex: "^https?://[^/]+/(.*)"
+    replacement: {{ printf "https://%s/${1}" $to | quote }}
+    permanent: true
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "lumios.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: redirect
+  annotations:
+    {{- if $.Values.ingress.tls.enabled }}
+    cert-manager.io/cluster-issuer: {{ $.Values.ingress.tls.clusterIssuer | quote }}
+    {{- end }}
+    traefik.ingress.kubernetes.io/router.middlewares: {{ printf "%s-%s@kubernetescrd" $.Release.Namespace $name }}
+spec:
+  ingressClassName: {{ $.Values.ingress.className }}
+  {{- if $.Values.ingress.tls.enabled }}
+  tls:
+    - hosts:
+        - {{ $from | quote }}
+      secretName: {{ $name }}-tls
+  {{- end }}
+  rules:
+    - host: {{ $from | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullName }}-landingpage
+                port:
+                  number: 8080
+---
+{{- end }}
 {{- end }}

@@ -36,9 +36,17 @@ spec:
   values:
     ingress:
       hosts:
-        landingpage: lumios.niecke-it.de
-        frontend: lumios-app.niecke-it.de
-        backend: lumios-api.niecke-it.de
+        landingpage: lumios.at
+        frontend: app.lumios.at
+        backend: api.lumios.at
+      # The hosts before the move to lumios.at answer with a permanent redirect
+      # to the same path on the new host. Keep them until the old hosts are
+      # dropped; the Google OAuth client keeps the old URIs as long.
+      redirects:
+        lumios.niecke-it.de: lumios.at
+        lumios-app.niecke-it.de: app.lumios.at
+        lumios-api.niecke-it.de: api.lumios.at
+        www.lumios.at: lumios.at
     backend:
       # Two pods so a rolling update never takes the API down. Migrations run
       # once per release in the migrate hook Job, so they cannot race.
