@@ -57,7 +57,8 @@ spec:
         priorityClassName: lumios-video
     frontend:
       # Stateless nginx: two pods so a restart or a rolling update never takes
-      # the app down. Both run on the one node, so this is not node redundancy.
+      # the app down. On a multi-node cluster the chart spreads them across
+      # nodes (highAvailability in charts/lumios/values.yaml).
       replicas: 2
       image:
         tag: 0.6.1
