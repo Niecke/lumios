@@ -1,6 +1,12 @@
-# On the Talos cluster this namespace holds only the Flux source and sync
-# (gitrepository.yaml, sync.yaml). The app itself runs in lumios-staging, and
-# production never runs on this cluster.
+# On the Talos cluster this namespace holds the Flux source and syncs
+# (gitrepository.yaml, sync.yaml with lumios-staging-talos, and lumios-prod-talos
+# from ../prod-talos) and lumios production (HelmRelease lumios, from ../prod).
+# Staging itself runs in lumios-staging.
+#
+# lumios-staging-talos owns this namespace and the GitRepository lumios, and
+# lumios-prod-talos only uses them. Dropping namespace.yaml or gitrepository.yaml
+# from this directory, or deleting lumios-staging-talos, prunes production or its
+# source.
 apiVersion: v1
 kind: Namespace
 metadata:

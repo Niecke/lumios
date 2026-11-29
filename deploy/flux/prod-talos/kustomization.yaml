@@ -1,0 +1,24 @@
+# Entry point of lumios production on the Talos cluster (#209 in
+# Niecke/infrastructure), bootstrapped by hand once:
+#
+#   kubectl apply -k deploy/flux/prod-talos/
+#
+# After that, lumios-prod-talos (sync.yaml) keeps it in sync with main.
+# - Not ../base: it brings in lumios-flux (path ./deploy/flux), which applies
+#   everything under deploy/flux/ on this cluster.
+# - Not namespace.yaml or gitrepository.yaml: the namespace lumios and the
+#   GitRepository lumios are owned by lumios-staging-talos. Two Kustomizations
+#   that own one object fight over it, and the one that drops it prunes it.
+# This directory is not listed in deploy/flux/kustomization.yaml, so the k3s
+# cluster never applies it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - sync.yaml
+  - ../prod
+patches:
+  - path: helmrelease-patch.yaml
+    target:
+      kind: HelmRelease
+      name: lumios
+      namespace: lumios
