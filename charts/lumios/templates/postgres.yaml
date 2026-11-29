@@ -111,7 +111,9 @@ spec:
           app.kubernetes.io/component: postgres
       spec:
         accessModes: ["ReadWriteOnce"]
-        storageClassName: {{ .Values.postgres.storage.storageClass | quote }}
+        {{- with .Values.postgres.storage.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
         resources:
           requests:
             storage: {{ .Values.postgres.storage.size | quote }}

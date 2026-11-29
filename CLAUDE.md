@@ -13,9 +13,9 @@ Domain: **lumios.niecke-it.de** (landing page), **lumios-app.niecke-it.de** (app
 | Backend API | Python 3.14, Flask 3.x, Gunicorn, python-slim container, uv (package mgmt) |
 | Admin UI | Flask + Jinja2 templates, integrated in backend under `/admin` |
 | Frontend SPA | React 19, TanStack Query, TanStack Router (file-based), Vite 8, TypeScript |
-| Landing page | Separate static site, own nginx Deployment in the k3s cluster |
-| Database | PostgreSQL 18 (StatefulSet in k3s, PVC on `local-path`, on the Hetzner node) |
-| Cache / Sessions | Redis 8 (Deployment in k3s, no persistence) |
+| Landing page | Separate static site, own nginx Deployment in the Talos cluster |
+| Database | PostgreSQL 18 (StatefulSet in the Talos cluster, PVC on `hcloud-volumes`) |
+| Cache / Sessions | Redis 8 (Deployment in the Talos cluster, no persistence) |
 | File storage | S3-compatible object storage (Versity Gateway locally, Hetzner object storage in production) via boto3 |
 | Image processing | Pillow — inline in Flask for images; videos (ffmpeg) run on the `video` worker |
 | Background jobs | Procrastinate (PostgreSQL-backed queue), worker pods on the backend image — see Background Worker |
@@ -95,7 +95,7 @@ lumios/
 │   └── package.json
 ├── landingpage/              # Static landing page (nginx container)
 ├── charts/lumios/            # Helm chart (published as OCI chart on release)
-├── deploy/                   # Flux GitOps manifests for k3s production and the private Talos staging (see deploy/README.md)
+├── deploy/                   # Flux GitOps manifests for production and staging on the Talos cluster (see deploy/README.md)
 ├── e2e/                      # Playwright end-to-end tests (run by e2e-tests.yml)
 ├── cloudflare-waf-rules.md   # Cloudflare WAF rule documentation
 ├── .github/workflows/        # CI/CD pipelines
@@ -700,7 +700,7 @@ Some workflow triggers below still list `dev` (and `release/**`); those entries 
 
 ### GitHub Actions workflows
 
-Container images live in **GHCR** (`ghcr.io/niecke/lumios/{backend,frontend,landingpage}`) and are pushed with `GITHUB_TOKEN`. Workflows never deploy directly: Flux on the k3s node (production) and on the Talos cluster (staging) pulls the new tags (see `deploy/README.md`).
+Container images live in **GHCR** (`ghcr.io/niecke/lumios/{backend,frontend,landingpage}`) and are pushed with `GITHUB_TOKEN`. Workflows never deploy directly: Flux on the Talos cluster pulls the new tags for production and staging (see `deploy/README.md`).
 
 | Workflow | Trigger | Actions |
 |---|---|---|
@@ -737,7 +737,7 @@ def inject_config():
 
 ## Infrastructure
 
-Production runs on one Hetzner node (CAX21, k3s); the staging runs on the private Talos cluster (VPN only, no Basic Auth). Both use Hetzner object storage. The node, volume and DNS are managed in the separate `Niecke/infrastructure` repository; this repo holds no Terraform. Deployment is Flux GitOps with the Helm chart in `charts/lumios/`, see `deploy/README.md`.
+Production and staging run on the Talos cluster: production is public through `traefik-public`, the staging is private (VPN only, no Basic Auth). Both use Hetzner object storage. The cluster, volumes and DNS are managed in the separate `Niecke/infrastructure` repository; this repo holds no Terraform. Deployment is Flux GitOps with the Helm chart in `charts/lumios/`, see `deploy/README.md`.
 
 ---
 
@@ -750,8 +750,8 @@ lumios-api.niecke-it.de   → backend Service
 (staging: lumios-staging, lumios-app-staging, lumios-api-staging)
 ```
 
-- DNS records point at the Hetzner k3s node; Cloudflare may proxy them
-- Traefik (shipped with k3s) is the ingress controller, one Ingress per host plus Traefik Middlewares (`charts/lumios/templates/ingress.yaml`)
+- DNS records point at the Talos load balancers; Cloudflare may proxy them
+- Traefik (running in the Talos cluster) is the ingress controller, one Ingress per host plus Traefik Middlewares (`charts/lumios/templates/ingress.yaml`)
 - cert-manager issues one Let's Encrypt certificate per host (ClusterIssuer `letsencrypt`)
 - Thumbnails and previews cached at Cloudflare edge (Cache-Control: public, max-age=31536000)
 - API responses: Cache-Control: no-store; the SPA's `index.html`: `no-cache` (always revalidated)
@@ -775,7 +775,7 @@ lumios-api.niecke-it.de   → backend Service
 ## What NOT to do
 
 - Do not add Celery or a second queue system — background jobs run on the Procrastinate workers; image thumbnail generation stays inline with Pillow (the `photo` pipeline only runs library covers so far)
-- Do not use Cloud SQL or Memorystore — Postgres and Redis run in the k3s cluster on the Hetzner node
+- Do not use Cloud SQL or Memorystore — Postgres and Redis run in the Talos cluster
 - Do not add a cloud load balancer — Traefik is the ingress, cert-manager handles certificates, Cloudflare may proxy in front
 - Do not serve original photos to customers — only preview and thumbnail URLs
 - Do not store secrets in code or Docker images — inject them through env vars from Kubernetes Secrets (`lumios-values`, see `deploy/README.md`)
