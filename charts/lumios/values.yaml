@@ -2,14 +2,35 @@ nameOverride: ""
 fullnameOverride: ""
 
 # PriorityClass for every pod the chart creates. Empty in production. Staging
-# sets a negative one so that, when the shared node runs short of memory, the
+# sets a negative one so that, when the shared cluster runs short of memory, the
 # kubelet evicts staging pods before production.
 priorityClassName: ""
 
+# Multi-replica Deployments only (replicas > 1): spread the replicas across
+# nodes and keep at least one up during node drains and upgrades.
+# ScheduleAnyway, so a small or single-node cluster still schedules every pod.
+# matchLabelKeys [pod-template-hash] counts only the pods of the same
+# ReplicaSet, so a rollout spreads the new pods on their own instead of around
+# the old ones. Postgres and Redis are single replica and not covered.
+# unhealthyPodEvictionPolicy AlwaysAllow: pods that are not Ready (e.g. all
+# replicas while Postgres or Redis is down) can always be evicted, so the PDB
+# never blocks a node drain while the app is already down (Kubernetes 1.27+).
+highAvailability:
+  topologySpread:
+    enabled: true
+    topologyKey: kubernetes.io/hostname
+    maxSkew: 1
+    whenUnsatisfiable: ScheduleAnyway
+    matchLabelKeys:
+      - pod-template-hash
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+    unhealthyPodEvictionPolicy: AlwaysAllow
+
 # ---------------------------------------------------------------------------
-# Database — a single-replica StatefulSet on a local-path PVC. The cluster is
-# one node, so a second replica would land on the same disk and buy no
-# availability. Restarts are therefore downtime; that is the accepted trade.
+# Database — a single-replica StatefulSet on one PVC. There is no replication,
+# so restarts are downtime; that is the accepted trade.
 # ---------------------------------------------------------------------------
 postgres:
   image: docker.io/library/postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
@@ -20,8 +41,11 @@ postgres:
   password: ""
   storage:
     size: 10Gi
-    # k3s' bundled provisioner, pointed at the dedicated data volume.
-    storageClass: local-path
+    # Empty: no storageClassName is rendered, so the cluster's default
+    # StorageClass is used (local-path on k3d). The environments set their own
+    # (hcloud-volumes on Talos). A volumeClaimTemplate is immutable: changing it
+    # on an installed release needs the StatefulSet recreated.
+    storageClass: ""
   resources:
     requests:
       cpu: 100m

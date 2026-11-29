@@ -33,7 +33,7 @@ spec:
     - kind: Secret
       name: lumios-values
       valuesKey: values.yaml
-  # Staging shares the node with production. Everything below is sized small, and
+  # Staging shares the cluster with production. Everything below is sized small, and
   # the priority class makes it the first thing evicted.
   values:
     priorityClassName: lumios-staging
@@ -78,7 +78,7 @@ spec:
       image:
         # Managed by .github/workflows/promote.yml — do not edit by hand.
         # Placeholder until the first promotion after this lands.
-        tag: sha-b2060bd
+        tag: sha-0180571
       resources:
         requests:
           cpu: 50m
@@ -104,7 +104,7 @@ spec:
             memory: 384Mi
     frontend:
       image:
-        tag: sha-b2060bd
+        tag: sha-0180571
       resources:
         requests:
           cpu: 5m
@@ -113,7 +113,7 @@ spec:
           memory: 64Mi
     landingpage:
       image:
-        tag: sha-b2060bd
+        tag: sha-0180571
       resources:
         requests:
           cpu: 5m

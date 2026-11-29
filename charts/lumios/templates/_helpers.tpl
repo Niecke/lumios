@@ -189,3 +189,58 @@ template:
       - name: tmp
         emptyDir: {}
 {{- end }}
+
+{{/*
+Pod spec field topologySpreadConstraints for a Deployment with more than one
+replica (empty otherwise or when highAvailability.topologySpread.enabled is
+false). Arguments: dict "root" <root context> "component" <component label>
+"replicas" <replica count>.
+*/}}
+{{- define "lumios.topologySpread" -}}
+{{- $root := .root -}}
+{{- $ts := $root.Values.highAvailability.topologySpread -}}
+{{- if and $ts.enabled (gt (int .replicas) 1) }}
+topologySpreadConstraints:
+  - topologyKey: {{ $ts.topologyKey }}
+    maxSkew: {{ $ts.maxSkew }}
+    whenUnsatisfiable: {{ $ts.whenUnsatisfiable }}
+    labelSelector:
+      matchLabels:
+        {{- include "lumios.selectorLabels" $root | nindent 8 }}
+        app.kubernetes.io/component: {{ .component }}
+    {{- with $ts.matchLabelKeys }}
+    matchLabelKeys:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+{{- end }}
+{{- end -}}
+
+{{/*
+PodDisruptionBudget document for a Deployment with more than one replica
+(empty otherwise or when highAvailability.podDisruptionBudget.enabled is
+false). A single replica gets none: maxUnavailable 1 would protect nothing.
+Arguments: as lumios.topologySpread.
+*/}}
+{{- define "lumios.pdb" -}}
+{{- $root := .root -}}
+{{- $pdb := $root.Values.highAvailability.podDisruptionBudget -}}
+{{- if and $pdb.enabled (gt (int .replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "lumios.fullname" $root }}-{{ .component }}
+  labels:
+    {{- include "lumios.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ .component }}
+spec:
+  maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- with $pdb.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ . }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "lumios.selectorLabels" $root | nindent 6 }}
+      app.kubernetes.io/component: {{ .component }}
+{{- end }}
+{{- end -}}

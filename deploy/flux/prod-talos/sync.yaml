@@ -1,0 +1,20 @@
+# Applies deploy/flux/prod-talos/ from git, including itself.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: lumios-prod-talos
+  namespace: lumios
+spec:
+  interval: 5m
+  path: ./deploy/flux/prod-talos
+  sourceRef:
+    kind: GitRepository
+    name: lumios
+  # The GitRepository lumios comes from lumios-staging-talos. No dependsOn
+  # on it: that would make every production reconcile (and so every release)
+  # wait for staging to be Ready. The bootstrap order (17.4.4) already makes
+  # sure the GitRepository exists.
+  # Objects removed from git are removed from the cluster. Deleting
+  # ../prod/helmrelease.yaml uninstalls production on this cluster.
+  prune: true
+  wait: false

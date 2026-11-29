@@ -1,8 +1,8 @@
 # Deploying Lumios
 
-Merges to `main` reach staging (the private Talos cluster), release tags reach
-production (the k3s node), both through Flux. Nothing pushes: the clusters pull,
-so no GitHub workflow holds cluster credentials and the k3s API stays
+Merges to `main` reach staging, release tags reach production, both on the
+Talos cluster and both through Flux. Nothing pushes: the cluster pulls, so no
+GitHub workflow holds cluster credentials and the Kubernetes API stays
 unpublished.
 
 ```
@@ -10,8 +10,8 @@ merge to main
   ├─ promote.yml           retags the tested image digest, commits sha-<short>
   │                        into deploy/flux/staging/helmrelease.yaml
   └─ source-controller     fetches the commit
-       ├─ kustomize-ctrl   k3s: applies deploy/flux/ (production);
-       │                   Talos: applies deploy/flux/staging-talos/ — so the
+       ├─ kustomize-ctrl   applies deploy/flux/prod-talos/ (production) and
+       │                   deploy/flux/staging-talos/ (staging) — so the
        │                   committed tag reaches the HelmRelease objects
        └─ helm-controller  re-renders charts/lumios, upgrades staging
 
@@ -23,18 +23,18 @@ merge the release-please pull request → tag vX.Y.Z
                            helmrelease.yaml, chart in ocirepository.yaml
 ```
 
-Production runs on the k3s node; the staging runs on the private Talos cluster
-(see "Staging (Talos, private)"):
+Production and staging run on the Talos cluster (see "Production (Talos)" and
+"Staging (Talos, private)"):
 
 | | Namespace | Hosts | Chart from | Image tag written by |
 |---|---|---|---|---|
-| `deploy/flux/staging/` | `lumios-staging` | `lumios-staging`, `lumios-app-staging`, `lumios-api-staging` (`.niecke-it.de`) | `charts/lumios` on `main` | `promote.yml`, every merge. Values and image tags of the staging, included by `staging-talos/`; **not applied on k3s** |
-| `deploy/flux/prod/` | `lumios` | `lumios.at`, `app.lumios.at`, `api.lumios.at`; the old `lumios`, `lumios-app`, `lumios-api` (`.niecke-it.de`) and `www.lumios.at` redirect permanently to them (`ingress.redirects`) | `oci://ghcr.io/niecke/lumios/charts/lumios`, pinned to the release | `release.yml`, every `vX.Y.Z` tag |
+| `deploy/flux/staging/` | `lumios-staging` | `lumios-staging`, `lumios-app-staging`, `lumios-api-staging` (`.niecke-it.de`) | `charts/lumios` on `main` | `promote.yml`, every merge. Values and image tags of the staging, included by `staging-talos/` |
+| `deploy/flux/prod/` | `lumios` | `lumios.at`, `app.lumios.at`, `api.lumios.at`; the old `lumios`, `lumios-app`, `lumios-api` (`.niecke-it.de`) and `www.lumios.at` redirect permanently to them (`ingress.redirects`) | `oci://ghcr.io/niecke/lumios/charts/lumios`, pinned to the release | `release.yml`, every `vX.Y.Z` tag. Values and tags of production, included by `prod-talos/` |
+| `deploy/flux/prod-talos/` | `lumios` on the Talos cluster | same as `prod/` | same as `prod/` | the same as `prod/`, via `release.yml`; this is production |
 | `deploy/flux/staging-talos/` | `lumios-staging` on the Talos cluster | same as `staging/` | `charts/lumios` on `main` | the same as `staging/`, via `promote.yml`; this is the staging |
 
-`deploy/flux/base/` holds the shared GitRepository and the Flux Kustomization.
-The entry point stays `deploy/flux/kustomization.yaml`, the path that
-Kustomization reads.
+`prod-talos/` and `staging-talos/` are the two entry points, each with its own
+Flux Kustomization. They never include each other.
 
 The kustomize step is not optional. A HelmRelease is a cluster object; editing
 its manifest in git changes nothing until something applies it. Without that
@@ -51,11 +51,12 @@ keeps running the previous release.
 | `worker-photo` | Deployment, on (`workers.photo.enabled: true`) | The `photo` queue (2 jobs at once): library cover generation. Image thumbnails and previews will follow. |
 | `frontend` | Deployment + Service `:8080` | nginx; proxies `/api/` to the backend Service inside the cluster. |
 | `landingpage` | Deployment + Service `:8080` | nginx; `APP_URL` and `BACKEND_URL` are substituted at start. |
-| `postgres` | StatefulSet + Service `:5432` | One replica, PVC on `local-path`. |
+| `postgres` | StatefulSet + Service `:5432` | One replica, PVC on the environment's StorageClass (`hcloud-volumes` on Talos). |
 | `redis` | Deployment + Service `:6379` | Sessions and rate limits. No persistence. |
 | `purge-deleted-accounts`, `purge-audit-logs`, `purge-notifications` | one CronJob each | The backend image, daily at 02:00 UTC. Replaces the Cloud Run cleanup job. |
 | `backup-database`, `backup-photos` | one CronJob each, **off in staging** | The `backup` image (`backup/`): a daily `pg_dump` and a mirror of the object storage, both shipped to GCS and reported to healthchecks.io. See "Backup and disaster recovery". |
 | Ingress | one per host, plus Traefik Middlewares | cert-manager issues one certificate per host. |
+| PodDisruptionBudget, spread | one PDB per Deployment with more than one replica | `highAvailability` in `charts/lumios/values.yaml`: a Deployment with `replicas` > 1 (backend, frontend, landingpage in production; any scaled worker) gets `topologySpreadConstraints` on `kubernetes.io/hostname` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, `matchLabelKeys: [pod-template-hash]`, so a rollout spreads the new ReplicaSet on its own and a small cluster still schedules every pod) and a `policy/v1` PodDisruptionBudget with `maxUnavailable: 1`, so a node drain evicts its replicas one after the other. `unhealthyPodEvictionPolicy: AlwaysAllow` lets a drain evict pods that are not Ready (e.g. all backend pods while Postgres is down), so the PDB never blocks a drain while the app is already down. Single-replica Deployments, Postgres and Redis get neither. |
 
 Staging (on the Talos cluster) redeploys on two kinds of commit on `main`:
 
@@ -66,48 +67,25 @@ Staging (on the Talos cluster) redeploys on two kinds of commit on `main`:
 Production redeploys only on `release.yml`'s `Deploy X.Y.Z to production`
 commit, which moves the chart and the images together.
 
-## One-time cluster setup
+## Production (Talos)
 
-The node itself (Hetzner CAX21, the `lumios-data` volume mounted at
-`/mnt/lumios`, k3s started with `--default-local-storage-path
-/mnt/lumios/local-path`) comes from the infrastructure repository. k3s brings
-Traefik and the `local-path` StorageClass.
+Production runs on the Talos cluster (Niecke/infrastructure#209) in the
+namespace `lumios`, on the hosts `lumios`, `lumios-app` and `lumios-api`
+(`.niecke-it.de`) and the bucket `lumios`. The cluster itself, cert-manager
+with the ClusterIssuer `letsencrypt-dns01`, Flux and the public Traefik
+(`traefik-public`) come from
+[Niecke/infrastructure](https://github.com/Niecke/infrastructure); this
+repository only adds what runs on top.
 
-cert-manager is installed once by hand, with a ClusterIssuer named `letsencrypt`
-(what `ingress.tls.clusterIssuer` defaults to):
-
-```bash
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/<version>/cert-manager.yaml
-kubectl apply -f - <<'YAML'
-apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata:
-  name: letsencrypt
-spec:
-  acme:
-    server: https://acme-v02.api.letsencrypt.org/directory
-    email: <operator address>
-    privateKeySecretRef:
-      name: letsencrypt-account-key
-    solvers:
-      - http01:
-          ingress:
-            ingressClassName: traefik
-YAML
-```
-
-Flux, with only the three controllers this needs. The image automation
-controllers are deliberately absent: `promote.yml` already decides which digest
-is deployable.
-
-```bash
-flux install --components=source-controller,helm-controller,kustomize-controller
-kubectl create namespace lumios
-```
-
-DNS: records for the three production hosts pointing at the node. The staging
-hosts point at the private Talos load balancer, see "Staging (Talos, private)". Cloudflare may proxy them; Let's Encrypt's http-01
-challenge still reaches the node through the proxy.
+`deploy/flux/prod-talos/` holds the entry point: the Kustomization
+`lumios-prod-talos` and `../prod` as a resource. `helmrelease-patch.yaml`
+overrides only what Talos needs: `ingress.className: traefik-public`,
+`ingress.tls.clusterIssuer: letsencrypt-dns01`,
+`postgres.storage.storageClass: hcloud-volumes` and
+`postgres.storage.size: 10Gi`. Everything else, the image and chart tags
+included, comes from `prod/`, so `release.yml` reaches production. The
+namespace `lumios` and the GitRepository `lumios` belong to
+`lumios-staging-talos`, so `staging-talos/` is bootstrapped first.
 
 ### The credentials Secret
 
@@ -168,27 +146,27 @@ update the Secret.
 `REDIS_URL`. Rotating it is an edit of the Secret plus a Flux reconcile, which
 restarts Redis and logs everybody out. Generate it with `openssl rand -hex`.
 
-Then point Flux at the repo:
+Then bootstrap the entry points, once, with the Talos kubeconfig. The staging
+first: it owns the `lumios` namespace and the GitRepository that production
+reads from.
 
 ```bash
 # -k, not -f: kustomization.yaml is a kustomize build file, not a cluster
 # resource, and `apply -f` would try to POST it to the API.
-kubectl apply -k deploy/flux/
-flux -n lumios get kustomization lumios-flux
+kubectl apply -k deploy/flux/staging-talos/
+kubectl apply -k deploy/flux/prod-talos/
+flux -n lumios get kustomization lumios-prod-talos
 flux -n lumios get helmrelease lumios
 ```
 
-That `kubectl apply` is a bootstrap, run once. From then on the Kustomization
-manages everything in `deploy/flux/` — including itself and the GitRepository —
-so later changes go through git. Hand-patching the GitRepository's branch stops
-sticking; to work off a branch, suspend first:
+From then on `lumios-prod-talos` manages everything in
+`deploy/flux/prod-talos/`, itself included, so later changes go through git.
+To stop it applying git for a while (the HelmRelease keeps running):
 
 ```bash
-flux -n lumios suspend kustomization lumios-flux
-kubectl -n lumios patch gitrepository lumios --type=merge \
-  -p '{"spec":{"ref":{"branch":"some-branch"}}}'
+flux -n lumios suspend kustomization lumios-prod-talos
 # ... and when done
-flux -n lumios resume kustomization lumios-flux
+flux -n lumios resume kustomization lumios-prod-talos
 ```
 
 Until the first release exists, `deploy/flux/prod/` points at chart and image
@@ -220,10 +198,7 @@ needs: `ingress.tls.clusterIssuer: letsencrypt-dns01`,
 `postgres.storage.storageClass: hcloud-volumes`, `postgres.storage.size: 10Gi`
 and an empty `ingress.basicAuth.secretName`. Everything else, the image tags
 included, comes from `staging/helmrelease.yaml`, so `promote.yml` reaches both
-clusters. It does not use `../base`, whose `sync.yaml` would apply `prod/`.
-
-> **Never** run `kubectl apply -k deploy/flux/` on the Talos cluster: that
-> deploys production.
+clusters.
 
 Bootstrap, once, with the Talos kubeconfig:
 
@@ -231,13 +206,13 @@ Bootstrap, once, with the Talos kubeconfig:
 kubectl apply -k deploy/flux/staging-talos/
 ```
 
-After that Flux keeps it in sync with `main`. `deploy/flux/kustomization.yaml`
-lists only `base` and `prod`, so the k3s cluster never applies `staging` or
-`staging-talos` (CI checks that `staging-talos` is not listed).
+After that Flux keeps it in sync with `main`. `prod-talos/` and
+`staging-talos/` never include each other.
 
 History: the staging moved from k3s to Talos in #602/#616; the DNS records were
 repointed (Niecke/infrastructure#172, 2026-11-11) and `staging` was dropped from
 `deploy/flux/kustomization.yaml` in #625, whose prune removed the k3s staging.
+Production moved to Talos in #714, and the k3s entry point was removed in #717.
 
 **Hosts.** They come only from `ingress.hosts`. `PUBLIC_BASE_URL`,
 `FRONTEND_URL` and `LANDINGPAGE_URL` are derived from them in
@@ -472,8 +447,8 @@ production namespace `lumios`, so it is never exposed in production.
 `/admin/system` shows whether the backend DSN is configured.
 
 **What is sent, and why this is acceptable.** Sentry SaaS in the EU region
-was chosen over self-hosting GlitchTip: nothing to run, back up or patch on the
-single node, and the SDK is the same, so moving to GlitchTip later is a DSN
+was chosen over self-hosting GlitchTip: nothing to run, back up or patch in the
+cluster, and the SDK is the same, so moving to GlitchTip later is a DSN
 change. Privacy measures (all in code, applied before an event leaves the
 process):
 
@@ -534,8 +509,8 @@ fails if the email already exists. Use `set-admin-password` to change it.
 
 ### Backup and disaster recovery
 
-All state is in two places: the Postgres volume under `/mnt/lumios/local-path`
-on the Hetzner `lumios-data` volume, and the object-storage bucket with the
+All state is in two places: the Postgres PVC (`hcloud-volumes`), and the
+object-storage bucket with the
 photos and videos. Everything else is in git, or in the `lumios-values` Secret,
 which is in the password manager. Both are backed up off-site, to buckets at
 Google Cloud Storage, by two CronJobs of the `backup` image (`backup/`). Neither
@@ -648,7 +623,7 @@ a check of the `alembic_version` and row counts. Repeat it from time to time.
    ```
 
 2. Get a running, empty or stale Postgres 18: on a rebuilt cluster wait for
-   `lumios-postgres-0` to be ready (see "Rebuilding after losing the node"); on
+   `lumios-postgres-0` to be ready (see "Rebuilding the cluster"); on
    the existing one, stop the writers first so nothing is written during the
    restore:
 
@@ -702,18 +677,17 @@ export RCLONE_CONFIG_LIVE_TYPE=s3 RCLONE_CONFIG_LIVE_PROVIDER=Other \
 rclone copy gcs:niecke-it-lumios-photo-backups/current live:lumios
 ```
 
-#### Rebuilding after losing the node
+#### Rebuilding the cluster
 
-1. Recreate the node from the infrastructure repository; cloud-init mounts the
-   volume at `/mnt/lumios` and starts k3s with the same
-   `--default-local-storage-path`.
-2. Install cert-manager and Flux and create the `lumios` namespace, as in "One-time
-   cluster setup".
-3. Recreate `lumios-values` from the password manager.
-4. `kubectl apply -k deploy/flux/`. The new cluster has no record of the old
-   PVC, so k3s provisions a fresh directory for `lumios-postgres-0`. To reuse
-   the data still on the volume, pre-create a PersistentVolume pointing at the
-   old directory before this step; otherwise restore the database as above.
+1. Recreate the Talos cluster from Niecke/infrastructure, with cert-manager,
+   the `letsencrypt-dns01` ClusterIssuer, Flux and the public Traefik.
+2. Bootstrap the entry points as in "Production (Talos)":
+   `kubectl apply -k deploy/flux/staging-talos/`, then
+   `kubectl apply -k deploy/flux/prod-talos/`.
+3. Recreate `lumios-values` (in `lumios` and in `lumios-staging`) from the
+   password manager.
+4. A fresh `hcloud-volumes` volume has no data: once `lumios-postgres-0` is
+   ready, restore the database as above.
 5. If the object-storage bucket is gone too, restore the photos.
 
 ## Repository settings this depends on
