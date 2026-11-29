@@ -212,7 +212,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `SENTRY_RELEASE` | `$APP_VERSION` | Sentry release (`lumios-backend@<tag>` from the chart) |
 | `SENTRY_TRACES_SAMPLE_RATE` | `0.0` | Sentry trace sampling; 0 = errors only |
 | `BREVO_API_KEY` | — | Brevo transactional email API key |
-| `MAIL_SENDER_EMAIL` | `lumios@lumios.at` | Sender email address |
+| `MAIL_SENDER_EMAIL` | `hello@lumios.at` | Sender email address |
 | `MAIL_SENDER_NAME` | `Lumios` | Sender display name |
 | `BACKUP_DATABASE_BUCKET` / `BACKUP_PHOTOS_BUCKET` | — | Off-site backup buckets listed by the admin System page; empty = "not configured" |
 | `BACKUP_DATABASE_ACCESS_KEY` / `_SECRET_KEY`, `BACKUP_PHOTOS_ACCESS_KEY` / `_SECRET_KEY` | — | **Read-only** HMAC keys of the two backup buckets (Helm: `backup.readOnly.*`) |

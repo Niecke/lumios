@@ -70,8 +70,16 @@ commit, which moves the chart and the images together.
 ## Production (Talos)
 
 Production runs on the Talos cluster (Niecke/infrastructure#209) in the
-namespace `lumios`, on the hosts `lumios`, `lumios-app` and `lumios-api`
-(`.niecke-it.de`) and the bucket `lumios`. The cluster itself, cert-manager
+namespace `lumios`, on the hosts `lumios.at`, `app.lumios.at` and
+`api.lumios.at` and the bucket `lumios-prod` (nbg1). The old hosts `lumios`,
+`lumios-app` and `lumios-api` (`.niecke-it.de`) and `www.lumios.at` answer
+with a permanent redirect to the same path on the new host
+(`ingress.redirects` in `prod/helmrelease.yaml`).
+
+The Google OAuth clients (backend and frontend) need `https://app.lumios.at`
+and `https://api.lumios.at` as JavaScript origins and
+`https://api.lumios.at/auth/callback` as redirect URI. Keep the old
+`.niecke-it.de` entries as long as the redirects exist. The cluster itself, cert-manager
 with the ClusterIssuer `letsencrypt-dns01`, Flux and the public Traefik
 (`traefik-public`) come from
 [Niecke/infrastructure](https://github.com/Niecke/infrastructure); this
@@ -131,6 +139,9 @@ sentry:
   frontendDsn: https://<key>@<org>.ingest.de.sentry.io/<frontend-project>
 EOF
 
+# The namespace lumios belongs to lumios-staging-talos. On a fresh cluster
+# bootstrap the staging first (see below), or create the namespace here:
+kubectl get namespace lumios || kubectl apply -k deploy/flux/staging-talos/
 kubectl -n lumios create secret generic lumios-values \
   --from-file=values.yaml=/tmp/values.yaml
 
@@ -197,8 +208,8 @@ the Flux source, a GitRepository, the Kustomization `lumios-staging-talos`, and
 needs: `ingress.tls.clusterIssuer: letsencrypt-dns01`,
 `postgres.storage.storageClass: hcloud-volumes`, `postgres.storage.size: 10Gi`
 and an empty `ingress.basicAuth.secretName`. Everything else, the image tags
-included, comes from `staging/helmrelease.yaml`, so `promote.yml` reaches both
-clusters.
+included, comes from `staging/helmrelease.yaml`, so `promote.yml` reaches the
+staging.
 
 Bootstrap, once, with the Talos kubeconfig:
 
@@ -380,9 +391,11 @@ cat > cors.json <<'EOF2'
   }]
 }
 EOF2
-# The old origin stays while lumios-app.niecke-it.de still redirects to app.lumios.at.
+# Production bucket lumios-prod (nbg1). The owner has set this rule already,
+# so it allows https://app.lumios.at; the old origin stays while
+# lumios-app.niecke-it.de still redirects to app.lumios.at.
 # Staging bucket lumios-staging (Talos kubeconfig for any kubectl): use https://lumios-app-staging.niecke-it.de
-aws s3api put-bucket-cors --bucket lumios \
+aws s3api put-bucket-cors --bucket lumios-prod \
   --endpoint-url https://<region>.your-objectstorage.com \
   --cors-configuration file://cors.json
 ```
@@ -391,7 +404,7 @@ A change can take up to 15 minutes to reach the whole storage cluster. Test the
 preflight (expect `200`/`204` with `access-control-allow-origin` in the answer):
 
 ```bash
-curl -si -X OPTIONS "https://<region>.your-objectstorage.com/lumios/cors-test" \
+curl -si -X OPTIONS "https://<region>.your-objectstorage.com/lumios-prod/cors-test" \
   -H "Origin: https://app.lumios.at" \
   -H "Access-Control-Request-Method: PUT" \
   -H "Access-Control-Request-Headers: content-type" | head -20
@@ -403,7 +416,7 @@ Done: production has video uploads on from release 0.5.0. The steps were:
 
 1. Merge the video bug fixes of #533 (done).
 2. Release a chart that contains these values, release-please PR (done, 0.5.0).
-3. Apply the CORS rule to the `lumios` bucket and check it with the preflight
+3. Apply the CORS rule to the production bucket (`lumios-prod`) and check it with the preflight
    (done).
 4. In staging (CORS on `lumios-staging` first), upload a real video, including a
    large one, and wait for status `ready` (done).

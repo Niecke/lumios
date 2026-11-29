@@ -159,7 +159,7 @@ SENTRY_TRACES_SAMPLE_RATE = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.0"))
 
 # Brevo transactional email
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "")
-MAIL_SENDER_EMAIL = os.getenv("MAIL_SENDER_EMAIL", "lumios@lumios.at")
+MAIL_SENDER_EMAIL = os.getenv("MAIL_SENDER_EMAIL", "hello@lumios.at")
 MAIL_SENDER_NAME = os.getenv("MAIL_SENDER_NAME", "Lumios")
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "")
 # Brevo contact list ID for the waitlist (0 = not configured, only logs)

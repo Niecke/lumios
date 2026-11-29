@@ -152,6 +152,8 @@ Ingress (and so its own Certificate and Secret) whose only middleware is a
 permanent redirectRegex that keeps path and query. No compress, noindex or
 basic auth: the redirect answers before any of them would matter. The rule
 still needs a backend; the landing page is named but never reached.
+The regex matches any host: the Ingress rule already pins it, and a fixed
+pattern would miss a request with a port or an upper-case Host header.
 */}}
 {{- range $from, $to := .Values.ingress.redirects }}
 {{- $name := printf "%s-redirect-%s" $fullName ($from | replace "." "-") }}
@@ -163,7 +165,7 @@ metadata:
     {{- include "lumios.labels" $ | nindent 4 }}
 spec:
   redirectRegex:
-    regex: {{ printf "^https?://%s/(.*)" ($from | replace "." "\\.") | quote }}
+    regex: "^https?://[^/]+/(.*)"
     replacement: {{ printf "https://%s/${1}" $to | quote }}
     permanent: true
 ---

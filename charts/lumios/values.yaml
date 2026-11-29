@@ -124,7 +124,7 @@ backend:
     frontendClientId: ""
     clientSecret: ""
   mail:
-    senderEmail: lumios@lumios.at
+    senderEmail: hello@lumios.at
     senderName: Lumios
     adminEmail: ""
     # 0 disables the waitlist sync.
