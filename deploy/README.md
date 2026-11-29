@@ -56,6 +56,7 @@ keeps running the previous release.
 | `purge-deleted-accounts`, `purge-audit-logs`, `purge-notifications` | one CronJob each | The backend image, daily at 02:00 UTC. Replaces the Cloud Run cleanup job. |
 | `backup-database`, `backup-photos` | one CronJob each, **off in staging** | The `backup` image (`backup/`): a daily `pg_dump` and a mirror of the object storage, both shipped to GCS and reported to healthchecks.io. See "Backup and disaster recovery". |
 | Ingress | one per host, plus Traefik Middlewares | cert-manager issues one certificate per host. |
+| PodDisruptionBudget, spread | one PDB per Deployment with more than one replica | `highAvailability` in `charts/lumios/values.yaml`: a Deployment with `replicas` > 1 (backend, frontend, landingpage in production; any scaled worker) gets `topologySpreadConstraints` on `kubernetes.io/hostname` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, `matchLabelKeys: [pod-template-hash]`, so a rollout spreads the new ReplicaSet on its own and a small cluster still schedules every pod) and a `policy/v1` PodDisruptionBudget with `maxUnavailable: 1`, so a node drain evicts its replicas one after the other. `unhealthyPodEvictionPolicy: AlwaysAllow` lets a drain evict pods that are not Ready (e.g. all backend pods while Postgres is down), so the PDB never blocks a drain while the app is already down. Single-replica Deployments, Postgres and Redis get neither. |
 
 Staging (on the Talos cluster) redeploys on two kinds of commit on `main`:
 
