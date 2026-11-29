@@ -262,6 +262,63 @@ jobs:
           [ "$(video_env staging-talos backend PUBLIC_BASE_URL)" = https://lumios-api-staging.niecke-it.de ]
           [ "$(grep -c 'kind: CronJob' "$RUNNER_TEMP/prod.yaml")" -eq 5 ]
 
+          # High availability: only Deployments with more than one replica get
+          # topologySpreadConstraints and a PodDisruptionBudget. $1 is the
+          # render; pdb_names prints the PDB names sorted, space separated.
+          pdb_names() {
+            yq -N 'select(.kind == "PodDisruptionBudget") | .metadata.name' "$RUNNER_TEMP/$1.yaml" | sort | tr '\n' ' '
+          }
+          spread_count() {
+            yq -N 'select(.kind == "Deployment" and .spec.template.spec.topologySpreadConstraints != null) | .metadata.name' "$RUNNER_TEMP/$1.yaml" | wc -l
+          }
+          # Spread and PDB of component $2, with the default settings. The
+          # outer parentheses keep yq from printing `false` for other documents.
+          assert_ha() {
+            local f="$RUNNER_TEMP/$1.yaml" ok
+            ok=$(yq -e "select(.kind == \"Deployment\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"$2\")
+              | ((.spec.template.spec.topologySpreadConstraints | length == 1)
+              and (.spec.template.spec.topologySpreadConstraints[0]
+                | (.topologyKey == \"kubernetes.io/hostname\"
+                and .maxSkew == 1
+                and .whenUnsatisfiable == \"ScheduleAnyway\"
+                and (.matchLabelKeys | length == 1)
+                and .matchLabelKeys[0] == \"pod-template-hash\"
+                and .labelSelector.matchLabels[\"app.kubernetes.io/component\"] == \"$2\"
+                and .labelSelector.matchLabels[\"app.kubernetes.io/instance\"] == \"lumios\")))" "$f")
+            [ "$ok" = true ]
+            ok=$(yq -e "select(.kind == \"PodDisruptionBudget\" and .metadata.name == \"lumios-$2\")
+              | (.apiVersion == \"policy/v1\"
+              and .spec.maxUnavailable == 1
+              and .spec.selector.matchLabels[\"app.kubernetes.io/component\"] == \"$2\"
+              and .spec.selector.matchLabels[\"app.kubernetes.io/instance\"] == \"lumios\")" "$f")
+            [ "$ok" = true ]
+          }
+          # Defaults: every Deployment has one replica, so neither.
+          [ "$(pdb_names default)" = "" ]
+          [ "$(spread_count default)" -eq 0 ]
+          # Production: backend, frontend and landingpage run two replicas,
+          # the workers one.
+          [ "$(pdb_names prod)" = "lumios-backend lumios-frontend lumios-landingpage " ]
+          [ "$(spread_count prod)" -eq 3 ]
+          for comp in backend frontend landingpage; do
+            assert_ha prod "$comp"
+          done
+          # A scaled worker gets both, a disabled one neither.
+          helm template lumios charts/lumios "${args[@]}" \
+            --set workers.video.replicas=2 \
+            --set workers.photo.enabled=false > "$RUNNER_TEMP/ha-worker.yaml"
+          [ "$(pdb_names ha-worker)" = "lumios-worker-video " ]
+          [ "$(spread_count ha-worker)" -eq 1 ]
+          assert_ha ha-worker worker-video
+          [ "$(yq -N 'select(.metadata.name == "lumios-worker-photo") | .kind' "$RUNNER_TEMP/ha-worker.yaml" | wc -l)" -eq 0 ]
+          # Both switches turn their feature off.
+          helm template lumios charts/lumios "${args[@]}" \
+            --set backend.replicas=2 \
+            --set highAvailability.podDisruptionBudget.enabled=false \
+            --set highAvailability.topologySpread.enabled=false > "$RUNNER_TEMP/ha-off.yaml"
+          [ "$(pdb_names ha-off)" = "" ]
+          [ "$(spread_count ha-off)" -eq 0 ]
+
   # The sha under test. For a pull_request event github.sha is the ephemeral
   # merge commit, which no image should ever be tagged with — promote looks the
   # images up by the PR head sha after the merge.
