@@ -235,6 +235,9 @@ metadata:
     app.kubernetes.io/component: {{ .component }}
 spec:
   maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- with $pdb.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ . }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "lumios.selectorLabels" $root | nindent 6 }}

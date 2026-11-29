@@ -202,15 +202,17 @@ jobs:
           # staging ones with deploy/flux/staging-talos/helmrelease-patch.yaml
           # applied, so they come from the kustomize render of the entry point.
           kubectl kustomize deploy/flux/staging-talos > "$RUNNER_TEMP/staging-talos-flux.yaml"
+          # prod-talos likewise: ../prod with deploy/flux/prod-talos/helmrelease-patch.yaml.
+          kubectl kustomize deploy/flux/prod-talos > "$RUNNER_TEMP/prod-talos-flux.yaml"
           # The Talos entry point must not pull in production: no OCIRepository
           # and no HelmRelease in the lumios namespace.
           # Not `| grep -q`: it exits early and yq dies of SIGPIPE under pipefail.
           [ "$(yq 'select(.kind == "OCIRepository" or (.kind == "HelmRelease" and .metadata.namespace == "lumios")) | .kind' "$RUNNER_TEMP/staging-talos-flux.yaml" | wc -l)" -eq 0 ]
           # The k3s cluster never applies the Talos entry point.
           [ "$(yq '.resources[]' deploy/flux/kustomization.yaml | grep -cx 'staging-talos' || true)" -eq 0 ]
-          for env in staging prod staging-talos; do
-            if [ "$env" = staging-talos ]; then
-              yq 'select(.kind == "HelmRelease") | .spec.values' "$RUNNER_TEMP/staging-talos-flux.yaml" > "$RUNNER_TEMP/$env-values.yaml"
+          for env in staging prod staging-talos prod-talos; do
+            if [ "$env" = staging-talos ] || [ "$env" = prod-talos ]; then
+              yq 'select(.kind == "HelmRelease") | .spec.values' "$RUNNER_TEMP/$env-flux.yaml" > "$RUNNER_TEMP/$env-values.yaml"
             else
               yq '.spec.values' "deploy/flux/$env/helmrelease.yaml" > "$RUNNER_TEMP/$env-values.yaml"
             fi
@@ -230,7 +232,7 @@ jobs:
               --set backend.secretKey=ci-secret-key-ci-secret-key-ci-secret \
               --set backend.jwtSecret=ci-jwt-secret-ci-jwt-secret-ci-jwt-secret > "$RUNNER_TEMP/$env.yaml"
           done
-          for env in staging prod staging-talos; do
+          for env in staging prod staging-talos prod-talos; do
             assert_migration_and_probes "$env" install
           done
           [ "$(grep -c 'component: backup-' "$RUNNER_TEMP/staging.yaml")" -eq 0 ]
@@ -289,6 +291,7 @@ jobs:
             ok=$(yq -e "select(.kind == \"PodDisruptionBudget\" and .metadata.name == \"lumios-$2\")
               | (.apiVersion == \"policy/v1\"
               and .spec.maxUnavailable == 1
+              and .spec.unhealthyPodEvictionPolicy == \"AlwaysAllow\"
               and .spec.selector.matchLabels[\"app.kubernetes.io/component\"] == \"$2\"
               and .spec.selector.matchLabels[\"app.kubernetes.io/instance\"] == \"lumios\")" "$f")
             [ "$ok" = true ]
@@ -298,10 +301,13 @@ jobs:
           [ "$(spread_count default)" -eq 0 ]
           # Production: backend, frontend and landingpage run two replicas,
           # the workers one.
-          [ "$(pdb_names prod)" = "lumios-backend lumios-frontend lumios-landingpage " ]
-          [ "$(spread_count prod)" -eq 3 ]
-          for comp in backend frontend landingpage; do
-            assert_ha prod "$comp"
+          # Production on Talos (multi-node) inherits the same from ../prod.
+          for env in prod prod-talos; do
+            [ "$(pdb_names "$env")" = "lumios-backend lumios-frontend lumios-landingpage " ]
+            [ "$(spread_count "$env")" -eq 3 ]
+            for comp in backend frontend landingpage; do
+              assert_ha "$env" "$comp"
+            done
           done
           # A scaled worker gets both, a disabled one neither.
           helm template lumios charts/lumios "${args[@]}" \

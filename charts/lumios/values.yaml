@@ -12,6 +12,9 @@ priorityClassName: ""
 # matchLabelKeys [pod-template-hash] counts only the pods of the same
 # ReplicaSet, so a rollout spreads the new pods on their own instead of around
 # the old ones. Postgres and Redis are single replica and not covered.
+# unhealthyPodEvictionPolicy AlwaysAllow: pods that are not Ready (e.g. all
+# replicas while Postgres or Redis is down) can always be evicted, so the PDB
+# never blocks a node drain while the app is already down (Kubernetes 1.27+).
 highAvailability:
   topologySpread:
     enabled: true
@@ -23,6 +26,7 @@ highAvailability:
   podDisruptionBudget:
     enabled: true
     maxUnavailable: 1
+    unhealthyPodEvictionPolicy: AlwaysAllow
 
 # ---------------------------------------------------------------------------
 # Database — a single-replica StatefulSet on a local-path PVC. The cluster is
