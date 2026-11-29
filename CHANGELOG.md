@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.7.0](https://github.com/Niecke/lumios/compare/v0.6.1...v0.7.0) (2026-11-29)
+
+
+### Features
+
+* **chart:** spread multi-replica Deployments across nodes and add PodDisruptionBudgets ([#716](https://github.com/Niecke/lumios/issues/716)) ([182ba2f](https://github.com/Niecke/lumios/commit/182ba2f11d62fbc9fd95eb9a0931ae7f05f6dfdf))
+* **deploy:** add Flux entry point deploy/flux/prod-talos for production on Talos ([#714](https://github.com/Niecke/lumios/issues/714)) ([9b40034](https://github.com/Niecke/lumios/commit/9b40034dbe78d996c36de21ab53ede4578000d12))
+* **dev:** add isolated, seeded pentest target mode ([#680](https://github.com/Niecke/lumios/issues/680)) ([c864138](https://github.com/Niecke/lumios/commit/c86413872626b667c77fd6cd1a12d7f35ad43107))
+* move production to lumios.at and redirect the niecke-it.de hosts ([#712](https://github.com/Niecke/lumios/issues/712)) ([959c814](https://github.com/Niecke/lumios/commit/959c814a7c262169bd38e7ae9627322f228c7741))
+* **notifications:** add retention job for seen notifications ([#703](https://github.com/Niecke/lumios/issues/703)) ([5861c0c](https://github.com/Niecke/lumios/commit/5861c0c73c2d17f8e01702d4dee6cf7a3363eb9e))
+
+
+### Bug Fixes
+
+* **deps:** update dependency boto3 to v1.44.11 ([#696](https://github.com/Niecke/lumios/issues/696)) ([6c44269](https://github.com/Niecke/lumios/commit/6c442694f28eb4e2d2f9b6353ff573b4f6ec4538))
+* **deps:** update dependency boto3 to v1.44.12 ([#709](https://github.com/Niecke/lumios/issues/709)) ([f1c239c](https://github.com/Niecke/lumios/commit/f1c239ca523d99adc602e4afa15250c0d62e0437))
+* **deps:** update dependency sentry-sdk to v2.77.0 ([#710](https://github.com/Niecke/lumios/issues/710)) ([0a56ec0](https://github.com/Niecke/lumios/commit/0a56ec070d4855b1d72a96c0a6862444929a73a5))
+
+
+### Performance Improvements
+
+* **db:** add indexes on library, image, video, notification and audit_log foreign keys ([#699](https://github.com/Niecke/lumios/issues/699)) ([b39497e](https://github.com/Niecke/lumios/commit/b39497e44da0c30ae6d16854bbae005d5ff4f9de))
+* **frontend:** cache hashed assets immutably and revalidate index.html ([#700](https://github.com/Niecke/lumios/issues/700)) ([0386b11](https://github.com/Niecke/lumios/commit/0386b11d77a32f130caae8d29d4e3bc9d9e77937))
+* **frontend:** update liked item in cache instead of refetching all pages ([#705](https://github.com/Niecke/lumios/issues/705)) ([f231346](https://github.com/Niecke/lumios/commit/f231346471ecca972ef789233c8e77464417a010))
+
 ## [0.6.1](https://github.com/Niecke/lumios/compare/v0.6.0...v0.6.1) (2026-11-26)
 
 
