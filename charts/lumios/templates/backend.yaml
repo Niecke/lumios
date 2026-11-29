@@ -86,6 +86,9 @@ spec:
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
+      {{- with include "lumios.topologySpread" (dict "root" $ "component" "backend" "replicas" .Values.backend.replicas) }}
+      {{- . | trim | nindent 6 }}
+      {{- end }}
       securityContext:
         # UID 65532, created by useradd in backend/Dockerfile.
         runAsNonRoot: true

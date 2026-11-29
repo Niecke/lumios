@@ -6,6 +6,24 @@ fullnameOverride: ""
 # kubelet evicts staging pods before production.
 priorityClassName: ""
 
+# Multi-replica Deployments only (replicas > 1): spread the replicas across
+# nodes and keep at least one up during node drains and upgrades.
+# ScheduleAnyway, so a small or single-node cluster still schedules every pod.
+# matchLabelKeys [pod-template-hash] counts only the pods of the same
+# ReplicaSet, so a rollout spreads the new pods on their own instead of around
+# the old ones. Postgres and Redis are single replica and not covered.
+highAvailability:
+  topologySpread:
+    enabled: true
+    topologyKey: kubernetes.io/hostname
+    maxSkew: 1
+    whenUnsatisfiable: ScheduleAnyway
+    matchLabelKeys:
+      - pod-template-hash
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+
 # ---------------------------------------------------------------------------
 # Database — a single-replica StatefulSet on a local-path PVC. The cluster is
 # one node, so a second replica would land on the same disk and buy no

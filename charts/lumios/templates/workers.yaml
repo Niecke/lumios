@@ -43,6 +43,9 @@ spec:
       {{- with (default $.Values.priorityClassName $worker.priorityClassName) }}
       priorityClassName: {{ . | quote }}
       {{- end }}
+      {{- with include "lumios.topologySpread" (dict "root" $ "component" (printf "worker-%s" $name) "replicas" $worker.replicas) }}
+      {{- . | trim | nindent 6 }}
+      {{- end }}
       # A running job gets this long to finish when the pod is stopped.
       terminationGracePeriodSeconds: {{ $worker.terminationGracePeriodSeconds }}
       securityContext:

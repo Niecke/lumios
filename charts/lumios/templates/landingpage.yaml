@@ -37,6 +37,9 @@ spec:
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
+      {{- with include "lumios.topologySpread" (dict "root" $ "component" "landingpage" "replicas" .Values.landingpage.replicas) }}
+      {{- . | trim | nindent 6 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 101
