@@ -2,7 +2,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 # PriorityClass for every pod the chart creates. Empty in production. Staging
-# sets a negative one so that, when the shared node runs short of memory, the
+# sets a negative one so that, when the shared cluster runs short of memory, the
 # kubelet evicts staging pods before production.
 priorityClassName: ""
 
@@ -29,9 +29,8 @@ highAvailability:
     unhealthyPodEvictionPolicy: AlwaysAllow
 
 # ---------------------------------------------------------------------------
-# Database — a single-replica StatefulSet on a local-path PVC. The cluster is
-# one node, so a second replica would land on the same disk and buy no
-# availability. Restarts are therefore downtime; that is the accepted trade.
+# Database — a single-replica StatefulSet on one PVC. There is no replication,
+# so restarts are downtime; that is the accepted trade.
 # ---------------------------------------------------------------------------
 postgres:
   image: docker.io/library/postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
@@ -42,8 +41,11 @@ postgres:
   password: ""
   storage:
     size: 10Gi
-    # k3s' bundled provisioner, pointed at the dedicated data volume.
-    storageClass: local-path
+    # Empty: no storageClassName is rendered, so the cluster's default
+    # StorageClass is used (local-path on k3d). The environments set their own
+    # (hcloud-volumes on Talos). A volumeClaimTemplate is immutable: changing it
+    # on an installed release needs the StatefulSet recreated.
+    storageClass: ""
   resources:
     requests:
       cpu: 100m
