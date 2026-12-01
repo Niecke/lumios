@@ -26,6 +26,7 @@ from config import (
     ADMIN_EMAIL,
     BREVO_API_KEY,
     FRONTEND_URL,
+    LANDINGPAGE_URL,
     MAIL_SENDER_EMAIL,
     MAIL_SENDER_NAME,
 )
@@ -274,7 +275,7 @@ def send_agb_change_email(
         <p>{t("body", agb_version=_escape(agb_version))}</p>
         <p>{t("summary", summary=_escape(summary))}</p>
         <p>{t("button_intro")}</p>
-        {_btn(f"{FRONTEND_URL}/agb", t("button"))}
+        {_btn(f"{LANDINGPAGE_URL}/agb.html", t("button"))}
         <p>{t("body_after")}</p>{effective}
     """
     )

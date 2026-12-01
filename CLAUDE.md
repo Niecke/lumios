@@ -49,6 +49,7 @@ lumios/
 │   │   │       ├── support.py        # /api/v1/support — support tickets
 │   │   │       └── feedback.py       # /api/v1/feedback — user feedback/ratings
 │   │   ├── services/
+│   │   │   ├── agb.py        # apply_agb_acceptance_now(): shared by the CLI command and the daily worker task
 │   │   │   ├── audit.py      # Audit log creation helpers
 │   │   │   ├── auth.py       # Auth service logic
 │   │   │   ├── covers.py     # Library cover: enqueue, generate from previews, presigned cover_url
@@ -152,7 +153,7 @@ python -m procrastinate --app=worker.worker_app shell         # inspect/retry jo
 flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 1 year
 flask purge-audit-logs                   # Purge audit logs older than 90 days
 flask purge-notifications                # Purge notifications seen more than NOTIFICATION_RETENTION_DAYS (90) days ago
-flask apply-agb-acceptance               # Apply AGB acceptance after effective date
+flask apply-agb-acceptance               # Apply AGB acceptance after effective date (manual run; the default worker does it daily at 03:00 UTC)
 flask create-admin-user --email <email>  # New admin with a random password, printed once (fails if the email exists)
 flask set-admin-password [--email admin] # Set/reset an existing admin's password: hidden prompt on a TTY, else one line of stdin; never an argument
 flask seed-test-data                     # Seed demo data (only runs when DEBUG=true; also run by entrypoint if SEED_TEST_DATA=true)
@@ -447,7 +448,7 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 
 | Queue | Deployment | Concurrency | Used for |
 |---|---|---|---|
-| `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only) |
+| `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only) |
 | `video` | `worker-video` | 1 | `process_video`: ffmpeg probe + thumbnail |
 | `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); image thumbnails/previews will follow (#521) |
 
@@ -769,8 +770,7 @@ lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumio
 - Customer sessions are anonymous — no name or email collected
 - Photographer right-to-erasure: soft-delete → hard-delete after 1 year
 - AGB (Terms of Service) acceptance tracked per user (`agb_accepted_at`, `agb_version`)
-- DPAs required with the processors in use: Hetzner, Cloudflare, Brevo, Sentry
-- Google Cloud stays a processor only if it is still used for the off-site database and photo backups (#411). Owner decision, to be reflected in the privacy policy (#517)
+- DPAs required with the processors in use: Hetzner, Cloudflare, Brevo, Sentry, and Google Cloud for the off-site backups (#411). All are listed in `landingpage/src/datenschutz.html` and `avv.html`; keep them in step when a processor changes
 - Privacy policy + Impressum pages required before go-live
 
 ---
