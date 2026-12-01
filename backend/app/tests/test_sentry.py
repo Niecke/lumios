@@ -29,10 +29,61 @@ def test_init_with_dsn_disables_pii_and_scrubs():
 
         sentry.init_sentry(Flask("t"))
     kwargs = init.call_args.kwargs
-    assert kwargs["send_default_pii"] is False
-    assert kwargs["include_local_variables"] is False
+    assert kwargs["data_collection"] is sentry.DATA_COLLECTION
+    assert kwargs["data_collection"]["stack_frame_variables"] is False
+    assert kwargs["data_collection"]["user_info"] is False
+    assert kwargs["data_collection"]["http_bodies"] == []
+    for removed in ("send_default_pii", "include_local_variables", "before_send_transaction"):
+        assert removed not in kwargs
     assert kwargs["before_send"] is scrub_event
-    assert kwargs["before_send_transaction"] is scrub_event
+    (logging_integration,) = kwargs["integrations"]
+    assert logging_integration._logs_handler is None
+    assert logging_integration._event_handler is None
+    assert kwargs["_experiments"]["agent_setup_complete"] is True
+
+
+def _init_kwargs():
+    with (
+        patch.object(sentry, "SENTRY_DSN", "https://key@o1.ingest.de.sentry.io/1"),
+        patch("sentry_sdk.init") as init,
+    ):
+        from flask import Flask
+
+        sentry.init_sentry(Flask("t"))
+    return dict(init.call_args.kwargs)
+
+
+def test_init_options_accepted_by_sdk():
+    """The real SDK accepts every option (3.x raises TypeError on unknown ones)."""
+    try:
+        sentry_sdk.init(**_init_kwargs(), transport=_NullTransport())
+        assert sentry_sdk.get_client().is_active()
+    finally:
+        sentry_sdk.get_client().close()
+        sentry_sdk.init()
+
+
+def test_real_event_from_init_sentry_has_no_frame_locals_or_user():
+    events = []
+    kwargs = _init_kwargs()
+    kwargs["before_send"] = lambda e, h: events.append(scrub_event(e))
+    try:
+        sentry_sdk.init(**kwargs, transport=_NullTransport())
+
+        def send(to_email):
+            raise RuntimeError("boom")
+
+        try:
+            send("victim@example.com")
+        except RuntimeError as exc:
+            sentry_sdk.capture_exception(exc)
+    finally:
+        sentry_sdk.get_client().close()
+        sentry_sdk.init()
+    assert events
+    frames = events[0]["exception"]["values"][0]["stacktrace"]["frames"]
+    assert frames and all("vars" not in frame for frame in frames)
+    assert "user" not in events[0]
 
 
 def test_scrubber_headers_and_cookies():
@@ -132,7 +183,7 @@ def test_real_event_has_no_frame_locals():
     events = []
     sentry_sdk.init(
         dsn="https://key@o1.ingest.de.sentry.io/1",
-        include_local_variables=False,
+        data_collection={"stack_frame_variables": False},
         before_send=lambda e, h: events.append(scrub_event(e)),
         transport=_NullTransport(),
     )

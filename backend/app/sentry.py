@@ -25,6 +25,27 @@ _UUID_RE = re.compile(
 )
 _QUERY_SECRET_RE = re.compile(r"([?&](?:token|code)=)[^&#\s]*")
 
+# Terms that mark network identity (client IP, proxy chain, remote user).
+_NETWORK_TERMS = ["forwarded", "-ip", "remote-", "via", "-user"]
+
+# sentry-sdk 3.x replaces send_default_pii and include_local_variables with
+# data_collection, and its defaults collect more than send_default_pii=False
+# did. This is the restrictive setup the migration guide recommends.
+DATA_COLLECTION = {
+    "user_info": False,
+    "http_bodies": [],
+    "graphql": {"document": False, "variables": False},
+    "gen_ai": {"inputs": False, "outputs": False},
+    "mcp": {"inputs": False, "outputs": False},
+    "database_query_data": False,
+    "queues": False,
+    "http_headers": {"request": {"mode": "denylist", "terms": _NETWORK_TERMS}},
+    "cookies": {"mode": "denylist", "terms": _NETWORK_TERMS},
+    "url_query_params": {"mode": "denylist", "terms": _NETWORK_TERMS},
+    # Frame locals carry recipients, tokens and form input.
+    "stack_frame_variables": False,
+}
+
 _SENSITIVE_HEADERS = {"authorization", "cookie", "x-forwarded-for", "x-real-ip"}
 
 
@@ -120,14 +141,14 @@ def init_sentry(app) -> None:
         environment=SENTRY_ENVIRONMENT or None,
         release=SENTRY_RELEASE,
         traces_sample_rate=SENTRY_TRACES_SAMPLE_RATE,
-        send_default_pii=False,
-        # Frame locals carry recipients, tokens and form input.
-        include_local_variables=False,
+        data_collection=DATA_COLLECTION,
         before_send=scrub_event,
-        before_send_transaction=scrub_event,
         # Failures are reported explicitly (mail, jobs). Logged errors stay
         # breadcrumbs, otherwise every logger.exception() is reported twice.
-        integrations=[LoggingIntegration(event_level=None)],
+        # level=None: no Sentry Logs (3.x ships INFO and above by default).
+        integrations=[LoggingIntegration(level=None, event_level=None)],
+        # Silences the coding-agent hint the SDK may print at startup.
+        _experiments={"agent_setup_complete": True},
     )
     app.logger.info(
         f"Sentry: enabled ({SENTRY_ENVIRONMENT or 'no environment'})",
