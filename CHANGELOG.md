@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0](https://github.com/Niecke/lumios/compare/v0.7.0...v0.8.0) (2026-12-01)
+
+
+### Features
+
+* **chart:** create postgres_exporter monitoring role from a Secret ([#732](https://github.com/Niecke/lumios/issues/732)) ([612b446](https://github.com/Niecke/lumios/commit/612b446027c16d92bec705406a0152cfd118bf8d))
+
+
+### Bug Fixes
+
+* **deps:** update dependency boto3 to v1.44.13 ([#725](https://github.com/Niecke/lumios/issues/725)) ([67d9f30](https://github.com/Niecke/lumios/commit/67d9f308ecb06bfdea5a21afc81ced4129fb1d8d))
+* **deps:** update dependency imageio-ffmpeg to v0.8.2 ([#724](https://github.com/Niecke/lumios/issues/724)) ([0ed0904](https://github.com/Niecke/lumios/commit/0ed0904003ae539710c85484bb84175e5a1de347))
+
 ## [0.7.0](https://github.com/Niecke/lumios/compare/v0.6.1...v0.7.0) (2026-11-29)
 
 
