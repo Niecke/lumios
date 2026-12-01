@@ -34,6 +34,10 @@ spec:
       valuesKey: values.yaml
   # Inline values win over valuesFrom, so this is the deployment's own config.
   values:
+    monitoring:
+      exporterUser:
+        # Secret postgres-exporter (key password) made by Terraform, Niecke/infrastructure#227.
+        secretName: postgres-exporter
     ingress:
       hosts:
         landingpage: lumios.at

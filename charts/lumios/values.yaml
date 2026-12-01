@@ -257,6 +257,23 @@ migration:
       memory: 256Mi
 
 # ---------------------------------------------------------------------------
+# Monitoring — the read-only PostgreSQL role the cluster's postgres_exporter
+# logs in with. A post-install/post-upgrade hook Job creates or updates it.
+# ---------------------------------------------------------------------------
+monitoring:
+  exporterUser:
+    # Secret in the release namespace with the postgres_exporter password
+    # (made by Terraform, Niecke/infrastructure#227). Empty: no Job.
+    secretName: ""
+    secretKey: password
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        memory: 64Mi
+
+# ---------------------------------------------------------------------------
 # Cleanup — the flask maintenance commands, one CronJob each, on the backend
 # image. Runs as Kubernetes CronJobs.
 # ---------------------------------------------------------------------------

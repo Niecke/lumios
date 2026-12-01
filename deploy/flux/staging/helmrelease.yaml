@@ -36,6 +36,10 @@ spec:
   # Staging shares the cluster with production. Everything below is sized small, and
   # the priority class makes it the first thing evicted.
   values:
+    monitoring:
+      exporterUser:
+        # Secret postgres-exporter (key password) made by Terraform, Niecke/infrastructure#227.
+        secretName: postgres-exporter
     priorityClassName: lumios-staging
     ingress:
       noindex: true
