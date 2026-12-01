@@ -619,7 +619,7 @@ archive name and size (`rclone lsl`) at the end of the log.
 
 #### Restoring the database
 
-The restore was tried against a throwaway PostgreSQL 18: dump, archive upload,
+The restore was tried against a throwaway PostgreSQL 19: dump, archive upload,
 download, `brotli -d`, restore into a database that still held stale data, then
 a check of the `alembic_version` and row counts. Repeat it from time to time.
 
@@ -636,7 +636,7 @@ a check of the `alembic_version` and row counts. Repeat it from time to time.
    brotli -d dump.sql.br                   # -> dump.sql
    ```
 
-2. Get a running, empty or stale Postgres 18: on a rebuilt cluster wait for
+2. Get a running, empty or stale Postgres 19: on a rebuilt cluster wait for
    `lumios-postgres-0` to be ready (see "Rebuilding the cluster"); on
    the existing one, stop the writers first so nothing is written during the
    restore:
@@ -673,6 +673,80 @@ a check of the `alembic_version` and row counts. Repeat it from time to time.
 An archive from before a migration restores an older schema than the running
 release expects; the next release's migrate Job upgrades it, or run
 `entrypoint.py migrate` by hand.
+
+#### Upgrading PostgreSQL to a new major version
+
+A new major version cannot start on the old data directory: the pod crash-loops.
+The upgrade is a dump and restore onto a fresh volume. Merging a change of the
+`postgres.image` pin to `main` deploys staging at once, so run steps 1 to 3 on
+staging **before** that merge, and on production before the release PR is
+merged. Use `<ns>` = `lumios-staging` first, then `lumios`; `<hr>` is the
+HelmRelease name (`lumios`).
+
+1. Dump with the old server still running. On production take the backup the
+   CronJob makes (see "Running a backup now") and fetch it as in
+   "Restoring the database". Staging has no backup CronJob
+   (`backup.enabled: false`); dump by hand with the same flags as
+   `backup/backup.sh`:
+
+   ```bash
+   kubectl -n <ns> exec lumios-postgres-0 -- \
+     pg_dump -U lumios -d lumios --format=plain --no-owner --no-privileges > dump-old.sql
+   kubectl -n <ns> exec lumios-postgres-0 -- psql -U lumios -d lumios \
+     -c 'SELECT version_num FROM alembic_version' \
+     -c 'SELECT count(*) FROM users' -c 'SELECT count(*) FROM libraries' \
+     -c 'SELECT count(*) FROM images' -c 'SELECT count(*) FROM videos'
+   ```
+
+   Note the numbers. Keep `dump-old.sql` (and the archive) until the upgrade is
+   verified: it is the rollback.
+
+2. Stop Flux from scaling things back up, then stop every writer:
+
+   ```bash
+   flux suspend hr <hr> -n <ns>
+   kubectl -n <ns> scale deploy/lumios-backend deploy/lumios-worker-default \
+     deploy/lumios-worker-video deploy/lumios-worker-photo --replicas=0
+   ```
+
+3. Delete the StatefulSet and its volume (the claim is `data-lumios-postgres-0`,
+   from the `data` volumeClaimTemplate; check with `kubectl -n <ns> get pvc`):
+
+   ```bash
+   kubectl -n <ns> delete sts lumios-postgres
+   kubectl -n <ns> delete pvc data-lumios-postgres-0
+   ```
+
+4. Roll out the new image (merge the change, or deploy the release) and resume
+   Flux: `flux resume hr <hr> -n <ns>`. The new pod starts on an empty volume
+   and the migrate Job creates the schema. The `post-upgrade` hook creates the
+   `postgres_exporter` role.
+
+5. Restore as in step 3 of "Restoring the database", with `dump-old.sql`. The
+   schema the migrate Job created is dropped first, so it does not matter that
+   it exists. Keep the writers at 0 until this is done (Flux may scale them up
+   after the resume; scale them down again if so).
+
+6. Verify: run the query of step 1 again and compare the numbers and
+   `alembic_version`. The `postgres_exporter` role is not in the dump; check it
+   exists, and if not run `flux reconcile hr <hr> -n <ns> --force`:
+
+   ```bash
+   kubectl -n <ns> exec lumios-postgres-0 -- psql -U lumios -d lumios \
+     -c "SELECT 1 FROM pg_roles WHERE rolname='postgres_exporter'"
+   ```
+
+7. Scale backend and workers back up (Flux on its next reconcile, or
+   `kubectl scale ... --replicas=<n>`). On production run the backup CronJob
+   once against the new server and check `pg_up` in Prometheus.
+
+**Rollback.** Revert the image pin to the old major version and repeat steps
+2 to 5 with `dump-old.sql`: the new data directory cannot be read by the old
+server either.
+
+**Local development.** The compose volume holds the old data directory, which
+the new image cannot use. Either wipe it (`podman-compose down -v`, then `up`),
+or `pg_dump` before the upgrade and restore into the fresh database after.
 
 #### Restoring photos
 
