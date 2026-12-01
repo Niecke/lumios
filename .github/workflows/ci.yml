@@ -269,6 +269,11 @@ jobs:
           # The password never appears in the rendered Job.
           [ "$(exporter_job exporter . | grep -c ci-password || true)" -eq 0 ]
           [ "$(exporter_job exporter . | grep -c 'set -x' || true)" -eq 0 ]
+          # The script is valid shell (a broken SQL heredoc terminator fails here).
+          exporter_job exporter '.spec.template.spec.containers[0].command[2]' > "$RUNNER_TEMP/exporter-role.sh"
+          sh -n "$RUNNER_TEMP/exporter-role.sh"
+          # The password stays out of psql's argv.
+          [ "$(grep -c 'getenv pw EXPORTER_PASSWORD' "$RUNNER_TEMP/exporter-role.sh")" -eq 1 ]
           [ "$(grep -c 'component: backup-' "$RUNNER_TEMP/staging.yaml")" -eq 0 ]
           [ "$(grep -c 'component: backup-' "$RUNNER_TEMP/staging-talos.yaml")" -eq 0 ]
 

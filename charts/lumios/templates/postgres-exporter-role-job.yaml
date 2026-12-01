@@ -2,8 +2,10 @@
 {{- /*
 Creates or updates the read-only role `postgres_exporter` that the cluster's
 postgres_exporter logs in with (Niecke/infrastructure#227). The password comes
-from a Secret that Terraform makes; rotating it and syncing the release resets
-the role's password.
+from a Secret that Terraform makes. Changing the Secret does not start a Helm
+upgrade by itself (Flux only upgrades when the chart revision or the values
+change): after a rotation run `flux reconcile hr <name> --force` to reset the
+role's password.
 
 A post-install/post-upgrade hook, unlike the pre-upgrade migrate hook: after an
 install or upgrade the regular Secret `<release>-postgres` (POSTGRES_PASSWORD)
@@ -14,8 +16,8 @@ does not deadlock here: the pods become ready through the regular
 
 hook-succeeded removes the finished Job, so no completed Job is left for Flux
 drift detection. The script never prints the password: no `set -x`, no psql
-`-e`/`-a`, and the password reaches psql as a variable (`:'pw'`) from the
-environment, quoted as a literal by psql itself. The heredoc is quoted so the
+`-e`/`-a`, and the password reaches psql through `\getenv` (never in its
+argv) as a variable (`:'pw'`), quoted as a literal by psql itself. The heredoc is quoted so the
 shell expands nothing, and there is no DO $$ block because psql does not
 substitute variables inside dollar quotes.
 */ -}}
@@ -77,7 +79,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.monitoring.exporterUser.secretName | quote }}
-                  key: {{ .Values.monitoring.exporterUser.secretKey | quote }}
+                  key: {{ .Values.monitoring.exporterUser.secretKey | default "password" | quote }}
           command:
             - /bin/sh
             - -ec
@@ -88,7 +90,8 @@ spec:
                 [ "$i" -ge 30 ] && { echo "postgres not ready" >&2; exit 1; }
                 sleep 2
               done
-              psql -X -q -v ON_ERROR_STOP=1 -v pw="$EXPORTER_PASSWORD" <<'SQL'
+              psql -X -q -v ON_ERROR_STOP=1 <<'SQL'
+              \getenv pw EXPORTER_PASSWORD
               SELECT 'CREATE ROLE postgres_exporter' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres_exporter') \gexec
               ALTER ROLE postgres_exporter WITH LOGIN PASSWORD :'pw';
               GRANT pg_monitor TO postgres_exporter;
