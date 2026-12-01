@@ -1,7 +1,7 @@
 """
 Tests for Flask CLI commands (commands.py).
 
-Covers the purge-deleted-accounts command:
+Covers the purge-deleted-accounts command (purge-notifications further below):
 - accounts past retention window are hard-deleted
 - accounts within retention window are kept
 - active (non-deleted) accounts are untouched
@@ -26,6 +26,9 @@ from models import (
     Role,
     roles_users,
     AgbUpdate,
+    AuditLog,
+    AuditLogType,
+    JobRun,
 )
 from sqlalchemy import select
 
@@ -234,6 +237,28 @@ class TestGcsDeletion:
             img.storage_path("thumbs"),
         }
 
+    def test_deletes_library_cover(self, app):
+        user = _soft_deleted_user("cover@test.com", deleted_days_ago=31)
+        lib = _make_library(user)
+        lib.cover_key = f"photos/{user.id}/{lib.id}/covers/cover-abcd1234.jpg"
+        db.session.commit()
+
+        with patch("services.storage.delete_object") as mock_del:
+            app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
+
+        assert lib.cover_key in {c.args[0] for c in mock_del.call_args_list}
+
+    def test_cover_delete_failure_does_not_abort_purge(self, app):
+        user = _soft_deleted_user("coverfail@test.com", deleted_days_ago=31)
+        lib = _make_library(user)
+        lib.cover_key = f"photos/{user.id}/{lib.id}/covers/cover-abcd1234.jpg"
+        db.session.commit()
+
+        with patch("services.storage.delete_object", side_effect=Exception("S3 error")):
+            app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
+
+        assert db.session.execute(select(Library).where(Library.user_id == user.id)).first() is None
+
     def test_gcs_failure_does_not_abort_db_deletion(self, app):
         user = _soft_deleted_user("gcsfail@test.com", deleted_days_ago=31)
         lib = _make_library(user)
@@ -356,6 +381,115 @@ class TestApplyAgbAcceptance:
 
 
 # ---------------------------------------------------------------------------
+# purge-notifications
+# ---------------------------------------------------------------------------
+
+
+def _notification(user: User, seen_days_ago: int | None, created_days_ago: int = 0):
+    now = datetime.now(timezone.utc)
+    n = Notification(
+        user_id=user.id,
+        type=NotificationType.library_viewed,
+        created_at=now - timedelta(days=created_days_ago),
+        seen_at=None if seen_days_ago is None else now - timedelta(days=seen_days_ago),
+    )
+    db.session.add(n)
+    db.session.commit()
+    return n.id
+
+
+def _run_purge_notifications(app):
+    return app.test_cli_runner().invoke(args=["purge-notifications"])
+
+
+class TestPurgeNotifications:
+    def test_deletes_notification_seen_91_days_ago(self, app):
+        user = _active_user("notif-old@test.com")
+        nid = _notification(user, seen_days_ago=91, created_days_ago=100)
+
+        result = _run_purge_notifications(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        assert db.session.get(Notification, nid) is None
+
+    def test_keeps_notification_seen_89_days_ago(self, app):
+        user = _active_user("notif-recent@test.com")
+        nid = _notification(user, seen_days_ago=89, created_days_ago=200)
+
+        result = _run_purge_notifications(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        assert db.session.get(Notification, nid) is not None
+
+    def test_keeps_old_unseen_notification(self, app):
+        user = _active_user("notif-unseen@test.com")
+        nid = _notification(user, seen_days_ago=None, created_days_ago=200)
+
+        result = _run_purge_notifications(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        assert db.session.get(Notification, nid) is not None
+
+    def test_honours_configured_retention(self, app):
+        user = _active_user("notif-config@test.com")
+        old = _notification(user, seen_days_ago=8)
+        recent = _notification(user, seen_days_ago=6)
+
+        with patch("commands.NOTIFICATION_RETENTION_DAYS", 7):
+            result = _run_purge_notifications(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        assert db.session.get(Notification, old) is None
+        assert db.session.get(Notification, recent) is not None
+
+    def test_records_successful_job_run(self, app):
+        user = _active_user("notif-jobrun@test.com")
+        _notification(user, seen_days_ago=120)
+        _notification(user, seen_days_ago=95)
+        _notification(user, seen_days_ago=10)
+        _notification(user, seen_days_ago=None, created_days_ago=300)
+
+        result = _run_purge_notifications(app)
+
+        assert result.exit_code == 0
+        runs = db.session.execute(
+            select(JobRun).where(JobRun.job_name == "purge-notifications")
+        ).scalars().all()
+        assert len(runs) == 1
+        assert runs[0].status == "success"
+        assert runs[0].records_affected == 2
+        assert db.session.scalar(select(db.func.count(Notification.id))) == 2
+
+    def test_empty_table_exits_cleanly(self, app):
+        result = _run_purge_notifications(app)
+
+        assert result.exit_code == 0
+        run = db.session.execute(
+            select(JobRun).where(JobRun.job_name == "purge-notifications")
+        ).scalar_one()
+        assert run.status == "success"
+        assert run.records_affected == 0
+
+    def test_failure_records_error_job_run(self, app):
+        with (
+            patch("commands.delete", side_effect=RuntimeError("boom")),
+            patch("commands.sentry_sdk"),
+        ):
+            result = _run_purge_notifications(app)
+
+        assert result.exit_code == 1
+        run = db.session.execute(
+            select(JobRun).where(JobRun.job_name == "purge-notifications")
+        ).scalar_one()
+        assert run.status == "error"
+        assert run.error_message == "boom"
+
+
+# ---------------------------------------------------------------------------
 # Sentry reporting on failure
 # ---------------------------------------------------------------------------
 
@@ -366,6 +500,7 @@ class TestFailureReportedToSentry:
         [
             ("purge-deleted-accounts", "commands._purge_user"),
             ("purge-audit-logs", "commands.delete"),
+            ("purge-notifications", "commands.delete"),
             ("apply-agb-acceptance", "services.agb.select"),
         ],
     )
@@ -385,3 +520,184 @@ class TestFailureReportedToSentry:
         assert result.exit_code == 1
         sentry.capture_exception.assert_called_once_with(boom)
         sentry.flush.assert_called_once_with(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# create-admin-user / set-admin-password
+# ---------------------------------------------------------------------------
+
+
+def _invoke(app, args, stdin=""):
+    return app.test_cli_runner().invoke(args=args, input=stdin)
+
+
+def _reload(user_id):
+    db.session.expire_all()
+    return db.session.get(User, user_id)
+
+
+def _admin_with_role(email="admin"):
+    role = db.session.execute(select(Role).where(Role.name == "admin")).scalar_one_or_none()
+    if role is None:
+        role = Role(name="admin", description="Administrator")
+        db.session.add(role)
+    user = User(email=email, active=True)
+    user.set_password("OldPassword1!")
+    user.roles.append(role)
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+def _password_from(output: str) -> str:
+    return next(
+        line.split(": ", 1)[1] for line in output.splitlines() if line.startswith("Password: ")
+    )
+
+
+class TestCreateAdminUser:
+    def test_creates_admin_with_working_random_password(self, app):
+        result = _invoke(app, ["create-admin-user", "--email", "new@test.com"])
+        assert result.exit_code == 0
+        password = _password_from(result.output)
+        user = db.session.execute(select(User).where(User.email == "new@test.com")).scalar_one()
+        assert user.active and user.account_type == "local"
+        assert [r.name for r in user.roles] == ["admin"]
+        assert user.verify_password(password)
+
+    def test_each_password_differs_and_verifies(self, app):
+        first = _password_from(_invoke(app, ["create-admin-user", "--email", "a@test.com"]).output)
+        second = _password_from(_invoke(app, ["create-admin-user", "--email", "b@test.com"]).output)
+        assert first != second
+        a = db.session.execute(select(User).where(User.email == "a@test.com")).scalar_one()
+        b = db.session.execute(select(User).where(User.email == "b@test.com")).scalar_one()
+        assert a.verify_password(first) and b.verify_password(second)
+        assert not a.verify_password(second)
+
+    def test_existing_email_rejected_and_unchanged(self, app):
+        user = _admin_with_role("dup@test.com")
+        old_hash = user.auth_string
+        result = _invoke(app, ["create-admin-user", "--email", "dup@test.com"])
+        assert result.exit_code != 0
+        assert "Password:" not in result.output
+        assert _reload(user.id).auth_string == old_hash
+
+    def test_existing_non_admin_email_rejected(self, app):
+        user = _active_user("plain@test.com")
+        result = _invoke(app, ["create-admin-user", "--email", "plain@test.com"])
+        assert result.exit_code != 0
+        assert _reload(user.id).roles == []
+
+    def test_email_required(self, app):
+        assert _invoke(app, ["create-admin-user"]).exit_code == 2
+
+
+class TestSetAdminPassword:
+    def test_resets_password_of_default_admin(self, app):
+        user = _admin_with_role("admin")
+        result = _invoke(app, ["set-admin-password"], "NewPassword1!\n")
+        assert result.exit_code == 0
+        user = _reload(user.id)
+        assert user.verify_password("NewPassword1!")
+        assert not user.verify_password("OldPassword1!")
+        assert "NewPassword1!" not in result.output
+
+    def test_second_run_replaces_first(self, app):
+        user = _admin_with_role("admin")
+        _invoke(app, ["set-admin-password"], "FirstPass123\n")
+        _invoke(app, ["set-admin-password"], "SecondPass123\n")
+        user = _reload(user.id)
+        assert user.verify_password("SecondPass123")
+        assert not user.verify_password("FirstPass123")
+
+    def test_custom_email(self, app):
+        user = _admin_with_role("boss@test.com")
+        result = _invoke(app, ["set-admin-password", "--email", "boss@test.com"], "NewPassword1!\n")
+        assert result.exit_code == 0
+        assert _reload(user.id).verify_password("NewPassword1!")
+
+    def test_admin_without_auth_string_gets_password(self, app):
+        user = _admin_with_role("admin")
+        user.auth_string = None
+        db.session.commit()
+        assert _invoke(app, ["set-admin-password"], "NewPassword1!\n").exit_code == 0
+        assert _reload(user.id).verify_password("NewPassword1!")
+
+    def test_short_password_rejected(self, app):
+        user = _admin_with_role("admin")
+        old_hash = user.auth_string
+        result = _invoke(app, ["set-admin-password"], "short\n")
+        assert result.exit_code != 0
+        assert "short" not in result.output
+        assert _reload(user.id).auth_string == old_hash
+
+    def test_empty_stdin_rejected(self, app):
+        user = _admin_with_role("admin")
+        old_hash = user.auth_string
+        assert _invoke(app, ["set-admin-password"], "").exit_code != 0
+        assert _reload(user.id).auth_string == old_hash
+
+    def test_unknown_email_rejected(self, app):
+        result = _invoke(app, ["set-admin-password", "--email", "nobody@test.com"], "NewPassword1!\n")
+        assert result.exit_code != 0
+        assert db.session.execute(select(User).where(User.email == "nobody@test.com")).first() is None
+
+    def test_user_without_admin_role_rejected(self, app):
+        user = _active_user("plain@test.com")
+        old_hash = user.auth_string
+        result = _invoke(app, ["set-admin-password", "--email", "plain@test.com"], "NewPassword1!\n")
+        assert result.exit_code != 0
+        assert _reload(user.id).auth_string == old_hash
+
+    def test_soft_deleted_admin_rejected(self, app):
+        user = _admin_with_role("admin")
+        user.deleted_at = datetime.now(timezone.utc)
+        db.session.commit()
+        old_hash = user.auth_string
+        assert _invoke(app, ["set-admin-password"], "NewPassword1!\n").exit_code != 0
+        assert _reload(user.id).auth_string == old_hash
+
+    def test_audit_log_written_without_request_context(self, app):
+        user = _admin_with_role("admin")
+        _invoke(app, ["set-admin-password"], "NewPassword1!\n")
+        entry = db.session.execute(
+            select(AuditLog).where(AuditLog.audit_type == AuditLogType.password_set_by_admin)
+        ).scalar_one()
+        assert entry.creator_id == user.id
+        assert entry.related_object_type == "user"
+        assert entry.related_object_id == str(user.id)
+
+    def test_tty_uses_hidden_prompt(self, app):
+        user = _admin_with_role("admin")
+        # CliRunner swaps sys.stdin while invoking, so replace the module's view of sys
+        with patch("commands.sys") as fake_sys, patch(
+            "commands.click.prompt", return_value="PromptPass123"
+        ) as prompt:
+            fake_sys.stdin.isatty.return_value = True
+            result = _invoke(app, ["set-admin-password"])
+        assert result.exit_code == 0
+        kwargs = prompt.call_args.kwargs
+        assert kwargs["hide_input"] is True and kwargs["confirmation_prompt"] is True
+        assert _reload(user.id).verify_password("PromptPass123")
+
+    def test_no_password_option(self, app):
+        _admin_with_role("admin")
+        result = _invoke(app, ["set-admin-password", "--password", "NewPassword1!"])
+        assert result.exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# seed-test-data (the pentest seed is tested in pentest/test_seed.py)
+# ---------------------------------------------------------------------------
+
+
+class TestSeedTestData:
+    def test_still_creates_exactly_its_two_users(self, app):
+        result = _invoke(app, ["seed-test-data"])
+        assert result.exit_code == 0, result.output
+        # Leave out the system `admin` user the initial migration inserts.
+        emails = {
+            u.email
+            for u in db.session.execute(select(User).where(User.is_system.is_(False))).scalars()
+        }
+        assert emails == {"photographer@test.com", "admin@test.com"}

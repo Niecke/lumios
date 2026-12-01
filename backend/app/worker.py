@@ -6,7 +6,7 @@ worker --queue <name>), so heavy work cannot starve light work:
 
     default  short jobs (mail, ...)
     video    ffmpeg probing and thumbnail extraction, one job at a time
-    photo    quick image thumbnails/previews; prepared, not used yet
+    photo    quick image jobs: library covers (thumbnails/previews follow)
 """
 
 import asyncio
@@ -15,9 +15,12 @@ import logging
 import re
 import socket
 import threading
+import time
 
 from datetime import datetime, timedelta, timezone
 
+from services.schema import schema_status
+from services.worker_probe import ProbeState, start_probe_server  # noqa: F401  (entrypoint.py uses worker.start_probe_server)
 from procrastinate import App, PsycopgConnector, RetryStrategy
 from procrastinate.jobs import Status
 from sqlalchemy import delete
@@ -42,6 +45,10 @@ QUEUES = (QUEUE_DEFAULT, QUEUE_VIDEO, QUEUE_PHOTO)
 VIDEO_MAX_RUNS = 3
 # Procrastinate counts retries in job.attempts (0 on the first run)
 VIDEO_RETRY = RetryStrategy(max_attempts=VIDEO_MAX_RUNS - 1, wait=5, exponential_wait=2)
+
+# Total runs of a library cover job, the first one included
+COVER_MAX_RUNS = 3
+COVER_RETRY = RetryStrategy(max_attempts=COVER_MAX_RUNS - 1, wait=5, exponential_wait=2)
 
 # Total runs of a mail job, the first one included
 MAIL_MAX_RUNS = 3
@@ -78,6 +85,8 @@ worker_app = App(
 # Error text shown on the admin Workers page: one short line, no URLs, paths or keys
 ERROR_MAX_LENGTH = 200
 
+# Port of the probe server (/live, /ready); only the kubelet reaches it
+WORKER_PROBE_PORT = 8081
 HEARTBEAT_INTERVAL_SECONDS = 10
 # Rows of pods that are gone for good (new pod names on every rollout) are dropped after this
 HEARTBEAT_PRUNE_SECONDS = 24 * 3600
@@ -260,6 +269,41 @@ def process_video_task(context, video_uuid: str) -> None:
             db.session.remove()
 
 
+@worker_app.task(
+    queue=QUEUE_PHOTO,
+    name="generate_library_cover",
+    retry=COVER_RETRY,
+    pass_context=True,
+)
+def generate_library_cover_task(context, library_id: int) -> None:
+    """Build the cover image of a library from its watermarked previews.
+
+    Errors propagate so Procrastinate retries with backoff; after the last run
+    the library keeps its old cover (or the placeholder).
+    """
+    from models import db
+    from services.covers import generate_library_cover
+
+    with get_flask_app().app_context():
+        try:
+            generate_library_cover(library_id)
+            clear_job_error(context.job.id)
+        except Exception as exc:
+            db.session.rollback()
+            record_job_error(
+                context.job.id, QUEUE_PHOTO, "generate_library_cover", summarize_error(exc)
+            )
+            logger.error(
+                "Cover job for library %s failed in run %d: %s",
+                library_id,
+                context.job.attempts + 1,
+                type(exc).__name__,
+            )
+            raise
+        finally:
+            db.session.remove()
+
+
 def _run_mail_job(context, task_name: str, fn, **kwargs) -> None:
     """Run one mail job in an app context; errors propagate so the job is retried."""
     from models import db
@@ -292,27 +336,40 @@ def _mail_task(name: str):
 
 
 @_mail_task("send_registration_email")
-def send_registration_email_task(context, user_email: str) -> None:
+def send_registration_email_task(context, user_email: str, lang: str = "de") -> None:
     from services.mail import send_registration_email
 
     _run_mail_job(
-        context, "send_registration_email", send_registration_email, user_email=user_email
+        context,
+        "send_registration_email",
+        send_registration_email,
+        user_email=user_email,
+        lang=lang,
     )
 
 
 @_mail_task("send_activation_email")
-def send_activation_email_task(context, user_id: int) -> None:
+def send_activation_email_task(context, user_id: int, lang: str | None = None) -> None:
     from services.mail import send_activation_email
 
-    _run_mail_job(context, "send_activation_email", send_activation_email, user_id=user_id)
+    _run_mail_job(
+        context, "send_activation_email", send_activation_email, user_id=user_id, lang=lang
+    )
 
 
 @_mail_task("resend_activation")
-def resend_activation_task(context, email: str, ip: str) -> None:
+def resend_activation_task(
+    context, email: str, ip: str, lang: str | None = None
+) -> None:
     from services.mail import process_resend_activation
 
     _run_mail_job(
-        context, "resend_activation", process_resend_activation, email=email, ip=ip
+        context,
+        "resend_activation",
+        process_resend_activation,
+        email=email,
+        ip=ip,
+        lang=lang,
     )
 
 
@@ -330,7 +387,9 @@ def send_admin_new_account_email_task(context, user_email: str, account_type: st
 
 
 @_mail_task("send_account_cancellation_email")
-def send_account_cancellation_email_task(context, user_email: str) -> None:
+def send_account_cancellation_email_task(
+    context, user_email: str, lang: str = "de"
+) -> None:
     from services.mail import send_account_cancellation_email
 
     _run_mail_job(
@@ -338,12 +397,18 @@ def send_account_cancellation_email_task(context, user_email: str) -> None:
         "send_account_cancellation_email",
         send_account_cancellation_email,
         user_email=user_email,
+        lang=lang,
     )
 
 
 @_mail_task("send_agb_change_email")
 def send_agb_change_email_task(
-    context, user_email: str, agb_version: str, summary: str
+    context,
+    user_email: str,
+    agb_version: str,
+    summary: str,
+    effective_date: str | None = None,
+    lang: str = "de",
 ) -> None:
     from services.mail import send_agb_change_email
 
@@ -354,6 +419,8 @@ def send_agb_change_email_task(
         user_email=user_email,
         agb_version=agb_version,
         summary=summary,
+        effective_date=effective_date,
+        lang=lang,
     )
 
 
@@ -364,6 +431,7 @@ def send_gallery_finished_email_task(
     library_name: str,
     library_uuid: str,
     liked_count: int,
+    lang: str = "de",
 ) -> None:
     from services.mail import send_gallery_finished_email
 
@@ -375,6 +443,7 @@ def send_gallery_finished_email_task(
         library_name=library_name,
         library_uuid=library_uuid,
         liked_count=liked_count,
+        lang=lang,
     )
 
 
@@ -550,13 +619,67 @@ async def apply_agb_acceptance_task(timestamp: int) -> None:
     await asyncio.to_thread(_apply_agb_acceptance_sync)
 
 
-def check_worker_health() -> int:
-    """0 when the queue database answers and the Procrastinate schema is there."""
+def check_schema_once(state: ProbeState):
+    """One schema check against the database; updates the probe state.
+
+    Returns the SchemaStatus, or None when the database does not answer (the
+    state then keeps its last value and /live ages towards 503).
+    """
+    from models import db
+
     try:
-        with worker_app.open():
-            if not worker_app.check_connection():
-                return 1
-        return 0
+        with get_flask_app().app_context(), db.engine.connect() as connection:
+            status = schema_status(connection)
     except Exception:
-        logger.exception("Worker health check failed")
-        return 1
+        logger.exception("Schema check failed")
+        return None
+    state.mark_db_ok()
+    state.set_ready(status.ready)
+    return status
+
+
+def wait_for_schema(
+    state: ProbeState, poll_seconds: float = 5, log_every_seconds: float = 60
+) -> None:
+    """Block until the database has every revision this code knows.
+
+    The migration Job creates the schema while the pod is already running, so
+    the worker waits (not ready, not restarted) instead of exiting. The missing
+    revisions are logged the first time, then at most every ``log_every_seconds``.
+    """
+    last_logged = None
+    while True:
+        status = check_schema_once(state)
+        if status is not None and status.ready:
+            logger.info("Database schema ready: %s", status.describe())
+            return
+        now = time.monotonic()
+        if status is not None and (
+            last_logged is None or now - last_logged >= log_every_seconds
+        ):
+            logger.warning("Waiting for the database schema: %s", status.describe())
+            last_logged = now
+        time.sleep(poll_seconds)
+
+
+def start_schema_monitor(
+    state: ProbeState, interval_seconds: float = 30
+) -> tuple[threading.Event, threading.Thread]:
+    """Re-check the schema in the background until the returned event is set."""
+    stop = threading.Event()
+
+    def loop() -> None:
+        was_ready = True
+        while not stop.wait(interval_seconds):
+            status = check_schema_once(state)
+            if status is None or status.ready == was_ready:
+                continue
+            was_ready = status.ready
+            if status.ready:
+                logger.info("Database schema ready: %s", status.describe())
+            else:
+                logger.error("Database schema not ready: %s", status.describe())
+
+    thread = threading.Thread(target=loop, name="worker-schema-monitor", daemon=True)
+    thread.start()
+    return stop, thread

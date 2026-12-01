@@ -74,7 +74,7 @@ jobs:
             echo "chart=false" >> "$GITHUB_OUTPUT"
           fi
 
-          if echo "$changed" | grep -qE '^(backend/|frontend/|landingpage/|backup/|\.github/workflows/(ci|backend-tests)\.yml|\.release-please-manifest\.json)'; then
+          if echo "$changed" | grep -qE '^(backend/|frontend/|landingpage/|backup/|pentest/|\.github/workflows/(ci|backend-tests)\.yml|\.release-please-manifest\.json)'; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "Application code touched — running the full pipeline." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -94,7 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: ${{ env.HELM_VERSION }}
 
@@ -103,8 +103,12 @@ jobs:
       - name: Lint and render
         run: |
           set -euo pipefail
+          # A failed `[ ... ]` prints nothing: name the line that stopped the job.
+          trap 'echo "::error::helm-lint stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
           # Preinstalled on ubuntu-latest, not pinned by us: fail loudly if gone.
           yq --version
+          # Same for kubectl, which renders the Talos entry point below.
+          kubectl version --client
           args=(
             --set backend.image.tag=ci
             --set frontend.image.tag=ci
@@ -124,6 +128,51 @@ jobs:
           )
           helm lint charts/lumios "${args[@]}"
           helm template lumios charts/lumios "${args[@]}" > "$RUNNER_TEMP/default.yaml"
+          # An upgrade renders no install Job.
+          helm template lumios charts/lumios "${args[@]}" --is-upgrade > "$RUNNER_TEMP/upgrade.yaml"
+
+          # Migration and health ordering (see migrate-job.yaml). $1 is the
+          # render, $2 whether it is an install render.
+          # -N: yq prints a `---` line between the results of different documents.
+          assert_migration_and_probes() {
+            local f="$RUNNER_TEMP/$1.yaml" install_jobs
+            # The upgrade path stays a pre-upgrade hook, Job and Secret alike.
+            [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook"]' "$f")" = pre-upgrade ]
+            [ "$(yq -N 'select(.kind == "Secret" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook"]' "$f")" = pre-upgrade ]
+            [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .spec.template.spec.containers[0].command[2]' "$f")" = migrate ]
+            [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .spec.template.spec.containers[0].envFrom[0].secretRef.name' "$f")" = lumios-migrate ]
+            install_jobs=$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .metadata.name' "$f" | wc -l)
+            if [ "$2" = install ]; then
+              # First install: a regular Job (no hook) that runs while Helm waits.
+              [ "$install_jobs" -eq 1 ]
+              [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .metadata.annotations["helm.sh/hook"] // "none"' "$f")" = none ]
+              [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .spec.template.spec.containers[0].command[2]' "$f")" = migrate ]
+              [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .spec.template.spec.containers[0].envFrom[0].secretRef.name' "$f")" = lumios-backend ]
+            else
+              [ "$install_jobs" -eq 0 ]
+            fi
+            # Backend: readiness needs the schema, startup/liveness do not.
+            probe() {
+              yq -N "select(.kind == \"Deployment\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"$1\") | .spec.template.spec.containers[0].$2" "$f"
+            }
+            [ "$(probe backend readinessProbe.httpGet.path)" = /health/ready ]
+            [ "$(probe backend startupProbe.httpGet.path)" = /health ]
+            [ "$(probe backend livenessProbe.tcpSocket.port)" = http ]
+            # Workers: HTTP probes only (no exec), liveness never looks at the schema.
+            for w in worker-default worker-video worker-photo; do
+              [ "$(probe $w readinessProbe.httpGet.path)" = /ready ]
+              [ "$(probe $w startupProbe.httpGet.path)" = /live ]
+              [ "$(probe $w livenessProbe.httpGet.path)" = /live ]
+              for kind in readinessProbe startupProbe livenessProbe; do
+                [ "$(probe $w "$kind.exec // \"none\"")" = none ]
+              done
+            done
+          }
+          assert_migration_and_probes default install
+          assert_migration_and_probes upgrade upgrade
+          # No storage class by default: the PVC takes the cluster's default
+          # StorageClass. An empty storageClassName would disable provisioning.
+          [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName // "none"' "$RUNNER_TEMP/default.yaml")" = none ]
 
           # The nginx workloads must stay non-root with a read-only root fs.
           for comp in frontend landingpage; do
@@ -151,8 +200,29 @@ jobs:
           # The environments' own values, so a Flux edit that breaks the chart
           # fails here and not on the cluster. Staging turns the backups off,
           # production keeps them.
-          for env in staging prod; do
-            yq '.spec.values' "deploy/flux/$env/helmrelease.yaml" > "$RUNNER_TEMP/$env-values.yaml"
+          #
+          # staging-talos and prod-talos have no helmrelease.yaml of their own:
+          # their values are the staging/prod ones with the entry point's
+          # helmrelease-patch.yaml applied, so they come from the kustomize render
+          # of the entry point. prod-talos is the production render.
+          kubectl kustomize deploy/flux/staging-talos > "$RUNNER_TEMP/staging-talos-flux.yaml"
+          kubectl kustomize deploy/flux/prod-talos > "$RUNNER_TEMP/prod-talos-flux.yaml"
+          # The Talos entry point must not pull in production: no OCIRepository
+          # and no HelmRelease in the lumios namespace.
+          # Not `| grep -q`: it exits early and yq dies of SIGPIPE under pipefail.
+          [ "$(yq 'select(.kind == "OCIRepository" or (.kind == "HelmRelease" and .metadata.namespace == "lumios")) | .kind' "$RUNNER_TEMP/staging-talos-flux.yaml" | wc -l)" -eq 0 ]
+          # The production entry point syncs only itself: its one Flux
+          # Kustomization is lumios-prod-talos.
+          [ "$(yq -N 'select(.kind == "Kustomization") | .metadata.name' "$RUNNER_TEMP/prod-talos-flux.yaml")" = lumios-prod-talos ]
+          for env in staging prod-talos staging-talos; do
+            case "$env" in
+            staging-talos|prod-talos)
+              yq 'select(.kind == "HelmRelease") | .spec.values' "$RUNNER_TEMP/$env-flux.yaml" > "$RUNNER_TEMP/$env-values.yaml"
+              ;;
+            *)
+              yq '.spec.values' "deploy/flux/$env/helmrelease.yaml" > "$RUNNER_TEMP/$env-values.yaml"
+              ;;
+            esac
             # backup.image.tag is not in the prod values until the release that
             # ships the image: release.yml adds it.
             helm template lumios charts/lumios -f "$RUNNER_TEMP/$env-values.yaml" \
@@ -169,7 +239,61 @@ jobs:
               --set backend.secretKey=ci-secret-key-ci-secret-key-ci-secret \
               --set backend.jwtSecret=ci-jwt-secret-ci-jwt-secret-ci-jwt-secret > "$RUNNER_TEMP/$env.yaml"
           done
+          for env in staging prod-talos staging-talos; do
+            assert_migration_and_probes "$env" install
+          done
+
+          # The postgres_exporter role Job (see postgres-exporter-role-job.yaml):
+          # off by default, one hook Job when the Secret name is set.
+          exporter_jobs() {
+            yq -N 'select(.kind == "Job" and .metadata.labels["app.kubernetes.io/component"] == "postgres-exporter-role") | .metadata.name' "$RUNNER_TEMP/$1.yaml" | wc -l
+          }
+          [ "$(exporter_jobs default)" -eq 0 ]
+          helm template lumios charts/lumios "${args[@]}" \
+            --set monitoring.exporterUser.secretName=postgres-exporter > "$RUNNER_TEMP/exporter.yaml"
+          helm template lumios charts/lumios "${args[@]}" --is-upgrade \
+            --set monitoring.exporterUser.secretName=postgres-exporter > "$RUNNER_TEMP/exporter-upgrade.yaml"
+          for env in exporter exporter-upgrade staging staging-talos prod-talos; do
+            [ "$(exporter_jobs "$env")" -eq 1 ]
+          done
+          exporter_job() {
+            yq -N "select(.kind == \"Job\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"postgres-exporter-role\") | $2" "$RUNNER_TEMP/$1.yaml"
+          }
+          [ "$(exporter_job exporter .metadata.name)" = lumios-postgres-exporter-role ]
+          [ "$(exporter_job exporter '.metadata.annotations["helm.sh/hook"]')" = post-install,post-upgrade ]
+          [ "$(exporter_job exporter '.spec.template.spec.containers[0].env[] | select(.name == "EXPORTER_PASSWORD") | .valueFrom.secretKeyRef.name')" = postgres-exporter ]
+          [ "$(exporter_job exporter '.spec.template.spec.containers[0].env[] | select(.name == "EXPORTER_PASSWORD") | .valueFrom.secretKeyRef.key')" = password ]
+          [ "$(exporter_job exporter '.spec.template.spec.containers[0].env[] | select(.name == "PGPASSWORD") | .valueFrom.secretKeyRef.name')" = lumios-postgres ]
+          [ "$(exporter_job exporter '.spec.template.spec.securityContext.runAsNonRoot')" = true ]
+          [ "$(exporter_job exporter '.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem')" = true ]
+          # The password never appears in the rendered Job.
+          [ "$(exporter_job exporter . | grep -c ci-password || true)" -eq 0 ]
+          [ "$(exporter_job exporter . | grep -c 'set -x' || true)" -eq 0 ]
+          # The script is valid shell (a broken SQL heredoc terminator fails here).
+          exporter_job exporter '.spec.template.spec.containers[0].command[2]' > "$RUNNER_TEMP/exporter-role.sh"
+          sh -n "$RUNNER_TEMP/exporter-role.sh"
+          # The password stays out of psql's argv.
+          [ "$(grep -c 'getenv pw EXPORTER_PASSWORD' "$RUNNER_TEMP/exporter-role.sh")" -eq 1 ]
           [ "$(grep -c 'component: backup-' "$RUNNER_TEMP/staging.yaml")" -eq 0 ]
+          [ "$(grep -c 'component: backup-' "$RUNNER_TEMP/staging-talos.yaml")" -eq 0 ]
+
+          # The Talos staging takes over the existing staging: same hosts and
+          # bucket, only the issuer, storage class and size differ. No Basic
+          # Auth there (private load balancer); the plain staging/ values keep it.
+          # -N: yq prints a `---` line between the results of different documents.
+          [ "$(yq -N 'select(.kind == "Ingress") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/staging-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
+          [ "$(yq -N 'select(.kind == "Ingress") | .spec.rules[].host' "$RUNNER_TEMP/staging-talos.yaml" | sort -u | tr '\n' ' ')" = "lumios-api-staging.niecke-it.de lumios-app-staging.niecke-it.de lumios-staging.niecke-it.de " ]
+          [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$RUNNER_TEMP/staging-talos.yaml")" = hcloud-volumes ]
+          [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.resources.requests.storage' "$RUNNER_TEMP/staging-talos.yaml")" = 10Gi ]
+          [ "$(grep -c 'basic-auth' "$RUNNER_TEMP/staging-talos.yaml")" -eq 0 ]
+          [ "$(grep -c 'basic-auth' "$RUNNER_TEMP/staging.yaml")" -gt 0 ]
+
+          # Production on Talos: the public Traefik, the DNS-01 issuer and the
+          # Hetzner volumes on the production hosts.
+          [ "$(yq -N 'select(.kind == "Ingress") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
+          [ "$(yq -N 'select(.kind == "Ingress") | .spec.ingressClassName' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = traefik-public ]
+          [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$RUNNER_TEMP/prod-talos.yaml")" = hcloud-volumes ]
+          [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.resources.requests.storage' "$RUNNER_TEMP/prod-talos.yaml")" = 10Gi ]
 
           # Video uploads: off with the default size unless an environment turns
           # them on; the workers get the same variables as the backend.
@@ -181,8 +305,81 @@ jobs:
           [ "$(video_env default backend MAX_VIDEO_FILE_SIZE)" = 209715200 ]
           [ "$(video_env default worker-video VIDEO_UPLOADS_ENABLED)" = false ]
           [ "$(video_env staging backend VIDEO_UPLOADS_ENABLED)" = true ]
-          [ "$(video_env prod backend VIDEO_UPLOADS_ENABLED)" = true ]
-          [ "$(grep -c 'kind: CronJob' "$RUNNER_TEMP/prod.yaml")" -eq 4 ]
+          [ "$(video_env prod-talos backend VIDEO_UPLOADS_ENABLED)" = true ]
+          [ "$(video_env staging-talos backend S3_BUCKET)" = lumios-staging ]
+          [ "$(video_env staging-talos backend PUBLIC_BASE_URL)" = https://lumios-api-staging.niecke-it.de ]
+          [ "$(grep -c 'kind: CronJob' "$RUNNER_TEMP/prod-talos.yaml")" -eq 5 ]
+
+          # High availability: only Deployments with more than one replica get
+          # topologySpreadConstraints and a PodDisruptionBudget. $1 is the
+          # render; pdb_names prints the PDB names sorted, space separated.
+          pdb_names() {
+            yq -N 'select(.kind == "PodDisruptionBudget") | .metadata.name' "$RUNNER_TEMP/$1.yaml" | sort | tr '\n' ' '
+          }
+          spread_count() {
+            yq -N 'select(.kind == "Deployment" and .spec.template.spec.topologySpreadConstraints != null) | .metadata.name' "$RUNNER_TEMP/$1.yaml" | wc -l
+          }
+          # Spread and PDB of component $2, with the default settings. The
+          # outer parentheses keep yq from printing `false` for other documents.
+          assert_ha() {
+            local f="$RUNNER_TEMP/$1.yaml" ok
+            ok=$(yq -e "select(.kind == \"Deployment\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"$2\")
+              | ((.spec.template.spec.topologySpreadConstraints | length == 1)
+              and (.spec.template.spec.topologySpreadConstraints[0]
+                | (.topologyKey == \"kubernetes.io/hostname\"
+                and .maxSkew == 1
+                and .whenUnsatisfiable == \"ScheduleAnyway\"
+                and (.matchLabelKeys | length == 1)
+                and .matchLabelKeys[0] == \"pod-template-hash\"
+                and .labelSelector.matchLabels[\"app.kubernetes.io/component\"] == \"$2\"
+                and .labelSelector.matchLabels[\"app.kubernetes.io/instance\"] == \"lumios\")))" "$f")
+            [ "$ok" = true ]
+            ok=$(yq -e "select(.kind == \"PodDisruptionBudget\" and .metadata.name == \"lumios-$2\")
+              | (.apiVersion == \"policy/v1\"
+              and .spec.maxUnavailable == 1
+              and .spec.unhealthyPodEvictionPolicy == \"AlwaysAllow\"
+              and .spec.selector.matchLabels[\"app.kubernetes.io/component\"] == \"$2\"
+              and .spec.selector.matchLabels[\"app.kubernetes.io/instance\"] == \"lumios\")" "$f")
+            [ "$ok" = true ]
+          }
+          # Defaults: every Deployment has one replica, so neither.
+          [ "$(pdb_names default)" = "" ]
+          [ "$(spread_count default)" -eq 0 ]
+          # Production: backend, frontend and landingpage run two replicas,
+          # the workers one.
+          [ "$(pdb_names prod-talos)" = "lumios-backend lumios-frontend lumios-landingpage " ]
+          [ "$(spread_count prod-talos)" -eq 3 ]
+          for comp in backend frontend landingpage; do
+            assert_ha prod-talos "$comp"
+          done
+          # A scaled worker gets both, a disabled one neither.
+          helm template lumios charts/lumios "${args[@]}" \
+            --set workers.video.replicas=2 \
+            --set workers.photo.enabled=false > "$RUNNER_TEMP/ha-worker.yaml"
+          [ "$(pdb_names ha-worker)" = "lumios-worker-video " ]
+          [ "$(spread_count ha-worker)" -eq 1 ]
+          assert_ha ha-worker worker-video
+          [ "$(yq -N 'select(.metadata.name == "lumios-worker-photo") | .kind' "$RUNNER_TEMP/ha-worker.yaml" | wc -l)" -eq 0 ]
+          # Both switches turn their feature off.
+          helm template lumios charts/lumios "${args[@]}" \
+            --set backend.replicas=2 \
+            --set highAvailability.podDisruptionBudget.enabled=false \
+            --set highAvailability.topologySpread.enabled=false > "$RUNNER_TEMP/ha-off.yaml"
+          [ "$(pdb_names ha-off)" = "" ]
+          [ "$(spread_count ha-off)" -eq 0 ]
+
+          # Production serves on lumios.at; the old niecke-it.de hosts and www
+          # answer with a permanent redirect that keeps path and query. The
+          # staging environments and the chart defaults set no redirects.
+          [ "$(yq -N 'select(.kind == "Ingress") | .spec.rules[].host' "$RUNNER_TEMP/prod-talos.yaml" | sort -u | tr '\n' ' ')" = "api.lumios.at app.lumios.at lumios-api.niecke-it.de lumios-app.niecke-it.de lumios.at lumios.niecke-it.de www.lumios.at " ]
+          [ "$(video_env prod-talos backend PUBLIC_BASE_URL)" = https://api.lumios.at ]
+          [ "$(video_env prod-talos backend FRONTEND_URL)" = https://app.lumios.at ]
+          [ "$(video_env prod-talos backend LANDINGPAGE_URL)" = https://lumios.at ]
+          [ "$(yq -N 'select(.kind == "Middleware" and .spec.redirectRegex.permanent == true) | .metadata.name' "$RUNNER_TEMP/prod-talos.yaml" | wc -l)" -eq 4 ]
+          [ "$(yq -N 'select(.kind == "Middleware" and .metadata.name == "lumios-redirect-lumios-app-niecke-it-de") | .spec.redirectRegex.replacement' "$RUNNER_TEMP/prod-talos.yaml")" = 'https://app.lumios.at/${1}' ]
+          for env in default staging staging-talos; do
+            [ "$(yq -N 'select(.kind == "Middleware" and .spec.redirectRegex != null) | .metadata.name' "$RUNNER_TEMP/$env.yaml" | wc -l)" -eq 0 ]
+          done
 
   # The sha under test. For a pull_request event github.sha is the ephemeral
   # merge commit, which no image should ever be tagged with — promote looks the
@@ -248,7 +445,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY_HOST }}
           username: ${{ github.actor }}
@@ -289,7 +486,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY_HOST }}
           username: ${{ github.actor }}
@@ -329,7 +526,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY_HOST }}
           username: ${{ github.actor }}
@@ -367,7 +564,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY_HOST }}
           username: ${{ github.actor }}

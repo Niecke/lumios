@@ -1,16 +1,18 @@
 # Deploying Lumios
 
-Merges to `main` reach staging, release tags reach production, both through
-Flux. Nothing pushes: the cluster pulls, so no GitHub workflow holds cluster
-credentials and the k3s API stays unpublished.
+Merges to `main` reach staging, release tags reach production, both on the
+Talos cluster and both through Flux. Nothing pushes: the cluster pulls, so no
+GitHub workflow holds cluster credentials and the Kubernetes API stays
+unpublished.
 
 ```
 merge to main
   ├─ promote.yml           retags the tested image digest, commits sha-<short>
   │                        into deploy/flux/staging/helmrelease.yaml
   └─ source-controller     fetches the commit
-       ├─ kustomize-ctrl   applies deploy/flux/ — so the committed tag
-       │                   actually reaches the HelmRelease objects
+       ├─ kustomize-ctrl   applies deploy/flux/prod-talos/ (production) and
+       │                   deploy/flux/staging-talos/ (staging) — so the
+       │                   committed tag reaches the HelmRelease objects
        └─ helm-controller  re-renders charts/lumios, upgrades staging
 
 merge the release-please pull request → tag vX.Y.Z
@@ -21,16 +23,18 @@ merge the release-please pull request → tag vX.Y.Z
                            helmrelease.yaml, chart in ocirepository.yaml
 ```
 
-Two environments on the one k3s node, one HelmRelease each:
+Production and staging run on the Talos cluster (see "Production (Talos)" and
+"Staging (Talos, private)"):
 
-| | Namespace | Hosts (`.niecke-it.de`) | Chart from | Image tag written by |
+| | Namespace | Hosts | Chart from | Image tag written by |
 |---|---|---|---|---|
-| `deploy/flux/staging/` | `lumios-staging` | `lumios-staging`, `lumios-app-staging`, `lumios-api-staging` | `charts/lumios` on `main` | `promote.yml`, every merge |
-| `deploy/flux/prod/` | `lumios` | `lumios`, `lumios-app`, `lumios-api` | `oci://ghcr.io/niecke/lumios/charts/lumios`, pinned to the release | `release.yml`, every `vX.Y.Z` tag |
+| `deploy/flux/staging/` | `lumios-staging` | `lumios-staging`, `lumios-app-staging`, `lumios-api-staging` (`.niecke-it.de`) | `charts/lumios` on `main` | `promote.yml`, every merge. Values and image tags of the staging, included by `staging-talos/` |
+| `deploy/flux/prod/` | `lumios` | `lumios.at`, `app.lumios.at`, `api.lumios.at`; the old `lumios`, `lumios-app`, `lumios-api` (`.niecke-it.de`) and `www.lumios.at` redirect permanently to them (`ingress.redirects`) | `oci://ghcr.io/niecke/lumios/charts/lumios`, pinned to the release | `release.yml`, every `vX.Y.Z` tag. Values and tags of production, included by `prod-talos/` |
+| `deploy/flux/prod-talos/` | `lumios` on the Talos cluster | same as `prod/` | same as `prod/` | the same as `prod/`, via `release.yml`; this is production |
+| `deploy/flux/staging-talos/` | `lumios-staging` on the Talos cluster | same as `staging/` | `charts/lumios` on `main` | the same as `staging/`, via `promote.yml`; this is the staging |
 
-`deploy/flux/base/` holds the shared GitRepository and the Flux Kustomization.
-The entry point stays `deploy/flux/kustomization.yaml`, the path that
-Kustomization reads.
+`prod-talos/` and `staging-talos/` are the two entry points, each with its own
+Flux Kustomization. They never include each other.
 
 The kustomize step is not optional. A HelmRelease is a cluster object; editing
 its manifest in git changes nothing until something applies it. Without that
@@ -42,19 +46,21 @@ keeps running the previous release.
 | Workload | Kind | Notes |
 |---|---|---|
 | `backend` | Deployment + Service `:8080` | Runs `entrypoint.py` with `RUN_MIGRATIONS=false`: waits for the database, starts Gunicorn, never migrates. 2 replicas in production, 1 in staging. |
-| `migrate` | Helm hook Job (`post-install,pre-upgrade`) | The backend image, `entrypoint.py migrate`: runs `flask db upgrade` once per release, waiting up to 2.5 minutes for PostgreSQL first. A failed upgrade is not retried; the Job has `backoffLimit: 0` and a 300 s deadline, and the HelmReleases set `timeout: 10m`. Has its own hook Secret. A failed Job fails the release, and `remediateLastFailure` rolls it back. |
-| `worker-default`, `worker-video` | one Deployment each | The backend image, `entrypoint.py worker --queue <name> --concurrency <n>`: background jobs from the Procrastinate queue in PostgreSQL. `default` (4 jobs at once, small) runs short jobs and the stalled-job recovery; `video` (one job at a time, 512Mi limit, `lumios-video` priority class in production) runs the ffmpeg thumbnail extraction. Liveness is `entrypoint.py worker-health` (database and queue schema reachable). Values: `workers.<name>` in `charts/lumios/values.yaml`. |
-| `worker-photo` | Deployment, **off** (`workers.photo.enabled: false`) | Prepared for image thumbnails and previews; switched on by the follow-up that moves them. |
+| `migrate-install` / `migrate` | `migrate-install`: regular Job, rendered on a first install only; `migrate`: Helm `pre-upgrade` hook Job | The backend image, `entrypoint.py migrate`: runs `flask db upgrade` once per release, waiting up to 2.5 minutes for PostgreSQL first. A failed upgrade is not retried; the Job has `backoffLimit: 0` and a 300 s deadline, and the HelmReleases set `timeout: 10m`. The install Job runs while Helm waits (a `post-install` hook would deadlock: the backend and workers are only ready once the schema exists) and reads the backend Secret; the hook has its own hook Secret. A failed Job fails the release, and `remediateLastFailure` rolls it back. |
+| `postgres-exporter-role` | Helm `post-install,post-upgrade` hook Job, rendered only when `monitoring.exporterUser.secretName` is set (staging and production set `postgres-exporter`) | Creates or updates the read-only PostgreSQL role `postgres_exporter` (member of `pg_monitor`) for the cluster's Postgres exporter (Niecke/infrastructure#227). The password comes from the Secret `postgres-exporter`, key `password`, which Terraform makes in the release namespace; the Job never prints it. Changing the Secret does not start a Helm upgrade (Flux only upgrades when the chart revision or the values change), so after rotating it run `flux reconcile hr <name> --force` to reset the role's password. It is a post hook because the regular Postgres Secret exists by then and the pods get ready through `migrate-install`, so it cannot deadlock the install. If the Secret is missing (or its key is wrong), the Job fails after 120 s and the release is rolled back although the migration has already run: create the Secret in both namespaces before the release that contains this Job is deployed. Production gets the Job with the next release. |
+| `worker-default`, `worker-video` | one Deployment each | The backend image, `entrypoint.py worker --queue <name> --concurrency <n>`: background jobs from the Procrastinate queue in PostgreSQL. `default` (4 jobs at once, small) runs short jobs and the stalled-job recovery; `video` (one job at a time, 512Mi limit, `lumios-video` priority class in production) runs the ffmpeg thumbnail extraction. Probes are HTTP on port 8081, served by a thread in the worker (no exec probe): `/live` (database answered recently, schema irrelevant) for startup and liveness, `/ready` (schema at or past the code's head) for readiness. Values: `workers.<name>` in `charts/lumios/values.yaml`. |
+| `worker-photo` | Deployment, on (`workers.photo.enabled: true`) | The `photo` queue (2 jobs at once): library cover generation. Image thumbnails and previews will follow. |
 | `frontend` | Deployment + Service `:8080` | nginx; proxies `/api/` to the backend Service inside the cluster. |
 | `landingpage` | Deployment + Service `:8080` | nginx; `APP_URL` and `BACKEND_URL` are substituted at start. |
-| `postgres` | StatefulSet + Service `:5432` | One replica, PVC on `local-path`. |
+| `postgres` | StatefulSet + Service `:5432` | One replica, PVC on the environment's StorageClass (`hcloud-volumes` on Talos). |
 | `redis` | Deployment + Service `:6379` | Sessions and rate limits. No persistence. |
-| `purge-deleted-accounts`, `purge-audit-logs` | one CronJob each | The backend image, daily at 02:00 UTC. Replaces the Cloud Run cleanup job. |
+| `purge-deleted-accounts`, `purge-audit-logs`, `purge-notifications` | one CronJob each | The backend image, daily at 02:00 UTC. Replaces the Cloud Run cleanup job. |
 | `apply_agb_acceptance` | periodic task on the `default` worker, no CronJob | Daily at 03:00 UTC (`worker.py`, logic in `services/agb.py`): applies AGB notices whose effective date has passed. Manual run: `flask apply-agb-acceptance`. Keep `worker-default` enabled. |
 | `backup-database`, `backup-photos` | one CronJob each, **off in staging** | The `backup` image (`backup/`): a daily `pg_dump` and a mirror of the object storage, both shipped to GCS and reported to healthchecks.io. See "Backup and disaster recovery". |
 | Ingress | one per host, plus Traefik Middlewares | cert-manager issues one certificate per host. |
+| PodDisruptionBudget, spread | one PDB per Deployment with more than one replica | `highAvailability` in `charts/lumios/values.yaml`: a Deployment with `replicas` > 1 (backend, frontend, landingpage in production; any scaled worker) gets `topologySpreadConstraints` on `kubernetes.io/hostname` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, `matchLabelKeys: [pod-template-hash]`, so a rollout spreads the new ReplicaSet on its own and a small cluster still schedules every pod) and a `policy/v1` PodDisruptionBudget with `maxUnavailable: 1`, so a node drain evicts its replicas one after the other. `unhealthyPodEvictionPolicy: AlwaysAllow` lets a drain evict pods that are not Ready (e.g. all backend pods while Postgres is down), so the PDB never blocks a drain while the app is already down. Single-replica Deployments, Postgres and Redis get neither. |
 
-Staging redeploys on two kinds of commit on `main`:
+Staging (on the Talos cluster) redeploys on two kinds of commit on `main`:
 
 - a chart change under `charts/lumios/` — picked up because the staging
   HelmRelease sets `reconcileStrategy: Revision`
@@ -63,48 +69,33 @@ Staging redeploys on two kinds of commit on `main`:
 Production redeploys only on `release.yml`'s `Deploy X.Y.Z to production`
 commit, which moves the chart and the images together.
 
-## One-time cluster setup
+## Production (Talos)
 
-The node itself (Hetzner CAX21, the `lumios-data` volume mounted at
-`/mnt/lumios`, k3s started with `--default-local-storage-path
-/mnt/lumios/local-path`) comes from the infrastructure repository. k3s brings
-Traefik and the `local-path` StorageClass.
+Production runs on the Talos cluster (Niecke/infrastructure#209) in the
+namespace `lumios`, on the hosts `lumios.at`, `app.lumios.at` and
+`api.lumios.at` and the bucket `lumios-prod` (nbg1). The old hosts `lumios`,
+`lumios-app` and `lumios-api` (`.niecke-it.de`) and `www.lumios.at` answer
+with a permanent redirect to the same path on the new host
+(`ingress.redirects` in `prod/helmrelease.yaml`).
 
-cert-manager is installed once by hand, with a ClusterIssuer named `letsencrypt`
-(what `ingress.tls.clusterIssuer` defaults to):
+The Google OAuth clients (backend and frontend) need `https://app.lumios.at`
+and `https://api.lumios.at` as JavaScript origins and
+`https://api.lumios.at/auth/callback` as redirect URI. Keep the old
+`.niecke-it.de` entries as long as the redirects exist. The cluster itself, cert-manager
+with the ClusterIssuer `letsencrypt-dns01`, Flux and the public Traefik
+(`traefik-public`) come from
+[Niecke/infrastructure](https://github.com/Niecke/infrastructure); this
+repository only adds what runs on top.
 
-```bash
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/<version>/cert-manager.yaml
-kubectl apply -f - <<'YAML'
-apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata:
-  name: letsencrypt
-spec:
-  acme:
-    server: https://acme-v02.api.letsencrypt.org/directory
-    email: <operator address>
-    privateKeySecretRef:
-      name: letsencrypt-account-key
-    solvers:
-      - http01:
-          ingress:
-            ingressClassName: traefik
-YAML
-```
-
-Flux, with only the three controllers this needs. The image automation
-controllers are deliberately absent: `promote.yml` already decides which digest
-is deployable.
-
-```bash
-flux install --components=source-controller,helm-controller,kustomize-controller
-kubectl create namespace lumios
-```
-
-DNS: records for the three production hosts (and the three staging hosts)
-pointing at the node. Cloudflare may proxy them; Let's Encrypt's http-01
-challenge still reaches the node through the proxy.
+`deploy/flux/prod-talos/` holds the entry point: the Kustomization
+`lumios-prod-talos` and `../prod` as a resource. `helmrelease-patch.yaml`
+overrides only what Talos needs: `ingress.className: traefik-public`,
+`ingress.tls.clusterIssuer: letsencrypt-dns01`,
+`postgres.storage.storageClass: hcloud-volumes` and
+`postgres.storage.size: 10Gi`. Everything else, the image and chart tags
+included, comes from `prod/`, so `release.yml` reaches production. The
+namespace `lumios` and the GitRepository `lumios` belong to
+`lumios-staging-talos`, so `staging-talos/` is bootstrapped first.
 
 ### The credentials Secret
 
@@ -150,6 +141,9 @@ sentry:
   frontendDsn: https://<key>@<org>.ingest.de.sentry.io/<frontend-project>
 EOF
 
+# The namespace lumios belongs to lumios-staging-talos. On a fresh cluster
+# bootstrap the staging first (see below), or create the namespace here:
+kubectl get namespace lumios || kubectl apply -k deploy/flux/staging-talos/
 kubectl -n lumios create secret generic lumios-values \
   --from-file=values.yaml=/tmp/values.yaml
 
@@ -165,27 +159,27 @@ update the Secret.
 `REDIS_URL`. Rotating it is an edit of the Secret plus a Flux reconcile, which
 restarts Redis and logs everybody out. Generate it with `openssl rand -hex`.
 
-Then point Flux at the repo:
+Then bootstrap the entry points, once, with the Talos kubeconfig. The staging
+first: it owns the `lumios` namespace and the GitRepository that production
+reads from.
 
 ```bash
 # -k, not -f: kustomization.yaml is a kustomize build file, not a cluster
 # resource, and `apply -f` would try to POST it to the API.
-kubectl apply -k deploy/flux/
-flux -n lumios get kustomization lumios-flux
+kubectl apply -k deploy/flux/staging-talos/
+kubectl apply -k deploy/flux/prod-talos/
+flux -n lumios get kustomization lumios-prod-talos
 flux -n lumios get helmrelease lumios
 ```
 
-That `kubectl apply` is a bootstrap, run once. From then on the Kustomization
-manages everything in `deploy/flux/` — including itself and the GitRepository —
-so later changes go through git. Hand-patching the GitRepository's branch stops
-sticking; to work off a branch, suspend first:
+From then on `lumios-prod-talos` manages everything in
+`deploy/flux/prod-talos/`, itself included, so later changes go through git.
+To stop it applying git for a while (the HelmRelease keeps running):
 
 ```bash
-flux -n lumios suspend kustomization lumios-flux
-kubectl -n lumios patch gitrepository lumios --type=merge \
-  -p '{"spec":{"ref":{"branch":"some-branch"}}}'
+flux -n lumios suspend kustomization lumios-prod-talos
 # ... and when done
-flux -n lumios resume kustomization lumios-flux
+flux -n lumios resume kustomization lumios-prod-talos
 ```
 
 Until the first release exists, `deploy/flux/prod/` points at chart and image
@@ -196,43 +190,64 @@ until the first promotion after this lands.
 
 ## Staging setup
 
-Flux creates the `lumios-staging` namespace and the `lumios-staging`
-PriorityClass itself. Three things it cannot create, by hand, before or right
-after the first merge — the HelmRelease reports not-ready until they exist:
+The staging runs on the private Talos cluster only, see "Staging (Talos,
+private)" for bootstrap and Secrets. It has its cleanup CronJobs switched off,
+runs at a negative priority so the kubelet evicts it before production, and is
+sized small. It runs the same images as production; the frontend's Google
+client id, landing-page links and app URL are set per environment at runtime
+(`/config.js`, written from the container's environment). It uses the bucket
+`lumios-staging`, with a key that cannot reach the production bucket.
 
-1. **Object storage.** A bucket `lumios-staging`, with a key that cannot reach
-   the production bucket.
-2. **The credentials Secret**, same shape as production's, all values new:
+## Staging (Talos, private)
 
-   ```bash
-   kubectl -n lumios-staging create secret generic lumios-values \
-     --from-file=values.yaml=/tmp/values.yaml
-   ```
+The staging runs on the private Talos cluster; there is no second staging. It
+uses the hosts `lumios-staging`, `lumios-app-staging` and `lumios-api-staging`
+(`.niecke-it.de`) and the bucket `lumios-staging`.
 
-3. **Basic auth** for the landing page and the frontend. htpasswd lines under
-   the key `users`:
+`deploy/flux/staging-talos/` holds the entry point: the `lumios` namespace for
+the Flux source, a GitRepository, the Kustomization `lumios-staging-talos`, and
+`../staging` as a resource. `helmrelease-patch.yaml` overrides only what Talos
+needs: `ingress.tls.clusterIssuer: letsencrypt-dns01`,
+`postgres.storage.storageClass: hcloud-volumes`, `postgres.storage.size: 10Gi`
+and an empty `ingress.basicAuth.secretName`. Everything else, the image tags
+included, comes from `staging/helmrelease.yaml`, so `promote.yml` reaches the
+staging.
 
-   ```bash
-   # htpasswd is in httpd-tools (Fedora) / apache2-utils (Debian)
-   PW="$(openssl rand -base64 18)"; echo "staging password: $PW"
-   kubectl -n lumios-staging create secret generic lumios-staging-basic-auth \
-     --from-literal=users="$(htpasswd -nbB staging "$PW" | head -1)" \
-     --dry-run=client -o yaml | kubectl apply -f -
-   unset PW
-   ```
+Bootstrap, once, with the Talos kubeconfig:
 
-   The Secret holds only the bcrypt hash, so put the printed password in the
-   password manager. Until it exists, Traefik cannot load the middleware and
-   drops those routes. The API is deliberately not behind it — neither the API
-   host nor `/api/` on the frontend host, which the SPA calls: the API
-   authenticates with its own JWT in the same `Authorization` header, which
-   basic auth would reject, and the landing page calls it cross-origin.
+```bash
+kubectl apply -k deploy/flux/staging-talos/
+```
 
-Staging has its cleanup CronJobs switched off, runs at a negative priority so
-the kubelet evicts it before production, and is sized small. It runs the same
-images as production; the frontend's Google client id, landing-page links and
-app URL are set per environment at runtime (`/config.js`, written from the
-container's environment).
+After that Flux keeps it in sync with `main`. `prod-talos/` and
+`staging-talos/` never include each other.
+
+History: the staging moved from k3s to Talos in #602/#616; the DNS records were
+repointed (Niecke/infrastructure#172, 2026-11-11) and `staging` was dropped from
+`deploy/flux/kustomization.yaml` in #625, whose prune removed the k3s staging.
+Production moved to Talos in #714, and the k3s entry point was removed in #717.
+
+**Hosts.** They come only from `ingress.hosts`. `PUBLIC_BASE_URL`,
+`FRONTEND_URL` and `LANDINGPAGE_URL` are derived from them in
+`charts/lumios/templates/_helpers.tpl`, and the frontend's `/config.js` URLs in
+`charts/lumios/templates/frontend.yaml`. Because hosts and bucket are unchanged,
+the bucket CORS rule (see "CORS on the bucket") and the Google OAuth origins and
+redirect URIs need no change.
+
+**Secrets by hand**, in `lumios-staging` (Niecke/infrastructure runbook §10):
+`lumios-values`, the credentials Secret in the same shape as production's, all
+values specific to the staging (bucket `lumios-staging`):
+
+```bash
+kubectl -n lumios-staging create secret generic lumios-values \
+  --from-file=values.yaml=/tmp/values.yaml
+```
+
+There is no Basic Auth Secret: `ingress.basicAuth.secretName` is empty on Talos.
+
+**Keep it private.** The staging is reachable only through the VPN, so Basic
+Auth is off. With a public DNS target the landing page and the frontend would
+be open: keep the records on the private load balancer.
 
 ## Releasing
 
@@ -269,7 +284,7 @@ flux -n lumios reconcile helmrelease lumios --with-source
 To freeze the cluster where it stands: `flux -n lumios suspend helmrelease lumios`.
 
 > [!WARNING]
-> Migrations run in the `migrate` hook Job before an upgrade touches the backend,
+> Migrations run in the `migrate` hook Job before an upgrade touches the backend (on a first install in the `migrate-install` Job),
 > and do not roll back with the image.
 > Every Alembic migration has to work with release N−1: add and backfill in one
 > release, stop writing the old column in the next, drop it in a third.
@@ -371,15 +386,18 @@ has no CORS settings, so apply it with the bucket's access key:
 cat > cors.json <<'EOF2'
 {
   "CORSRules": [{
-    "AllowedOrigins": ["https://lumios-app.niecke-it.de"],
+    "AllowedOrigins": ["https://app.lumios.at", "https://lumios-app.niecke-it.de"],
     "AllowedMethods": ["PUT"],
     "AllowedHeaders": ["Content-Type"],
     "MaxAgeSeconds": 3600
   }]
 }
 EOF2
-# Staging bucket lumios-staging: use https://lumios-app-staging.niecke-it.de
-aws s3api put-bucket-cors --bucket lumios \
+# Production bucket lumios-prod (nbg1). The owner has set this rule already,
+# so it allows https://app.lumios.at; the old origin stays while
+# lumios-app.niecke-it.de still redirects to app.lumios.at.
+# Staging bucket lumios-staging (Talos kubeconfig for any kubectl): use https://lumios-app-staging.niecke-it.de
+aws s3api put-bucket-cors --bucket lumios-prod \
   --endpoint-url https://<region>.your-objectstorage.com \
   --cors-configuration file://cors.json
 ```
@@ -388,8 +406,8 @@ A change can take up to 15 minutes to reach the whole storage cluster. Test the
 preflight (expect `200`/`204` with `access-control-allow-origin` in the answer):
 
 ```bash
-curl -si -X OPTIONS "https://<region>.your-objectstorage.com/lumios/cors-test" \
-  -H "Origin: https://lumios-app.niecke-it.de" \
+curl -si -X OPTIONS "https://<region>.your-objectstorage.com/lumios-prod/cors-test" \
+  -H "Origin: https://app.lumios.at" \
   -H "Access-Control-Request-Method: PUT" \
   -H "Access-Control-Request-Headers: content-type" | head -20
 ```
@@ -400,7 +418,7 @@ Done: production has video uploads on from release 0.5.0. The steps were:
 
 1. Merge the video bug fixes of #533 (done).
 2. Release a chart that contains these values, release-please PR (done, 0.5.0).
-3. Apply the CORS rule to the `lumios` bucket and check it with the preflight
+3. Apply the CORS rule to the production bucket (`lumios-prod`) and check it with the preflight
    (done).
 4. In staging (CORS on `lumios-staging` first), upload a real video, including a
    large one, and wait for status `ready` (done).
@@ -430,7 +448,7 @@ The frontend CSP allows `*.ingest.sentry.io` and `*.ingest.de.sentry.io`.
 **Alert.** In Sentry, Alerts → Create Alert → Issues, condition "A new issue is
 created", action "Send a notification" by email. Do it per project.
 
-**Verify on staging.** Backend, a one-off event from inside the running pod
+**Verify on staging** (Talos kubeconfig). Backend, a one-off event from inside the running pod
 (the scrubber is not applied here, the event carries no request data):
 
 ```bash
@@ -444,8 +462,8 @@ production namespace `lumios`, so it is never exposed in production.
 `/admin/system` shows whether the backend DSN is configured.
 
 **What is sent, and why this is acceptable.** Sentry SaaS in the EU region
-was chosen over self-hosting GlitchTip: nothing to run, back up or patch on the
-single node, and the SDK is the same, so moving to GlitchTip later is a DSN
+was chosen over self-hosting GlitchTip: nothing to run, back up or patch in the
+cluster, and the SDK is the same, so moving to GlitchTip later is a DSN
 change. Privacy measures (all in code, applied before an event leaves the
 process):
 
@@ -474,10 +492,41 @@ kubectl -n lumios logs job/purge-now
 kubectl -n lumios delete job purge-now
 ```
 
+### Setting or resetting a password, creating an admin user
+
+The seeded `admin` login (the text `admin`, not an email address) gets a random
+password from the first migration that nobody sees, unless
+`INIT_ADMIN_PASSWORD` was set. After the first bootstrap, set its password with
+one command in the backend pod; no database access is needed:
+
+```bash
+kubectl -n lumios exec -it deploy/lumios-backend -- /usr/bin/python3 -m flask set-admin-password
+```
+
+It asks twice for the new password (hidden input, at least
+`MIN_PASSWORD_LENGTH` characters) and writes a `password_set_by_admin` audit log
+entry. The same command resets the password later. Use `--email <login>` for
+another existing, non-deleted user with the admin role.
+
+Without a terminal the command reads one line from stdin. Pipe it from a file
+or a secret manager, never `echo`, which leaves the password in the shell
+history: `kubectl -n lumios exec -i deploy/lumios-backend -- /usr/bin/python3 -m flask set-admin-password < password.txt`.
+The password is never accepted as an argument.
+
+To create a new admin user (an active local account with the `admin` role and a
+random password):
+
+```bash
+kubectl -n lumios exec -it deploy/lumios-backend -- /usr/bin/python3 -m flask create-admin-user --email you@example.org
+```
+
+The generated password is printed once to the terminal; store it right away. It
+fails if the email already exists. Use `set-admin-password` to change it.
+
 ### Backup and disaster recovery
 
-All state is in two places: the Postgres volume under `/mnt/lumios/local-path`
-on the Hetzner `lumios-data` volume, and the object-storage bucket with the
+All state is in two places: the Postgres PVC (`hcloud-volumes`), and the
+object-storage bucket with the
 photos and videos. Everything else is in git, or in the `lumios-values` Secret,
 which is in the password manager. Both are backed up off-site, to buckets at
 Google Cloud Storage, by two CronJobs of the `backup` image (`backup/`). Neither
@@ -590,7 +639,7 @@ a check of the `alembic_version` and row counts. Repeat it from time to time.
    ```
 
 2. Get a running, empty or stale Postgres 18: on a rebuilt cluster wait for
-   `lumios-postgres-0` to be ready (see "Rebuilding after losing the node"); on
+   `lumios-postgres-0` to be ready (see "Rebuilding the cluster"); on
    the existing one, stop the writers first so nothing is written during the
    restore:
 
@@ -644,18 +693,17 @@ export RCLONE_CONFIG_LIVE_TYPE=s3 RCLONE_CONFIG_LIVE_PROVIDER=Other \
 rclone copy gcs:niecke-it-lumios-photo-backups/current live:lumios
 ```
 
-#### Rebuilding after losing the node
+#### Rebuilding the cluster
 
-1. Recreate the node from the infrastructure repository; cloud-init mounts the
-   volume at `/mnt/lumios` and starts k3s with the same
-   `--default-local-storage-path`.
-2. Install cert-manager and Flux and create the `lumios` namespace, as in "One-time
-   cluster setup".
-3. Recreate `lumios-values` from the password manager.
-4. `kubectl apply -k deploy/flux/`. The new cluster has no record of the old
-   PVC, so k3s provisions a fresh directory for `lumios-postgres-0`. To reuse
-   the data still on the volume, pre-create a PersistentVolume pointing at the
-   old directory before this step; otherwise restore the database as above.
+1. Recreate the Talos cluster from Niecke/infrastructure, with cert-manager,
+   the `letsencrypt-dns01` ClusterIssuer, Flux and the public Traefik.
+2. Bootstrap the entry points as in "Production (Talos)":
+   `kubectl apply -k deploy/flux/staging-talos/`, then
+   `kubectl apply -k deploy/flux/prod-talos/`.
+3. Recreate `lumios-values` (in `lumios` and in `lumios-staging`) from the
+   password manager.
+4. A fresh `hcloud-volumes` volume has no data: once `lumios-postgres-0` is
+   ready, restore the database as above.
 5. If the object-storage bucket is gone too, restore the photos.
 
 ## Repository settings this depends on

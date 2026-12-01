@@ -34,11 +34,23 @@ spec:
       valuesKey: values.yaml
   # Inline values win over valuesFrom, so this is the deployment's own config.
   values:
+    monitoring:
+      exporterUser:
+        # Secret postgres-exporter (key password) made by Terraform, Niecke/infrastructure#227.
+        secretName: postgres-exporter
     ingress:
       hosts:
-        landingpage: lumios.niecke-it.de
-        frontend: lumios-app.niecke-it.de
-        backend: lumios-api.niecke-it.de
+        landingpage: lumios.at
+        frontend: app.lumios.at
+        backend: api.lumios.at
+      # The hosts before the move to lumios.at answer with a permanent redirect
+      # to the same path on the new host. Keep them until the old hosts are
+      # dropped; the Google OAuth client keeps the old URIs as long.
+      redirects:
+        lumios.niecke-it.de: lumios.at
+        lumios-app.niecke-it.de: app.lumios.at
+        lumios-api.niecke-it.de: api.lumios.at
+        www.lumios.at: lumios.at
     backend:
       # Two pods so a rolling update never takes the API down. Migrations run
       # once per release in the migrate hook Job, so they cannot race.
@@ -49,7 +61,7 @@ spec:
       image:
         # Written by release.yml from a vX.Y.Z tag — a merge to main never
         # moves production. Rolling back is reverting that Deploy commit.
-        tag: 0.5.0
+        tag: 0.8.0
     workers:
       video:
         # Below the backend and Postgres (priority 0): under memory pressure the
@@ -57,14 +69,15 @@ spec:
         priorityClassName: lumios-video
     frontend:
       # Stateless nginx: two pods so a restart or a rolling update never takes
-      # the app down. Both run on the one node, so this is not node redundancy.
+      # the app down. On a multi-node cluster the chart spreads them across
+      # nodes (highAvailability in charts/lumios/values.yaml).
       replicas: 2
       image:
-        tag: 0.5.0
+        tag: 0.8.0
     landingpage:
       replicas: 2
       image:
-        tag: 0.5.0
+        tag: 0.8.0
     backup:
       image:
-        tag: 0.5.0
+        tag: 0.8.0

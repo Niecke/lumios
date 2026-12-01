@@ -2,17 +2,38 @@ nameOverride: ""
 fullnameOverride: ""
 
 # PriorityClass for every pod the chart creates. Empty in production. Staging
-# sets a negative one so that, when the shared node runs short of memory, the
+# sets a negative one so that, when the shared cluster runs short of memory, the
 # kubelet evicts staging pods before production.
 priorityClassName: ""
 
+# Multi-replica Deployments only (replicas > 1): spread the replicas across
+# nodes and keep at least one up during node drains and upgrades.
+# ScheduleAnyway, so a small or single-node cluster still schedules every pod.
+# matchLabelKeys [pod-template-hash] counts only the pods of the same
+# ReplicaSet, so a rollout spreads the new pods on their own instead of around
+# the old ones. Postgres and Redis are single replica and not covered.
+# unhealthyPodEvictionPolicy AlwaysAllow: pods that are not Ready (e.g. all
+# replicas while Postgres or Redis is down) can always be evicted, so the PDB
+# never blocks a node drain while the app is already down (Kubernetes 1.27+).
+highAvailability:
+  topologySpread:
+    enabled: true
+    topologyKey: kubernetes.io/hostname
+    maxSkew: 1
+    whenUnsatisfiable: ScheduleAnyway
+    matchLabelKeys:
+      - pod-template-hash
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+    unhealthyPodEvictionPolicy: AlwaysAllow
+
 # ---------------------------------------------------------------------------
-# Database — a single-replica StatefulSet on a local-path PVC. The cluster is
-# one node, so a second replica would land on the same disk and buy no
-# availability. Restarts are therefore downtime; that is the accepted trade.
+# Database — a single-replica StatefulSet on one PVC. There is no replication,
+# so restarts are downtime; that is the accepted trade.
 # ---------------------------------------------------------------------------
 postgres:
-  image: docker.io/library/postgres:18.6-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+  image: docker.io/library/postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
   database: lumios
   username: lumios
   # Required. `openssl rand -base64 24`. Postgres sets it at first start only:
@@ -20,8 +41,11 @@ postgres:
   password: ""
   storage:
     size: 10Gi
-    # k3s' bundled provisioner, pointed at the dedicated data volume.
-    storageClass: local-path
+    # Empty: no storageClassName is rendered, so the cluster's default
+    # StorageClass is used (local-path on k3d). The environments set their own
+    # (hcloud-volumes on Talos). A volumeClaimTemplate is immutable: changing it
+    # on an installed release needs the StatefulSet recreated.
+    storageClass: ""
   resources:
     requests:
       cpu: 100m
@@ -34,7 +58,7 @@ postgres:
 # everybody out, which is cheaper than a volume to look after.
 # ---------------------------------------------------------------------------
 redis:
-  image: docker.io/library/redis:8.10.3-alpine@sha256:21090af93f8324db2f0f0f4f38a7c60369d47d917e000c3423d89d2ae2883537
+  image: docker.io/library/redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
   # Required. `openssl rand -hex 24`. Other pods on the node can reach the
   # Service, so Redis demands it (requirepass); the backend gets it via REDIS_URL.
   password: ""
@@ -80,6 +104,8 @@ backend:
   jwtExpirySeconds: 3600
   # Days a finished queue job (and its events) is kept before the daily janitor deletes it.
   jobRetentionDays: 30
+  # Days after being seen that a notification is deleted by the purge-notifications CronJob.
+  notificationRetentionDays: 90
   # entrypoint.py defaults to 2 * cpus + 1, which is far more than a shared
   # 2-vCPU node has memory for.
   gunicornWorkers: 2
@@ -98,7 +124,7 @@ backend:
     frontendClientId: ""
     clientSecret: ""
   mail:
-    senderEmail: lumios@niecke-it.de
+    senderEmail: hello@lumios.at
     senderName: Lumios
     adminEmail: ""
     # 0 disables the waitlist sync.
@@ -147,7 +173,7 @@ landingpage:
 # its own queue, concurrency and limits, so heavy work cannot starve light work.
 #   default  short jobs; the stalled-job recovery runs here, keep it enabled
 #   video    ffmpeg thumbnail extraction, one job at a time
-#   photo    image thumbnails/previews: prepared, off until a follow-up moves them
+#   photo    library covers for the library list (image previews follow in #521)
 # priorityClassName falls back to the chart-wide one.
 # ---------------------------------------------------------------------------
 workers:
@@ -179,7 +205,7 @@ workers:
       limits:
         memory: 512Mi
   photo:
-    enabled: false
+    enabled: true
     replicas: 1
     concurrency: 2
     terminationGracePeriodSeconds: 30
@@ -198,9 +224,13 @@ ingress:
   enabled: true
   className: traefik
   hosts:
-    landingpage: lumios.niecke-it.de
-    frontend: lumios-app.niecke-it.de
-    backend: lumios-api.niecke-it.de
+    landingpage: lumios.at
+    frontend: app.lumios.at
+    backend: api.lumios.at
+  # Old host -> new host. Each gets its own Ingress, certificate and a
+  # permanent redirectRegex Middleware that keeps path and query.
+  redirects: {}
+  #  lumios.niecke-it.de: lumios.at
   tls:
     enabled: true
     clusterIssuer: letsencrypt
@@ -215,7 +245,7 @@ ingress:
     secretName: ""
 
 # ---------------------------------------------------------------------------
-# Migration — the Helm hook Job that runs `flask db upgrade` once per release,
+# Migration — the Job (install) or pre-upgrade hook Job that runs `flask db upgrade` once per release,
 # on the backend image. The backend pods themselves never migrate.
 # ---------------------------------------------------------------------------
 migration:
@@ -225,6 +255,23 @@ migration:
       memory: 128Mi
     limits:
       memory: 256Mi
+
+# ---------------------------------------------------------------------------
+# Monitoring — the read-only PostgreSQL role the cluster's postgres_exporter
+# logs in with. A post-install/post-upgrade hook Job creates or updates it.
+# ---------------------------------------------------------------------------
+monitoring:
+  exporterUser:
+    # Secret in the release namespace with the postgres_exporter password
+    # (made by Terraform, Niecke/infrastructure#227). Empty: no Job.
+    secretName: ""
+    secretKey: password
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        memory: 64Mi
 
 # ---------------------------------------------------------------------------
 # Cleanup — the flask maintenance commands, one CronJob each, on the backend

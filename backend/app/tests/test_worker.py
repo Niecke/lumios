@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import threading
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -10,8 +11,10 @@ from PIL import Image as PilImage
 from sqlalchemy import select, text
 
 import worker
-from models import db, Library, User, Video, VideoProcessingStatus
+from models import db, Image, Library, User, Video, VideoProcessingStatus
+from services.schema import SchemaStatus
 from services.videos import finalize_video_upload, process_video
+from services.worker_probe import ProbeState
 
 
 VIDEO_UUID = "11111111-1111-1111-1111-111111111111"
@@ -266,19 +269,92 @@ class TestPipelineIsolation:
         assert worker.QUEUES == ("default", "video", "photo")
 
 
-class TestHealthCheck:
-    def test_healthy_when_schema_is_there(self):
-        assert worker.check_worker_health() == 0
+class TestWaitForSchema:
+    def test_returns_at_once_when_the_schema_is_there(self):
+        state = ProbeState()
 
-    def test_unhealthy_when_queue_table_is_missing(self):
-        with patch.object(worker.worker_app, "check_connection", return_value=False):
-            assert worker.check_worker_health() == 1
+        with patch.object(worker.time, "sleep") as sleep:
+            worker.wait_for_schema(state)
 
-    def test_unhealthy_when_database_is_unreachable(self):
-        with patch.object(
-            worker.worker_app, "check_connection", side_effect=RuntimeError("down")
+        sleep.assert_not_called()
+        assert state.is_ready()
+
+    def test_waits_and_logs_the_missing_revision_until_ready(self, caplog, monkeypatch):
+        # Alembic's fileConfig (schema fixture) disables loggers that existed before it.
+        monkeypatch.setattr(worker.logger, "disabled", False)
+        state = ProbeState()
+        behind = SchemaStatus(False, (), ("headrev",), ("headrev",))
+        ready = SchemaStatus(True, ("headrev",), ("headrev",), ())
+        statuses = iter([behind, behind, ready])
+
+        with (
+            patch.object(worker, "schema_status", side_effect=lambda conn: next(statuses)),
+            patch.object(worker.time, "sleep") as sleep,
+            caplog.at_level("INFO"),
         ):
-            assert worker.check_worker_health() == 1
+            worker.wait_for_schema(state)
+
+        assert sleep.call_count == 2
+        assert state.is_ready()
+        # first time logged, the second poll is inside the 60 s window
+        waiting = [r for r in caplog.records if "Waiting for the database schema" in r.message]
+        assert len(waiting) == 1
+        assert "headrev" in waiting[0].message
+
+    def test_not_ready_while_the_schema_is_behind(self):
+        state = ProbeState()
+        behind = SchemaStatus(False, (), ("headrev",), ("headrev",))
+
+        with patch.object(worker, "schema_status", return_value=behind):
+            assert worker.check_schema_once(state) is behind
+
+        assert not state.is_ready()
+
+    def test_database_error_is_retried_not_raised(self):
+        state = ProbeState()
+        ready = SchemaStatus(True, ("headrev",), ("headrev",), ())
+        results = iter([RuntimeError("down"), ready])
+
+        def fake(conn):
+            result = next(results)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with (
+            patch.object(worker, "schema_status", side_effect=fake),
+            patch.object(worker.time, "sleep") as sleep,
+        ):
+            worker.wait_for_schema(state)
+
+        assert sleep.call_count == 1
+        assert state.is_ready()
+
+    def test_unreachable_database_does_not_refresh_liveness(self):
+        state = ProbeState(live_max_age=0)
+
+        with patch.object(worker, "schema_status", side_effect=RuntimeError("down")):
+            assert worker.check_schema_once(state) is None
+
+        assert not state.is_live()
+
+
+class TestSchemaMonitor:
+    def test_flips_to_not_ready_when_the_schema_disappears(self):
+        state = ProbeState()
+        state.set_ready(True)
+        behind = SchemaStatus(False, (), ("headrev",), ("headrev",))
+
+        with patch.object(worker, "schema_status", return_value=behind):
+            stop, thread = worker.start_schema_monitor(state, interval_seconds=0.01)
+            for _ in range(200):
+                if not state.is_ready():
+                    break
+                threading.Event().wait(0.01)
+            stop.set()
+            thread.join(timeout=2)
+
+        assert not state.is_ready()
 
 
 def _recover():
@@ -606,8 +682,42 @@ class TestMailEnqueue:
             "library_name": "Lib",
             "library_uuid": "uuid",
             "liked_count": 3,
+            "lang": "de",
         }
         assert jobs["resend_activation"]["args"] == {"email": "a@test.com", "ip": "1.2.3.4"}
+        assert jobs["send_registration_email"]["args"] == {
+            "user_email": "a@test.com",
+            "lang": "de",
+        }
+        assert jobs["send_agb_change_email"]["args"] == {
+            "user_email": "a@test.com",
+            "agb_version": "2.0",
+            "summary": "text",
+            "lang": "de",
+        }
+
+    def test_language_is_stored_as_plain_value_and_unknown_becomes_de(self, app):
+        from services import mail
+
+        mail.notify_gallery_finished("a@test.com", "Lib", "uuid", 3, lang="en")
+        mail.notify_gallery_finished("b@test.com", "Lib", "uuid", 3, lang="fr")
+        mail.notify_agb_change("c@test.com", "2.0", "t", "2026-12-01", "en")
+
+        jobs = _mail_jobs()
+        langs = {j["args"].get("photographer_email") or j["args"]["user_email"]: j["args"]["lang"] for j in jobs}
+        assert langs == {"a@test.com": "en", "b@test.com": "de", "c@test.com": "en"}
+        (agb,) = [j for j in jobs if j["task_name"] == "send_agb_change_email"]
+        assert agb["args"]["effective_date"] == "2026-12-01"
+
+    def test_resend_job_carries_a_supported_language_only(self, app):
+        from services import mail
+
+        mail.notify_resend_activation("a@test.com", "1.2.3.4", "en")
+        mail.notify_resend_activation("b@test.com", "1.2.3.4", "fr")
+
+        args = {j["args"]["email"]: j["args"] for j in _mail_jobs()}
+        assert args["a@test.com"]["lang"] == "en"
+        assert "lang" not in args["b@test.com"]
 
     def test_activation_job_holds_only_the_user_id(self, app, mail_user):
         from services import mail
@@ -617,6 +727,16 @@ class TestMailEnqueue:
         (job,) = _mail_jobs()
         assert job["args"] == {"user_id": mail_user.id}
         assert "raw-secret-token" not in str(job)
+
+    def test_activation_job_with_language_holds_only_id_and_language(
+        self, app, mail_user
+    ):
+        from services import mail
+
+        mail.notify_activation_email(mail_user.id, "en")
+
+        (job,) = _mail_jobs()
+        assert job["args"] == {"user_id": mail_user.id, "lang": "en"}
 
     def test_duplicate_activation_and_resend_jobs_collapse(self, app):
         from services import mail
@@ -641,6 +761,26 @@ class TestMailExecution:
         send.assert_called_once()
         assert "raw-secret-token" in send.call_args.args[2]
         assert _mail_jobs()[0]["status"] == "succeeded"
+
+    def test_job_queued_before_the_language_existed_sends_german(self, app, mail_user):
+        """Old jobs have no ``lang`` / ``effective_date`` argument."""
+
+        worker.open_for_defer()
+        worker.send_registration_email_task.configure().defer(user_email="a@test.com")
+        worker.send_agb_change_email_task.configure().defer(
+            user_email="a@test.com", agb_version="2.0", summary="s"
+        )
+        worker.send_activation_email_task.configure().defer(user_id=mail_user.id)
+        with patch("services.mail._send") as send:
+            _run_worker("default")
+
+        assert {j["status"] for j in _mail_jobs()} == {"succeeded"}
+        subjects = sorted(call.args[1] for call in send.call_args_list)
+        assert subjects == [
+            "Lumios AGB-Änderung: 2.0",
+            "Lumios – Konto aktivieren",
+            "Willkommen bei Lumios – Ihr Konto ist bereit",
+        ]
 
     def test_failure_is_retried_records_error_and_ends_failed(self, app, mail_user):
         from models import WorkerJobError
@@ -710,6 +850,138 @@ class TestMailExecution:
         assert _target({"ticket_id": 9, "subject": "x"}) == "9"
         assert _target({"email": "a@test.com", "ip": "1.2.3.4"}) == "a@test.com"
         assert _target({"summary": "x"}) is None
+
+
+@pytest.fixture
+def cover_library():
+    user = User(email="cover@test.com", active=True)
+    db.session.add(user)
+    db.session.commit()
+    lib = Library(user_id=user.id, name="Cover Lib")
+    db.session.add(lib)
+    db.session.commit()
+    db.session.add(
+        Image(
+            library_id=lib.id,
+            s3_key="a.jpg",
+            original_filename="a.jpg",
+            content_type="image/jpeg",
+            size=10,
+        )
+    )
+    db.session.commit()
+    return lib
+
+
+def _cover_jobs():
+    return [j for j in _jobs() if j["task_name"] == "generate_library_cover"]
+
+
+def _preview_jpeg() -> bytes:
+    buf = io.BytesIO()
+    PilImage.new("RGB", (200, 100), "green").save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+class TestCoverJob:
+    def test_enqueue_is_debounced_on_photo_queue(self, app, cover_library):
+        from services.covers import enqueue_library_cover
+
+        assert enqueue_library_cover(cover_library.id) is True
+        assert enqueue_library_cover(cover_library.id) is True
+
+        (job,) = _cover_jobs()
+        assert job["queue_name"] == "photo"
+        assert job["status"] == "todo"
+        assert job["args"] == {"library_id": cover_library.id}
+        assert job["lock"] == f"library-cover-{cover_library.id}"
+        assert job["queueing_lock"] == f"library-cover-{cover_library.id}"
+        wait = (job["scheduled_at"] - datetime.now(timezone.utc)).total_seconds()
+        assert 20 < wait <= 30
+
+    def test_enqueue_failure_returns_false(self, app, cover_library):
+        from services.covers import enqueue_library_cover
+
+        with patch("worker.open_for_defer", side_effect=RuntimeError("down")):
+            assert enqueue_library_cover(cover_library.id) is False
+
+    def test_task_is_registered_on_photo_with_retry_policy(self):
+        task = worker.worker_app.tasks["generate_library_cover"]
+        assert task.queue == "photo"
+        assert task.retry_strategy.max_attempts == worker.COVER_MAX_RUNS - 1
+
+    def test_photo_worker_runs_job_and_sets_cover(self, app, cover_library):
+        lib_id = cover_library.id
+        from services.covers import enqueue_library_cover
+
+        enqueue_library_cover(lib_id)
+        _make_due()
+        with patch("services.covers.storage") as st:
+            st.get_object_bytes.return_value = _preview_jpeg()
+            _run_worker("photo")
+
+        assert _cover_jobs()[0]["status"] == "succeeded"
+        lib = db.session.get(Library, lib_id)
+        assert lib.cover_key.startswith(f"photos/{lib.user_id}/{lib.id}/covers/cover-")
+        st.upload_fileobj.assert_called_once()
+
+    def test_default_worker_does_not_pick_up_cover_job(self, app, cover_library):
+        lib_id = cover_library.id
+        from services.covers import enqueue_library_cover
+
+        enqueue_library_cover(lib_id)
+        _make_due()
+        _run_worker("default")
+
+        assert _cover_jobs()[0]["status"] == "todo"
+
+    def test_failure_is_retried_records_error_ends_failed_and_success_clears_it(
+        self, app, cover_library
+    ):
+        lib_id = cover_library.id
+        from models import WorkerJobError
+        from services.covers import enqueue_library_cover
+
+        enqueue_library_cover(lib_id)
+        _make_due()
+        with patch("services.covers.storage") as st:
+            st.get_object_bytes.return_value = _preview_jpeg()
+            st.upload_fileobj.side_effect = OSError("storage down")
+            _run_worker("photo")
+
+            (job,) = _cover_jobs()
+            assert job["status"] == "todo" and job["attempts"] == 1
+            assert (job["scheduled_at"] - datetime.now(timezone.utc)).total_seconds() > 3
+            row = db.session.get(WorkerJobError, job["id"])
+            assert row.task_name == "generate_library_cover"
+            assert row.queue_name == "photo"
+            assert row.error_message == "OSError: storage down"
+
+            for _ in range(worker.COVER_MAX_RUNS - 1):
+                _make_due()
+                _run_worker("photo")
+
+        (job,) = _cover_jobs()
+        assert job["status"] == "failed"
+        assert job["attempts"] == worker.COVER_MAX_RUNS
+        assert db.session.get(Library, lib_id).cover_key is None
+        assert db.session.get(WorkerJobError, job["id"]) is not None
+
+        # a later success (admin retry) clears the error row
+        db.session.execute(
+            text(
+                "UPDATE procrastinate_jobs SET status = 'todo', attempts = 0, "
+                "scheduled_at = now() WHERE id = :id"
+            ),
+            {"id": job["id"]},
+        )
+        db.session.commit()
+        with patch("services.covers.storage") as st:
+            st.get_object_bytes.return_value = _preview_jpeg()
+            _run_worker("photo")
+        assert _cover_jobs()[0]["status"] == "succeeded"
+        assert db.session.get(WorkerJobError, job["id"]) is None
+        assert db.session.get(Library, lib_id).cover_key is not None
 
 
 class TestCloseWorkerApp:

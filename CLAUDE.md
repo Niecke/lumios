@@ -2,7 +2,7 @@
 
 Photo library platform for professional photographers. Photographers upload libraries and share them with customers via unique links. Customers view watermarked previews and mark favourites. Photographer is notified when a customer completes their selection.
 
-Domain: **lumios.niecke-it.de** (landing page), **lumios-app.niecke-it.de** (app) | Open source
+Domain: **lumios.at** (landing page), **app.lumios.at** (app), **api.lumios.at** (API); the old `*.niecke-it.de` hosts redirect permanently | Open source
 
 ---
 
@@ -13,9 +13,9 @@ Domain: **lumios.niecke-it.de** (landing page), **lumios-app.niecke-it.de** (app
 | Backend API | Python 3.14, Flask 3.x, Gunicorn, python-slim container, uv (package mgmt) |
 | Admin UI | Flask + Jinja2 templates, integrated in backend under `/admin` |
 | Frontend SPA | React 19, TanStack Query, TanStack Router (file-based), Vite 8, TypeScript |
-| Landing page | Separate static site, own nginx Deployment in the k3s cluster |
-| Database | PostgreSQL 18 (StatefulSet in k3s, PVC on `local-path`, on the Hetzner node) |
-| Cache / Sessions | Redis 8 (Deployment in k3s, no persistence) |
+| Landing page | Separate static site, own nginx Deployment in the Talos cluster |
+| Database | PostgreSQL 18 (StatefulSet in the Talos cluster, PVC on `hcloud-volumes`) |
+| Cache / Sessions | Redis 8 (Deployment in the Talos cluster, no persistence) |
 | File storage | S3-compatible object storage (Versity Gateway locally, Hetzner object storage in production) via boto3 |
 | Image processing | Pillow — inline in Flask for images; videos (ffmpeg) run on the `video` worker |
 | Background jobs | Procrastinate (PostgreSQL-backed queue), worker pods on the backend image — see Background Worker |
@@ -37,7 +37,7 @@ lumios/
 │   │   ├── blueprints/
 │   │   │   ├── admin.py      # /admin — Jinja2 UI, admin role required
 │   │   │   ├── auth.py       # /auth — Google OAuth, login, logout (session-based)
-│   │   │   ├── health.py     # /health endpoint for monitoring
+│   │   │   ├── health.py     # /health (monitoring) and /health/ready (readiness: DB + Redis + schema)
 │   │   │   └── api/          # JSON API (JWT-authenticated)
 │   │   │       ├── __init__.py       # Parent blueprint, url_prefix=/api/v1
 │   │   │       ├── auth.py           # /api/v1/auth — JWT login, register, OAuth
@@ -52,19 +52,23 @@ lumios/
 │   │   │   ├── agb.py        # apply_agb_acceptance_now(): shared by the CLI command and the daily worker task
 │   │   │   ├── audit.py      # Audit log creation helpers
 │   │   │   ├── auth.py       # Auth service logic
+│   │   │   ├── covers.py     # Library cover: enqueue, generate from previews, presigned cover_url
 │   │   │   ├── images.py     # Pillow processing: watermarked preview + thumbnail
 │   │   │   ├── mail.py       # Brevo email sending
+│   │   │   ├── mail_texts.py # Per-language text catalogue of the user-facing mails (de/en)
 │   │   │   ├── redis_client.py # Shared Redis client
+│   │   │   ├── schema.py     # Is the DB schema at/past this code's Alembic head? (readiness checks)
 │   │   │   ├── storage.py    # S3-compatible storage operations
 │   │   │   ├── token.py      # JWT token generation/validation
 │   │   │   ├── videos.py     # Video validation, ffmpeg probe + thumbnail extraction
+│   │   │   ├── worker_probe.py # Worker pods' /live + /ready HTTP server (stdlib)
 │   │   │   ├── workers.py    # Queue/worker state for the admin Workers page, retry + discard of failed jobs
 │   │   │   └── zip_stream.py # Streaming ZIP download of a library
 │   │   ├── migrations/       # Alembic migration files; procrastinate_schema.py applies the job-queue schema
 │   │   ├── static/
 │   │   ├── templates/
 │   │   ├── tests/
-│   │   ├── commands.py       # CLI commands: purge_deleted_accounts, purge_audit_logs, apply_agb_acceptance, seed_test_data
+│   │   ├── commands.py       # CLI commands: purge_deleted_accounts, purge_audit_logs, purge_notifications, apply_agb_acceptance, seed_test_data, create_admin_user, set_admin_password
 │   │   ├── config.py         # All env vars loaded here — fail-fast on missing
 │   │   ├── current_user.py   # Thread-local current user helper
 │   │   ├── log.py            # Structured JSON logging
@@ -72,11 +76,11 @@ lumios/
 │   │   ├── models.py         # SQLAlchemy models
 │   │   ├── password_handler.py # Argon2id config
 │   │   ├── security.py       # @login_required, @require_role, @require_api_auth, @require_api_role
-│   │   ├── worker.py         # Procrastinate app, queues (default/video/photo), tasks, health check
+│   │   ├── worker.py         # Procrastinate app, queues (default/video/photo), tasks, schema wait + probe state
 │   │   ├── tracing.py        # @traced decorator for OpenTelemetry spans
 │   │   └── gunicorn_logging.conf
 │   ├── Dockerfile            # Multi-stage: builder + python-slim runtime
-│   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` / `worker-health` for the job workers
+│   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
 │   ├── pyproject.toml        # Dependencies (managed via uv)
 │   └── uv.lock               # Locked dependency versions
 ├── frontend/                 # React SPA (TanStack Router file-based routing)
@@ -92,10 +96,13 @@ lumios/
 │   └── package.json
 ├── landingpage/              # Static landing page (nginx container)
 ├── charts/lumios/            # Helm chart (published as OCI chart on release)
-├── deploy/                   # Flux GitOps manifests for k3s staging/prod (see deploy/README.md)
+├── deploy/                   # Flux GitOps manifests for production and staging on the Talos cluster (see deploy/README.md)
 ├── e2e/                      # Playwright end-to-end tests (run by e2e-tests.yml)
 ├── cloudflare-waf-rules.md   # Cloudflare WAF rule documentation
 ├── .github/workflows/        # CI/CD pipelines
+├── docker-compose.pentest.yml # Isolated, seeded pentest target on 127.0.0.1 (see pentest/, scripts/pentest.sh)
+├── pentest/                  # Pentest target: description (target.yaml), README, seed.py + its tests (not in the backend image)
+├── scripts/pentest.sh        # up/down/reset/seed/status for the pentest target
 ├── docker-compose.yml        # Local dev: backend, workers, frontend, landingpage, postgres, redis, s3 (Versity Gateway), jaeger
 ├── CLAUDE.md                 # This file
 └── TODO.md                   # Contains the next steps
@@ -140,14 +147,20 @@ uv lock --upgrade-package <package>  # bump a pinned version
 
 # Background worker (see Background Worker); the Helm chart runs these in the worker pods
 python3 /entrypoint.py worker --queue video --concurrency 1   # run a pipeline's worker
-python3 /entrypoint.py worker-health                          # exit 0 when database + queue schema answer
 python -m procrastinate --app=worker.worker_app shell         # inspect/retry jobs (from app/)
 
 # CLI commands (registered in main.py)
 flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 1 year
 flask purge-audit-logs                   # Purge audit logs older than 90 days
+flask purge-notifications                # Purge notifications seen more than NOTIFICATION_RETENTION_DAYS (90) days ago
 flask apply-agb-acceptance               # Apply AGB acceptance after effective date (manual run; the default worker does it daily at 03:00 UTC)
+flask create-admin-user --email <email>  # New admin with a random password, printed once (fails if the email exists)
+flask set-admin-password [--email admin] # Set/reset an existing admin's password: hidden prompt on a TTY, else one line of stdin; never an argument
 flask seed-test-data                     # Seed demo data (only runs when DEBUG=true; also run by entrypoint if SEED_TEST_DATA=true)
+
+# Pentest target (throwaway VM only): isolated stack on 127.0.0.1:18080/18081/17070
+scripts/pentest.sh up|down|reset|seed|status   # seed = python3 /pentest/seed.py in the backend container (needs DEBUG=true and PENTEST_MODE=true; idempotent)
+cd backend && uv run python -m pytest ../pentest  # tests of pentest/seed.py (backend fixtures, same test database)
 
 # Docker image (CI pattern)
 docker build --build-arg GIT_SHA=$(git rev-parse --short HEAD) -t lumios-backend .
@@ -200,7 +213,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `SENTRY_RELEASE` | `$APP_VERSION` | Sentry release (`lumios-backend@<tag>` from the chart) |
 | `SENTRY_TRACES_SAMPLE_RATE` | `0.0` | Sentry trace sampling; 0 = errors only |
 | `BREVO_API_KEY` | — | Brevo transactional email API key |
-| `MAIL_SENDER_EMAIL` | `lumios@niecke-it.de` | Sender email address |
+| `MAIL_SENDER_EMAIL` | `hello@lumios.at` | Sender email address |
 | `MAIL_SENDER_NAME` | `Lumios` | Sender display name |
 | `BACKUP_DATABASE_BUCKET` / `BACKUP_PHOTOS_BUCKET` | — | Off-site backup buckets listed by the admin System page; empty = "not configured" |
 | `BACKUP_DATABASE_ACCESS_KEY` / `_SECRET_KEY`, `BACKUP_PHOTOS_ACCESS_KEY` / `_SECRET_KEY` | — | **Read-only** HMAC keys of the two backup buckets (Helm: `backup.readOnly.*`) |
@@ -212,9 +225,9 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `FAILED_LOGIN_BLOCK_MINUTES` | `15` | How long a client IP stays blocked (Redis TTL; in-memory fallback without Redis) |
 | `TRUSTED_PROXY_COUNT` | `1` | Proxies appending to `X-Forwarded-For`; the client IP is that many entries from the right (login lockout) |
 | `CURRENT_AGB_VERSION` | `1.0` | Current Terms of Service version |
-| `LANDINGPAGE_URL` | `https://lumios.niecke-it.de` | Landing page origin (CORS allowlist) |
+| `LANDINGPAGE_URL` | `https://lumios.at` | Landing page origin (CORS allowlist) |
 | `MAX_CONTENT_LENGTH` | `20MB` | Max upload size |
-| `RUN_MIGRATIONS` | `true` | Read by `entrypoint.py`: run `flask db upgrade` before starting Gunicorn. The Helm chart sets `false` on the backend Deployment; the `migrate` hook Job runs `entrypoint.py migrate` instead |
+| `RUN_MIGRATIONS` | `true` | Read by `entrypoint.py`: run `flask db upgrade` before starting Gunicorn. The Helm chart sets `false` on the backend Deployment; the migrate Job (regular Job on a first install, `pre-upgrade` hook on upgrades) runs `entrypoint.py migrate` instead |
 
 ### Secondary configuration
 
@@ -227,6 +240,7 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `OTEL_SERVICE_NAME` | `lumios-backend` | Service name reported to tracing |
 | `OTEL_SERVICE_VERSION` | `$GIT_HASH` | Service version reported to tracing |
 | `VIDEO_JOB_TIMEOUT_SECONDS` | `600` | Upper bound for one ffmpeg call of a video job; a hung process is killed and the job retried |
+| `NOTIFICATION_RETENTION_DAYS` | `90` | Notifications seen (`seen_at`) longer ago than this are deleted by the daily `flask purge-notifications` CronJob; unseen ones are kept (Helm: `backend.notificationRetentionDays`) |
 | `WORKER_JOB_RETENTION_DAYS` | `30` | Finished Procrastinate jobs (`succeeded`, `failed`, `cancelled`, `aborted`) and their events are deleted by the daily `clean_old_jobs` task once the job finished this many days ago (Helm: `backend.jobRetentionDays`) |
 | `INIT_ADMIN_PASSWORD` | random | Password of the seeded admin; generated (16 chars, letters, digits and `!@#\$%&*`) if empty |
 | `MIN_PASSWORD_LENGTH` | `8` | Minimum password length |
@@ -287,7 +301,7 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 
 **roles_users** — `user_id FK, role_id FK` (junction table, indexed on both columns)
 
-**libraries** — `id, uuid (unique, indexed), user_id FK, name, created_at, archived_at, deleted_at, finished_at, use_original_as_preview, download_enabled, is_private, last_viewed_at, watermark_gcs_key, watermark_scale, watermark_position, public_upload_enabled`
+**libraries** — `id, uuid (unique, indexed), user_id FK, name, created_at, archived_at, deleted_at, finished_at, use_original_as_preview, download_enabled, is_private, last_viewed_at, watermark_gcs_key, watermark_scale, watermark_position, public_upload_enabled, cover_key`
 
 **images** — `id, uuid (unique, indexed), library_id FK, s3_key, original_filename, content_type, size, width, height, customer_state (CustomerState, default none), is_external, created_at, deleted_at`
 
@@ -323,6 +337,7 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 - `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 1 year via `flask purge-deleted-accounts`.
 - `archived_at` on libraries is currently not set by any lifecycle job (the column exists, nothing populates it; issue #435 was closed as not planned). The object storage provider has no storage tiers, so there is no lifecycle rule either; the column stays unused.
 - Audit logs retain for 90 days then are purged via `flask purge-audit-logs` (IP address is personal data under GDPR).
+- Seen notifications are deleted `NOTIFICATION_RETENTION_DAYS` (90) days after `seen_at` by `flask purge-notifications`; unseen notifications are kept.
 
 ---
 
@@ -392,6 +407,7 @@ def login():
 f"photos/{photographer_id}/{library_id}/originals/{uuid}.{ext}"
 f"photos/{photographer_id}/{library_id}/previews/{uuid}.{ext}"   # watermarked
 f"photos/{photographer_id}/{library_id}/thumbs/{uuid}.{ext}"     # 600px longest side
+f"photos/{photographer_id}/{library_id}/covers/cover-{8 hex}.jpg"  # library cover (640x400), fresh key per run
 
 # Access rules
 # - Originals: NEVER served to customers, no signed URLs issued
@@ -434,7 +450,7 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 |---|---|---|---|
 | `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only) |
 | `video` | `worker-video` | 1 | `process_video`: ffmpeg probe + thumbnail |
-| `photo` | `worker-photo`, **off by default** | 2 | prepared for image thumbnails/previews, nothing is enqueued on it yet |
+| `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); image thumbnails/previews will follow (#521) |
 
 - **Code:** `app/worker.py` holds the `procrastinate.App` (`worker_app`), the queue names and the tasks. A task runs inside the Flask app context (`get_flask_app()`). Enqueue from a request with `process_video_task.configure(...).defer(...)` after `open_for_defer()`; import `worker` lazily inside the function, `worker.py` imports the services.
 - **Retries:** `process_video` runs at most `VIDEO_MAX_RUNS` (3) times with backoff (7 s, then 11 s). Errors are not swallowed in the service: the exception reaches the worker, which retries. After the last run the job stays in status `failed` (the dead letter, never deleted) and the video is marked `failed`.
@@ -442,9 +458,25 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 - **Timeout:** every ffmpeg call is bounded by `VIDEO_JOB_TIMEOUT_SECONDS`; the pod gets `terminationGracePeriodSeconds` to finish a running job.
 - **Dead workers:** a job left in `doing` by a killed worker is retried by `recover_stalled_jobs` with the task's retry policy, and ends `failed` once that is used up. Keep `worker-default` enabled.
 - **Admin page:** `/admin/workers` (`services/workers.py`) shows per pipeline the queued/running/failed/finished-24h counts, the oldest queued age and the pods' heartbeats, plus running jobs, a **Finished jobs** list (successful jobs, newest first, capped at 100 and limited to the last 30 days; filter by `?pipeline=` and `?task=`; target shown like the other lists, a job that succeeded after retries is marked `retried`; backed by the partial index `idx_procrastinate_jobs_succeeded`) and failed jobs with **Retry** (library `retry_job_by_id`, video back to `processing`) and **Discard** (deletes the failed job; its events cascade). Both are audit logged. The current video step comes from Redis (`worker:video-step:<uuid>`); without `REDIS_URL` it is kept in the worker process only, so the web app shows no step then. A retry counts as one more attempt, so a retried video job runs once more and is not retried again by the policy.
-- **Entrypoint:** `python3 /entrypoint.py worker --queue <default|video|photo> [--concurrency N]` waits for the database and runs the worker; `python3 /entrypoint.py worker-health` exits 0 when the database and the queue schema answer (the pods' liveness probe).
-- **Local dev:** `podman-compose up` starts `worker-default` and `worker-video`; inspect jobs with `podman exec -it lumios-worker-video /usr/bin/python3 -m procrastinate --app=worker.worker_app shell` (`list_jobs`, `retry <id>`).
-- **Schema and upgrades:** the queue tables are created by an Alembic revision that calls `migrations/procrastinate_schema.py::ensure_schema(bind, "<procrastinate migration version>")`. The helper records the applied version in `procrastinate_schema_version` and replays the library's SQL migrations up to that version. `procrastinate[psycopg]` is pinned exactly in `pyproject.toml`; **a bump needs a new Alembic revision** calling `ensure_schema` with the new highest version in `procrastinate/sql/migrations/` (the `pre` and `post` scripts of a version run together in the migrate Job, which is fine while no new pod runs; a later upgrade that ships `pre`/`post` scripts may need the two-step procedure of the Procrastinate docs for rolling workers). `procrastinate_*` tables are excluded from Alembic autogenerate (`include_object`).
+- **Entrypoint:** `python3 /entrypoint.py worker --queue <default|video|photo> [--concurrency N]` waits for the database and runs the worker; the worker also starts a stdlib HTTP server (port 8081, `services/worker_probe.py`, only for the kubelet): `/live` is 200 while the database answered within the last 5 min (schema irrelevant: a missing schema never restarts the pod), `/ready` is 200 once the schema is at or past the code's head (re-checked every 30 s). It answers from the start, also while `wait_for_schema` blocks the Procrastinate loop (it logs the missing revisions, then at most every 60 s). The chart's startup/liveness probes use `/live`, readiness `/ready`; there is no exec probe.
+- **Local dev:** `podman-compose up` starts `worker-default`, `worker-video` and `worker-photo`; inspect jobs with `podman exec -it lumios-worker-video /usr/bin/python3 -m procrastinate --app=worker.worker_app shell` (`list_jobs`, `retry <id>`).
+- **Schema and upgrades:** the queue tables are created by an Alembic revision that calls `migrations/procrastinate_schema.py::ensure_schema(bind, "<procrastinate migration version>")`. The helper records the applied version in `procrastinate_schema_version` and replays the library's SQL migrations up to that version. `procrastinate[psycopg]` is pinned exactly in `pyproject.toml`; **a bump needs a new Alembic revision** calling `ensure_schema` with the new highest version in `procrastinate/sql/migrations/` (the `pre` and `post` scripts of a version run together in the migrate Job, which is fine while no new pod runs; a later upgrade that ships `pre`/`post` scripts may need the two-step procedure of the Procrastinate docs for rolling workers). `procrastinate_*` tables are excluded from Alembic autogenerate (`include_object`). Migration files run inside the Alembic transaction, so `ensure_schema` strips `CONCURRENTLY` from their `CREATE`/`DROP INDEX` statements (never from `schema.sql`); `tests/test_procrastinate_schema.py` fails when the highest `PROCRASTINATE_VERSION` in `migrations/versions/` lags the installed library, and Renovate never automerges procrastinate (label `needs-schema-revision`).
+
+### Mail languages
+
+The user-facing mails (registration, activation, gallery finished, account cancellation, AGB change) are sent in the recipient's language, subject included. German is the default; the admin and support mails to the operator (`send_admin_new_account_email`, `send_new_support_ticket_email`) stay German.
+
+- **Resolution order:** `User.language` → the UI language of a resend-activation request (`language` in the body, validated against `SUPPORTED_LANGUAGES`, only a fallback for an account without a stored language) → `de`. `NULL`, an unknown value or a non-string means `de` (`normalize_lang`).
+- **Catalogue:** `services/mail_texts.py` holds data only. `MAILS[lang][mail][field]` are `str.format` templates (`subject`, `heading`, `body`, optionally `button`, `body_after` and mail specific fields), `FORMATS[lang]` holds the date pattern, month names and thousands separator. `services/mail.py` keeps the layout (`_html`, `_btn`) and renders from it. Helpers: `text`, `format_date`, `format_int`, `plural` (`<base>_one` for 1, else `<base>_other`; a language with more plural forms needs code in `plural()`).
+- **Job arguments:** the language travels as a plain `lang` (`"de"`/`"en"`) argument, never anything else personal; the AGB job also carries `effective_date` (ISO date). Every new task parameter needs a default so jobs queued by an older version still run (and send German). The activation job holds only `user_id` (+ `lang` for the resend fallback).
+- **Add a mail:** add the entry under *every* language in `MAILS`; write a `send_*` taking `lang` that renders it; write a `notify_*` that passes `lang=normalize_lang(...)`; add the worker task with `lang="de"` as default; call `notify_*` with the recipient's `user.language`.
+- **Add a language (e.g. `fr`):** add `FORMATS["fr"]` and `MAILS["fr"]` (copy `en`) and extend `SUPPORTED_LANGUAGES` in `blueprints/api/auth.py`. `tests/test_mail_texts.py` fails when a language lacks a mail or field, has an empty text, uses other placeholders than German or differs from `SUPPORTED_LANGUAGES`.
+
+### Library covers
+
+`services/covers.py` builds the small cover shown on the photographer's library list. The `generate_library_cover(library_id)` job (queue `photo`) reads only `previews/` objects (watermarked, never originals) of the newest non-deleted images (`created_at DESC, id DESC`): 4 or more usable previews give a 640×400 JPEG as 2×2 grid (centre-cropped cells), 1–3 give the newest one full size. Each preview is shrunk to 640×400 while it is decoded, so memory stays small on the 256Mi pod. A missing or undecodable preview is skipped; a library without any image gets `cover_key = NULL` (the SPA shows the icon placeholder) and the old object is deleted, while a library whose candidates are all unusable keeps its current cover (warning logged). Each run writes a fresh key `covers/cover-<8 hex>.jpg`, commits `libraries.cover_key`, then deletes the previous object, so a cached URL never shows a half-written file. `cover_url` (presigned) is returned by `GET /api/v1/libraries` and `GET /api/v1/public/libraries/<uuid>`; the key itself is never exposed.
+
+The job is enqueued by `enqueue_library_cover()` (best effort, never fails the request, call it after the commit) after an image upload (photographer or customer), an image delete and `POST .../watermark/apply` (when at least one preview was rewritten). `lock` and `queueing_lock` are `library-cover-<id>` and `schedule_in` is 30 s, so a burst of changes gives one job. Retries and the `/admin/workers` error line work like the video job (3 runs, `COVER_MAX_RUNS`); the admin target is the library id. `flask purge-deleted-accounts` deletes the cover object.
 
 ### Backups on the admin pages
 
@@ -462,14 +494,14 @@ The SPA is available in German (default) and English with `i18next` + `react-i18
 - **Backend errors:** the API keeps returning English strings. Map new ones in `frontend/src/api/errors.ts` (`EXACT` table → `errors.*` key) and show them with `getApiErrorMessage(err, t)`; unknown messages are shown as sent. An error kept in component state stays untranslated (`DisplayError`, shown with `displayErrorMessage`), so a language switch on the page updates it.
 - **Checks (`npm test`):** `tests/i18n.test.ts` fails when `de.json` and `en.json` differ in keys, a value is empty, a `t("…")` key used in `src/` is missing, or a component has a hard-coded text / `title` / `placeholder` / `aria-label` / `alt`. In `npm run dev` a key missing in German shows the English text prefixed with `[EN] `.
 - **Add a language (e.g. `fr`):** copy `en.json` to `locales/fr.json` and translate it; register it in `i18n/index.ts` (import, `resources`, `SUPPORTED_LOCALES`); allow it in `SUPPORTED_LANGUAGES` in `blueprints/api/auth.py` (and the `user.language` length if needed; `tests/i18n.test.ts` fails when the two lists differ); add `language.fr` to all locale files.
-- German wording: Library → *Galerie*, photo → *Foto*, watermark → *Wasserzeichen*, selection → *Auswahl*, share link → *Freigabe-Link*, formal address (*Sie*). Transactional mails (`services/mail.py`) are German only.
+- German wording: Library → *Galerie*, photo → *Foto*, watermark → *Wasserzeichen*, selection → *Auswahl*, share link → *Freigabe-Link*, formal address (*Sie*). Transactional mails follow the user's language too, see *Mail languages*.
 
 ---
 
 ## Share Link Mechanism
 
 ```
-URL: https://lumios-app.niecke-it.de/library/<uuid>
+URL: https://app.lumios.at/library/<uuid>
 - No authentication required
 - Backend validates UUID exists and library is active
 - Writes audit_log entry on access
@@ -482,6 +514,7 @@ URL: https://lumios-app.niecke-it.de/library/<uuid>
 
 ```
 GET  /health                                        # DB ping, returns {status, database, git_hash}
+GET  /health/ready                                  # Readiness: DB + Redis + schema at/past the code's head; 503 {status: schema_not_ready} (no revision ids)
 GET  /version                                       # Public build identity {commit, version, built_at}
 
 # Auth (template-based, session)
@@ -626,11 +659,13 @@ tests/
 ├── test_auth.py
 ├── test_auth_google.py
 ├── test_commands.py
+├── test_covers.py            # services/covers.py: layout, previews only, empty/deleted, failures, cover_url
 ├── test_entrypoint.py
 ├── test_feedback.py
 ├── test_health.py
 ├── test_login_protection.py
 ├── test_mail.py
+├── test_mail_texts.py        # mail catalogue parity (every mail/field in every language, same placeholders)
 ├── test_migrations.py
 ├── test_models.py
 ├── test_procrastinate_schema.py
@@ -666,7 +701,7 @@ Some workflow triggers below still list `dev` (and `release/**`); those entries 
 
 ### GitHub Actions workflows
 
-Container images live in **GHCR** (`ghcr.io/niecke/lumios/{backend,frontend,landingpage}`) and are pushed with `GITHUB_TOKEN`. Workflows never deploy directly: Flux on the k3s node pulls the new tags (see `deploy/README.md`).
+Container images live in **GHCR** (`ghcr.io/niecke/lumios/{backend,frontend,landingpage}`) and are pushed with `GITHUB_TOKEN`. Workflows never deploy directly: Flux on the Talos cluster pulls the new tags for production and staging (see `deploy/README.md`).
 
 | Workflow | Trigger | Actions |
 |---|---|---|
@@ -703,24 +738,28 @@ def inject_config():
 
 ## Infrastructure
 
-Staging and production run on one Hetzner node (CAX21, k3s) with Hetzner object storage. The node, volume and DNS are managed in the separate `Niecke/infrastructure` repository; this repo holds no Terraform. Deployment is Flux GitOps with the Helm chart in `charts/lumios/`, see `deploy/README.md`.
+Production and staging run on the Talos cluster: production is public through `traefik-public`, the staging is private (VPN only, no Basic Auth). Both use Hetzner object storage. The cluster, volumes and DNS are managed in the separate `Niecke/infrastructure` repository; this repo holds no Terraform. Deployment is Flux GitOps with the Helm chart in `charts/lumios/`, see `deploy/README.md`.
 
 ---
 
 ## Cloudflare and Ingress Setup
 
 ```
-lumios.niecke-it.de       → landingpage Service
-lumios-app.niecke-it.de   → frontend Service (/api/ → backend Service)
-lumios-api.niecke-it.de   → backend Service
-(staging: lumios-staging, lumios-app-staging, lumios-api-staging)
+lumios.at                 → landingpage Service
+app.lumios.at             → frontend Service (/api/ → backend Service)
+api.lumios.at             → backend Service
+(staging: lumios-staging, lumios-app-staging, lumios-api-staging on .niecke-it.de)
+lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumios.at
+                          → permanent redirect to the same path on the new host
 ```
 
-- DNS records point at the Hetzner k3s node; Cloudflare may proxy them
-- Traefik (shipped with k3s) is the ingress controller, one Ingress per host plus Traefik Middlewares (`charts/lumios/templates/ingress.yaml`)
+- The redirects come from `ingress.redirects` (old host → new host, set in `deploy/flux/prod/helmrelease.yaml`, rendered on Talos through `deploy/flux/prod-talos/`): per entry one Ingress with its own certificate and a Traefik `redirectRegex` Middleware (`permanent: true`) that keeps path and query
+- DNS records point at the Talos load balancers; Cloudflare may proxy them
+- Traefik (running in the Talos cluster) is the ingress controller, one Ingress per host plus Traefik Middlewares (`charts/lumios/templates/ingress.yaml`)
 - cert-manager issues one Let's Encrypt certificate per host (ClusterIssuer `letsencrypt`)
 - Thumbnails and previews cached at Cloudflare edge (Cache-Control: public, max-age=31536000)
-- API and HTML responses: Cache-Control: no-store
+- API responses: Cache-Control: no-store; the SPA's `index.html`: `no-cache` (always revalidated)
+- SPA bundles under `/assets/` (Vite, content-hashed): `public, max-age=31536000, immutable`; a missing chunk is a 404 with `no-store`, never the SPA fallback (`frontend/nginx.conf.template`)
 
 ---
 
@@ -738,8 +777,8 @@ lumios-api.niecke-it.de   → backend Service
 
 ## What NOT to do
 
-- Do not add Celery or a second queue system — background jobs run on the Procrastinate workers; image thumbnail generation stays inline with Pillow until the `photo` pipeline is enabled
-- Do not use Cloud SQL or Memorystore — Postgres and Redis run in the k3s cluster on the Hetzner node
+- Do not add Celery or a second queue system — background jobs run on the Procrastinate workers; image thumbnail generation stays inline with Pillow (the `photo` pipeline only runs library covers so far)
+- Do not use Cloud SQL or Memorystore — Postgres and Redis run in the Talos cluster
 - Do not add a cloud load balancer — Traefik is the ingress, cert-manager handles certificates, Cloudflare may proxy in front
 - Do not serve original photos to customers — only preview and thumbnail URLs
 - Do not store secrets in code or Docker images — inject them through env vars from Kubernetes Secrets (`lumios-values`, see `deploy/README.md`)

@@ -1,3 +1,5 @@
+# The only GitRepository of lumios: lumios-staging-talos and lumios-prod-talos
+# both read from it (see namespace.yaml).
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata:

@@ -1,4 +1,4 @@
-FROM docker.io/nginx/nginx-unprivileged:1.31.8-alpine@sha256:16de44aff58d6a3906f4eb1499d930378b7f0fa96fdebc7d10962d2b2a4e794b
+FROM docker.io/nginx/nginx-unprivileged:1.31.10-alpine@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a
 
 USER root
 
@@ -7,8 +7,8 @@ ARG BUILD_TIMESTAMP=unknown
 ENV GIT_SHA=${GIT_SHA}
 ENV BUILD_TIMESTAMP=${BUILD_TIMESTAMP}
 
-ENV APP_URL=https://lumios-app.niecke-it.de
-ENV BACKEND_URL=https://lumios-api.niecke-it.de
+ENV APP_URL=https://app.lumios.at
+ENV BACKEND_URL=https://api.lumios.at
 
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY src/ /usr/share/nginx/html/

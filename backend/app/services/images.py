@@ -15,6 +15,7 @@ import piexif
 from models import db, Image, AuditLogType
 from services.audit import write_audit_log
 from services import storage
+from services.covers import enqueue_library_cover
 from services.redis_client import cache_delete, cache_delete_pattern
 
 # Type-only imports to avoid circular dependency at runtime
@@ -31,7 +32,7 @@ ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
 THUMB_SIZE = 600  # longest side in pixels
 PREVIEW_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
-WATERMARK_TEXT = "lumios.niecke-it.de"
+WATERMARK_TEXT = "lumios.at"
 WATERMARK_OPACITY = 80  # 0-255
 WATERMARK_LOGO_MAX_BYTES = 5 * 1024 * 1024  # 5 MB max for logo PNG uploads
 WATERMARK_LOGO_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -587,4 +588,5 @@ def process_and_store_image(
     cache_delete_pattern(f"public:library:{library.uuid}:*")
     invalidate_watermark_previews(library.id)
     cache_delete(f"user:storage:{owner.id}")
+    enqueue_library_cover(library.id)
     return image

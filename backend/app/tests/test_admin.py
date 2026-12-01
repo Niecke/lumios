@@ -186,6 +186,28 @@ class TestAdminUserDelete:
         html = html_text(response)
         assert "Access denied." in html
 
+    def test_user_delete_mails_the_cancellation_in_the_users_language(
+        self, client, admin_user, regular_user
+    ):
+        regular_user.language = "en"
+        db.session.commit()
+        login_admin(client, admin_user)
+        with patch("blueprints.admin.notify_account_cancellation") as mock_mail:
+            client.post(f"/admin/user_delete/{regular_user.id}", follow_redirects=True)
+        mock_mail.assert_called_once_with(regular_user.email, "en")
+
+    def test_user_create_mails_the_registration_without_language(
+        self, client, admin_user
+    ):
+        login_admin(client, admin_user)
+        with patch("blueprints.admin.notify_registration") as mock_mail:
+            client.post(
+                "/admin/user_create",
+                data={"email": "lang@test.com", "password": "NewUserPass1!"},
+                follow_redirects=True,
+            )
+        mock_mail.assert_called_once_with("lang@test.com", None)
+
     def test_user_delete_removes_user(self, client, admin_user, regular_user):
         user_id = regular_user.id
         login_admin(client, admin_user)
@@ -639,7 +661,7 @@ class TestNotifyAgb:
             )
         assert response.status_code == 200
         html = html_text(response)
-        assert "Benachrichtigung" in html
+        assert "Terms of Service notice sent to" in html
 
         update = db.session.execute(
             select(AgbUpdate).where(AgbUpdate.version == "2.0")
@@ -656,12 +678,30 @@ class TestNotifyAgb:
             follow_redirects=True,
         )
         html = html_text(response)
-        assert "angeben" in html
+        assert "Please enter the version, summary and effective date." in html
+
+    def test_notify_agb_post_invalid_date_shows_error(self, client, admin_user):
+        login_admin(client, admin_user)
+        with patch("blueprints.admin.notify_agb_change") as mock_mail:
+            response = client.post(
+                "/admin/notify_agb",
+                data={
+                    "agb_version": "2.0",
+                    "summary": "Updated terms.",
+                    "effective_date": "2026-13-40",
+                },
+                follow_redirects=True,
+            )
+        assert "Invalid date. Format: YYYY-MM-DD." in html_text(response)
+        assert db.session.execute(select(func.count(AgbUpdate.id))).scalar_one() == 0
+        mock_mail.assert_not_called()
 
     def test_notify_agb_post_sends_emails_to_active_users(
         self, client, admin_user, regular_user
     ):
         login_admin(client, admin_user)
+        regular_user.language = "en"
+        db.session.commit()
         effective = (datetime.now(timezone.utc) + timedelta(days=30)).date().isoformat()
         with patch("blueprints.admin.notify_agb_change") as mock_mail:
             client.post(
@@ -676,6 +716,8 @@ class TestNotifyAgb:
         assert mock_mail.called
         called_emails = {call.args[0] for call in mock_mail.call_args_list}
         assert regular_user.email in called_emails
+        (call,) = [c for c in mock_mail.call_args_list if c.args[0] == regular_user.email]
+        assert call.args[1:] == ("2.0", "Test change.", effective, "en")
 
     def test_notify_agb_get_shows_existing_updates(self, client, admin_user):
         agb_update = AgbUpdate(
@@ -854,6 +896,13 @@ class TestAdminSystem:
         db.session.add(
             JobRun(
                 job_name="purge-deleted-accounts",
+                ran_at=datetime.now(timezone.utc) - timedelta(hours=1),
+                status="success",
+            )
+        )
+        db.session.add(
+            JobRun(
+                job_name="purge-notifications",
                 ran_at=datetime.now(timezone.utc) - timedelta(hours=1),
                 status="success",
             )
@@ -1352,6 +1401,34 @@ class TestAdminWorkers:
         assert "UTC" in row
         assert "Probing & thumbnail" in row
 
+    def test_workers_shows_library_id_as_cover_job_target(self, client, admin_user):
+        from sqlalchemy import text
+
+        job_id = db.session.execute(
+            text(
+                "INSERT INTO procrastinate_jobs (queue_name, task_name, args, attempts) "
+                "VALUES ('photo', 'generate_library_cover', CAST(:a AS jsonb), 0) RETURNING id"
+            ),
+            {"a": json.dumps({"library_id": 4711})},
+        ).scalar_one()
+        for status in ("doing", "failed"):
+            db.session.execute(
+                text(
+                    "UPDATE procrastinate_jobs SET status = CAST(:s AS procrastinate_job_status), "
+                    "attempts = 3 WHERE id = :id"
+                ),
+                {"s": status, "id": job_id},
+            )
+        db.session.commit()
+        login_admin(client, admin_user)
+
+        html = html_text(client.get("/admin/workers"))
+
+        row = html.split('id="failed-jobs-table"')[1].split("</tr>", 2)[1]
+        assert f"<td>{job_id}</td>" in row
+        assert "4711" in row
+        assert "generate_library_cover" in row
+
     def test_workers_renders_failed_jobs(self, client, admin_user):
         from models import WorkerJobError
 
@@ -1629,6 +1706,7 @@ class TestAdminWorkers:
         _add_job(status="todo", video_uuid="c")
         _beat("default", 1)
         _beat("video", 1)
+        _beat("photo", 1)
         login_admin(client, admin_user)
 
         html = html_text(client.get("/"))
@@ -1662,6 +1740,7 @@ class TestAdminWorkers:
         db.session.commit()
         _beat("default", 1)
         _beat("video", 1)
+        _beat("photo", 1)
 
         status = get_workers_status()
 
@@ -1669,7 +1748,7 @@ class TestAdminWorkers:
         assert status["verdict"] == "warning"
         assert status["summary"] == "A job has been waiting for a long time"
 
-    def test_verdict_ignores_idle_photo_queue_without_pod(self, app):
+    def test_verdict_requires_pod_for_idle_photo_queue(self, app):
         from services.workers import get_workers_status
 
         _beat("default", 1)
@@ -1678,7 +1757,8 @@ class TestAdminWorkers:
         status = get_workers_status()
 
         assert status["pipelines"]["photo"]["alive"] == 0
-        assert status["verdict"] == "ok"
+        assert status["verdict"] == "error"
+        assert status["summary"] == "No worker is alive for photo"
 
     def test_verdict_requires_pod_for_photo_queue_with_work(self, app):
         from services.workers import get_workers_status

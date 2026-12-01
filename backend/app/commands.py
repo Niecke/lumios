@@ -3,6 +3,10 @@ Flask CLI commands for background maintenance tasks.
 Run via: flask <command-name>
 """
 
+import secrets
+import string
+import sys
+
 import click
 import sentry_sdk
 from datetime import datetime, timezone, timedelta
@@ -22,8 +26,11 @@ from models import (
     roles_users,
     JobRun,
     AuditLog,
+    AuditLogType,
 )
 import services.storage as storage
+from config import MIN_PASSWORD_LENGTH, NOTIFICATION_RETENTION_DAYS
+from services.audit import write_audit_log
 
 ACCOUNT_RETENTION_DAYS = 30
 AUDIT_LOG_RETENTION_DAYS = 90
@@ -159,6 +166,60 @@ def purge_audit_logs() -> None:
         raise SystemExit(1) from exc
 
 
+@click.command("purge-notifications")
+@with_appcontext
+def purge_notifications() -> None:
+    """Delete notifications seen more than NOTIFICATION_RETENTION_DAYS ago.
+
+    Unseen notifications are kept, however old they are.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=NOTIFICATION_RETENTION_DAYS)
+    ran_at = datetime.now(timezone.utc)
+
+    try:
+        result = db.session.execute(
+            delete(Notification).where(
+                Notification.seen_at.is_not(None),
+                Notification.seen_at < cutoff,
+            )
+        )
+        count = result.rowcount
+
+        current_app.logger.info(
+            "purge-notifications: deleted %d seen notification(s) older than %s",
+            count,
+            cutoff.date(),
+            extra={"log_type": "cleanup"},
+        )
+
+        db.session.add(
+            JobRun(
+                job_name="purge-notifications",
+                ran_at=ran_at,
+                status="success",
+                records_affected=count,
+            )
+        )
+        db.session.commit()
+    except Exception as exc:
+        current_app.logger.exception(
+            "purge-notifications: failed", extra={"log_type": "cleanup"}
+        )
+        sentry_sdk.capture_exception(exc)
+        sentry_sdk.flush(timeout=2.0)
+        db.session.rollback()
+        db.session.add(
+            JobRun(
+                job_name="purge-notifications",
+                ran_at=ran_at,
+                status="error",
+                error_message=str(exc),
+            )
+        )
+        db.session.commit()
+        raise SystemExit(1) from exc
+
+
 @click.command("apply-agb-acceptance")
 @with_appcontext
 def apply_agb_acceptance() -> None:
@@ -173,6 +234,27 @@ def apply_agb_acceptance() -> None:
         apply_agb_acceptance_now()
     except Exception as exc:
         raise SystemExit(1) from exc
+
+
+def _get_or_create_role(name: str, description: str) -> Role:
+    role = db.session.execute(select(Role).where(Role.name == name)).scalar_one_or_none()
+    if not role:
+        role = Role(name=name, description=description)
+        db.session.add(role)
+        db.session.flush()
+    return role
+
+
+def _get_or_create_user(
+    email: str, password: str, roles: list, active: bool = True, **fields
+) -> User:
+    user = db.session.execute(select(User).where(User.email == email)).scalar_one_or_none()
+    if not user:
+        user = User(email=email, active=active, **fields)
+        user.set_password(password)
+        user.roles = roles
+        db.session.add(user)
+    return user
 
 
 @click.command("seed-test-data")
@@ -191,29 +273,8 @@ def seed_test_data() -> None:
         click.echo("ERROR: seed-test-data only runs when DEBUG=true", err=True)
         raise SystemExit(1)
 
-    def _get_or_create_role(name: str, description: str) -> Role:
-        role = db.session.execute(
-            select(Role).where(Role.name == name)
-        ).scalar_one_or_none()
-        if not role:
-            role = Role(name=name, description=description)
-            db.session.add(role)
-            db.session.flush()
-        return role
-
     photographer_role = _get_or_create_role("photographer", "Photographer")
     admin_role = _get_or_create_role("admin", "Administrator")
-
-    def _get_or_create_user(email: str, password: str, roles: list) -> User:
-        user = db.session.execute(
-            select(User).where(User.email == email)
-        ).scalar_one_or_none()
-        if not user:
-            user = User(email=email, active=True)
-            user.set_password(password)
-            user.roles = roles
-            db.session.add(user)
-        return user
 
     _get_or_create_user("photographer@test.com", "TestPass123!", [photographer_role])
     _get_or_create_user("admin@test.com", "AdminPass123!", [admin_role])
@@ -280,4 +341,131 @@ def _purge_library(library: Library) -> None:
                 )
         db.session.delete(image)
 
+    if library.cover_key:
+        try:
+            storage.delete_object(library.cover_key)
+        except Exception as exc:
+            current_app.logger.warning(
+                "purge-deleted-accounts: object storage delete failed for key %s: %s",
+                library.cover_key,
+                exc,
+                extra={"log_type": "cleanup"},
+            )
+
     db.session.delete(library)
+
+
+def _read_password() -> str:
+    """Read a new password without echo: hidden prompt on a TTY, one line from stdin otherwise.
+
+    The password is never taken from argv or the environment.
+    """
+    if sys.stdin.isatty():
+        return click.prompt("New password", hide_input=True, confirmation_prompt=True)
+    return sys.stdin.readline().rstrip("\r\n")
+
+
+@click.command("create-admin-user")
+@click.option("--email", required=True, help="Email address of the new admin user.")
+@with_appcontext
+def create_admin_user(email: str) -> None:
+    """Create an active local user with the admin role and a random password.
+
+    The password is printed once, to stdout. Fails if the email already exists.
+    """
+    email = email.strip()
+    if not email:
+        raise click.ClickException("Email must not be empty.")
+
+    try:
+        if db.session.execute(
+            select(User).where(User.email == email)
+        ).scalar_one_or_none():
+            raise click.ClickException(f"A user with the email {email} already exists.")
+
+        admin_role = db.session.execute(
+            select(Role).where(Role.name == "admin")
+        ).scalar_one_or_none()
+        if not admin_role:
+            admin_role = Role(name="admin", description="Administrator")
+            db.session.add(admin_role)
+            db.session.flush()
+
+        alphabet = string.ascii_letters + string.digits
+        password = "".join(secrets.choice(alphabet) for _ in range(20))
+
+        user = User(email=email, active=True)
+        user.set_password(password)
+        user.roles.append(admin_role)
+        db.session.add(user)
+        db.session.flush()
+        write_audit_log(
+            AuditLogType.user_created,
+            creator_id=user.id,
+            related_object_type="user",
+            related_object_id=str(user.id),
+        )
+        db.session.commit()
+    except click.ClickException:
+        db.session.rollback()
+        raise
+    except Exception as exc:
+        current_app.logger.exception("create-admin-user: failed")
+        sentry_sdk.capture_exception(exc)
+        sentry_sdk.flush(timeout=2.0)
+        db.session.rollback()
+        raise SystemExit(1) from exc
+
+    click.echo(f"Admin user {email} created.")
+    click.echo(f"Password: {password}")
+    click.echo("Store it now, it is not shown again.")
+
+
+@click.command("set-admin-password")
+@click.option(
+    "--email",
+    default="admin",
+    show_default=True,
+    help="Login of the existing admin user.",
+)
+@with_appcontext
+def set_admin_password(email: str) -> None:
+    """Set or reset the password of an existing admin user.
+
+    The password is read from a hidden prompt (TTY) or one line of stdin; there
+    is deliberately no option for it.
+    """
+    password = _read_password()
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise click.ClickException(
+            f"The password must have at least {MIN_PASSWORD_LENGTH} characters."
+        )
+
+    try:
+        user = db.session.execute(
+            select(User).where(User.email == email, User.deleted_at.is_(None))
+        ).scalar_one_or_none()
+        if user is None:
+            raise click.ClickException(f"No active account found for {email}.")
+        if not any(role.name == "admin" for role in user.roles):
+            raise click.ClickException(f"{email} does not have the admin role.")
+
+        user.set_password(password)
+        write_audit_log(
+            AuditLogType.password_set_by_admin,
+            creator_id=user.id,
+            related_object_type="user",
+            related_object_id=str(user.id),
+        )
+        db.session.commit()
+    except click.ClickException:
+        db.session.rollback()
+        raise
+    except Exception as exc:
+        current_app.logger.exception("set-admin-password: failed")
+        sentry_sdk.capture_exception(exc)
+        sentry_sdk.flush(timeout=2.0)
+        db.session.rollback()
+        raise SystemExit(1) from exc
+
+    click.echo(f"Password set for {email}.")

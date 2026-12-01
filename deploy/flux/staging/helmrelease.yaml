@@ -33,9 +33,13 @@ spec:
     - kind: Secret
       name: lumios-values
       valuesKey: values.yaml
-  # Staging shares the node with production. Everything below is sized small, and
+  # Staging shares the cluster with production. Everything below is sized small, and
   # the priority class makes it the first thing evicted.
   values:
+    monitoring:
+      exporterUser:
+        # Secret postgres-exporter (key password) made by Terraform, Niecke/infrastructure#227.
+        secretName: postgres-exporter
     priorityClassName: lumios-staging
     ingress:
       noindex: true
@@ -78,7 +82,7 @@ spec:
       image:
         # Managed by .github/workflows/promote.yml — do not edit by hand.
         # Placeholder until the first promotion after this lands.
-        tag: sha-293a889
+        tag: sha-5b9bbea
       resources:
         requests:
           cpu: 50m
@@ -88,13 +92,13 @@ spec:
     # Smaller than production; priorityClassName falls back to lumios-staging.
     workers:
       default:
-        concurrency: 2
+        concurrency: 1
         resources:
           requests:
             cpu: 10m
-            memory: 96Mi
+            memory: 128Mi
           limits:
-            memory: 192Mi
+            memory: 384Mi
       video:
         resources:
           requests:
@@ -104,7 +108,7 @@ spec:
             memory: 384Mi
     frontend:
       image:
-        tag: sha-293a889
+        tag: sha-5b9bbea
       resources:
         requests:
           cpu: 5m
@@ -113,7 +117,7 @@ spec:
           memory: 64Mi
     landingpage:
       image:
-        tag: sha-293a889
+        tag: sha-5b9bbea
       resources:
         requests:
           cpu: 5m

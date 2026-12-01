@@ -1,0 +1,14 @@
+{{- /*
+PodDisruptionBudgets (maxUnavailable from highAvailability.podDisruptionBudget)
+for the Deployments that run more than one replica, so a node drain or upgrade
+keeps at least one pod of each up. Postgres and Redis are single replica and
+get none.
+*/ -}}
+{{- include "lumios.pdb" (dict "root" $ "component" "backend" "replicas" .Values.backend.replicas) }}
+{{- include "lumios.pdb" (dict "root" $ "component" "frontend" "replicas" .Values.frontend.replicas) }}
+{{- include "lumios.pdb" (dict "root" $ "component" "landingpage" "replicas" .Values.landingpage.replicas) }}
+{{- range $name, $worker := .Values.workers }}
+{{- if $worker.enabled }}
+{{- include "lumios.pdb" (dict "root" $ "component" (printf "worker-%s" $name) "replicas" $worker.replicas) }}
+{{- end }}
+{{- end }}

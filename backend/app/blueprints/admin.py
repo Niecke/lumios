@@ -81,7 +81,7 @@ def index():
             User.deleted_at.is_(None),
         )
     )
-    job_names = ["purge-deleted-accounts", "purge-audit-logs"]
+    job_names = ["purge-deleted-accounts", "purge-audit-logs", "purge-notifications"]
     job_runs = {}
     for name in job_names:
         run = db.session.execute(
@@ -255,7 +255,7 @@ def user_create():
         current_app.logger.info(
             "User created: %s (%s)", email, account_type, extra={"log_type": "audit"}
         )
-        notify_registration(email)
+        notify_registration(email, user.language)
         flash(f'User "{email}" created successfully!', "success")
         return redirect(url_for("admin.users_view"))
 
@@ -478,6 +478,7 @@ def user_delete(id):
         return redirect(url_for("admin.users_view"))
 
     deleted_email = user.email
+    deleted_language = user.language
     deleted_id = user.id
     user.deleted_at = datetime.now(timezone.utc)
     user.active = False
@@ -492,7 +493,7 @@ def user_delete(id):
     current_app.logger.info(
         "User soft-deleted: %s", deleted_email, extra={"log_type": "audit"}
     )
-    notify_account_cancellation(deleted_email)
+    notify_account_cancellation(deleted_email, deleted_language)
     flash(f'User "{deleted_email}" deleted!', "success")
     return redirect(url_for("admin.users_view"))
 
@@ -892,7 +893,7 @@ def notify_agb():
 
         if not agb_version or not summary or not effective_date_str:
             flash(
-                "Bitte Version, Zusammenfassung und Inkrafttreten-Datum angeben.",
+                "Please enter the version, summary and effective date.",
                 "error",
             )
             updates = (
@@ -913,7 +914,7 @@ def notify_agb():
                 tzinfo=timezone.utc
             )
         except ValueError:
-            flash("Ungültiges Datum. Format: YYYY-MM-DD.", "error")
+            flash("Invalid date. Format: YYYY-MM-DD.", "error")
             return redirect(url_for("admin.notify_agb"))
 
         users = (
@@ -925,7 +926,13 @@ def notify_agb():
         )
 
         for user in users:
-            notify_agb_change(user.email, agb_version, summary)
+            notify_agb_change(
+                user.email,
+                agb_version,
+                summary,
+                effective_at.date().isoformat(),
+                user.language,
+            )
 
         agb_update = AgbUpdate(
             version=agb_version,
@@ -943,8 +950,8 @@ def notify_agb():
             extra={"log_type": "audit"},
         )
         flash(
-            f"AGB-Benachrichtigung an {len(users)} Nutzer gesendet. "
-            f"Inkrafttreten: {effective_at.date()}.",
+            f"Terms of Service notice sent to {len(users)} users. "
+            f"Effective date: {effective_at.date()}.",
             "success",
         )
         return redirect(url_for("admin.notify_agb"))

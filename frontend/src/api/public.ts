@@ -15,7 +15,7 @@ export interface PublicImage {
   download_url: string | null;
 }
 
-interface PublicLibraryPage {
+export interface PublicLibraryPage {
   library: {
     uuid: string;
     name: string;
@@ -23,6 +23,7 @@ interface PublicLibraryPage {
     download_enabled: boolean;
     public_upload_enabled: boolean;
     video_uploads_enabled: boolean;
+    cover_url?: string | null;
   };
   images: PublicImage[];
   total: number;

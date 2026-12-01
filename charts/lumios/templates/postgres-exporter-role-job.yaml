@@ -1,0 +1,108 @@
+{{- if .Values.monitoring.exporterUser.secretName }}
+{{- /*
+Creates or updates the read-only role `postgres_exporter` that the cluster's
+postgres_exporter logs in with (Niecke/infrastructure#227). The password comes
+from a Secret that Terraform makes. Changing the Secret does not start a Helm
+upgrade by itself (Flux only upgrades when the chart revision or the values
+change): after a rotation run `flux reconcile hr <name> --force` to reset the
+role's password.
+
+A post-install/post-upgrade hook, unlike the pre-upgrade migrate hook: after an
+install or upgrade the regular Secret `<release>-postgres` (POSTGRES_PASSWORD)
+exists, so the Job reads it directly and needs no hook Secret of its own. Helm
+runs a post-install hook only after --wait found every resource ready, which
+does not deadlock here: the pods become ready through the regular
+`migrate-install` Job, not through this one.
+
+hook-succeeded removes the finished Job, so no completed Job is left for Flux
+drift detection. The script never prints the password: no `set -x`, no psql
+`-e`/`-a`, and the password reaches psql through `\getenv` (never in its
+argv) as a variable (`:'pw'`), quoted as a literal by psql itself. The heredoc is quoted so the
+shell expands nothing, and there is no DO $$ block because psql does not
+substitute variables inside dollar quotes.
+*/ -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "lumios.fullname" . }}-postgres-exporter-role
+  labels:
+    {{- include "lumios.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres-exporter-role
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  # Below the HelmReleases' timeout: 10m, so Helm never gives up while it runs.
+  backoffLimit: 2
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        {{- include "lumios.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: postgres-exporter-role
+    spec:
+      restartPolicy: Never
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      securityContext:
+        # The alpine image's postgres user.
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres-exporter-role
+          image: {{ .Values.postgres.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PGHOST
+              value: {{ include "lumios.postgresHost" . | quote }}
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: {{ .Values.postgres.username | quote }}
+            - name: PGDATABASE
+              value: {{ .Values.postgres.database | quote }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "lumios.postgresHost" . }}
+                  key: POSTGRES_PASSWORD
+            - name: EXPORTER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.monitoring.exporterUser.secretName | quote }}
+                  key: {{ .Values.monitoring.exporterUser.secretKey | default "password" | quote }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              i=0
+              until pg_isready -q; do
+                i=$((i+1))
+                [ "$i" -ge 30 ] && { echo "postgres not ready" >&2; exit 1; }
+                sleep 2
+              done
+              psql -X -q -v ON_ERROR_STOP=1 <<'SQL'
+              \getenv pw EXPORTER_PASSWORD
+              SELECT 'CREATE ROLE postgres_exporter' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres_exporter') \gexec
+              ALTER ROLE postgres_exporter WITH LOGIN PASSWORD :'pw';
+              GRANT pg_monitor TO postgres_exporter;
+              SQL
+              echo "postgres_exporter role ensured"
+          resources:
+            {{- toYaml .Values.monitoring.exporterUser.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}
