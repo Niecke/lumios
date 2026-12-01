@@ -242,6 +242,33 @@ jobs:
           for env in staging prod-talos staging-talos; do
             assert_migration_and_probes "$env" install
           done
+
+          # The postgres_exporter role Job (see postgres-exporter-role-job.yaml):
+          # off by default, one hook Job when the Secret name is set.
+          exporter_jobs() {
+            yq -N 'select(.kind == "Job" and .metadata.labels["app.kubernetes.io/component"] == "postgres-exporter-role") | .metadata.name' "$RUNNER_TEMP/$1.yaml" | wc -l
+          }
+          [ "$(exporter_jobs default)" -eq 0 ]
+          helm template lumios charts/lumios "${args[@]}" \
+            --set monitoring.exporterUser.secretName=postgres-exporter > "$RUNNER_TEMP/exporter.yaml"
+          helm template lumios charts/lumios "${args[@]}" --is-upgrade \
+            --set monitoring.exporterUser.secretName=postgres-exporter > "$RUNNER_TEMP/exporter-upgrade.yaml"
+          for env in exporter exporter-upgrade staging staging-talos prod-talos; do
+            [ "$(exporter_jobs "$env")" -eq 1 ]
+          done
+          exporter_job() {
+            yq -N "select(.kind == \"Job\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"postgres-exporter-role\") | $2" "$RUNNER_TEMP/$1.yaml"
+          }
+          [ "$(exporter_job exporter .metadata.name)" = lumios-postgres-exporter-role ]
+          [ "$(exporter_job exporter '.metadata.annotations["helm.sh/hook"]')" = post-install,post-upgrade ]
+          [ "$(exporter_job exporter '.spec.template.spec.containers[0].env[] | select(.name == "EXPORTER_PASSWORD") | .valueFrom.secretKeyRef.name')" = postgres-exporter ]
+          [ "$(exporter_job exporter '.spec.template.spec.containers[0].env[] | select(.name == "EXPORTER_PASSWORD") | .valueFrom.secretKeyRef.key')" = password ]
+          [ "$(exporter_job exporter '.spec.template.spec.containers[0].env[] | select(.name == "PGPASSWORD") | .valueFrom.secretKeyRef.name')" = lumios-postgres ]
+          [ "$(exporter_job exporter '.spec.template.spec.securityContext.runAsNonRoot')" = true ]
+          [ "$(exporter_job exporter '.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem')" = true ]
+          # The password never appears in the rendered Job.
+          [ "$(exporter_job exporter . | grep -c ci-password || true)" -eq 0 ]
+          [ "$(exporter_job exporter . | grep -c 'set -x' || true)" -eq 0 ]
           [ "$(grep -c 'component: backup-' "$RUNNER_TEMP/staging.yaml")" -eq 0 ]
           [ "$(grep -c 'component: backup-' "$RUNNER_TEMP/staging-talos.yaml")" -eq 0 ]
 
