@@ -178,7 +178,7 @@ function Lightbox({ image, onClose }: { image: Image; onClose: () => void }) {
         {isVideo ? (
           <div className="lightbox__side" style={{ flex: 1 }}>
             {image.hevc_warning && (
-              <p className="lightbox__label" style={{ color: "var(--clr-warning, #f59e0b)" }}>
+              <p className="lightbox__label" style={{ color: "var(--clr-warning-on-dark)" }}>
                 ⚠ {t("library.hevcOwner")}
               </p>
             )}
@@ -297,7 +297,7 @@ function PublicLightbox({
         {isVideo ? (
           <>
             {image.hevc_warning && (
-              <p style={{ color: "var(--clr-warning, #f59e0b)", marginBottom: "0.5rem", fontSize: "0.85rem" }}>
+              <p style={{ color: "var(--clr-warning)", marginBottom: "0.5rem", fontSize: "0.85rem" }}>
                 ⚠ {t("library.hevcPublic")}
               </p>
             )}
