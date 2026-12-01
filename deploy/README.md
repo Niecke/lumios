@@ -466,7 +466,9 @@ cluster, and the SDK is the same, so moving to GlitchTip later is a DSN
 change. Privacy measures (all in code, applied before an event leaves the
 process):
 
-- `send_default_pii` is off: no user, cookie or IP collection by the SDK.
+- The SDK's `data_collection` is set restrictively (`DATA_COLLECTION` in
+  `sentry.py`): no user info, request bodies, frame locals or Sentry Logs, and
+  cookies, headers and query parameters that carry network identity are filtered.
 - `Authorization`, `Cookie`, `X-Forwarded-For` and `X-Real-IP` headers and the
   cookies are redacted; request bodies are dropped entirely, so no passwords
   and no image or video content.
