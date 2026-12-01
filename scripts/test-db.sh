@@ -17,7 +17,7 @@ set -euo pipefail
 NAME="lumios-postgres-test"
 PORT="${POSTGRES_TEST_PORT:-5432}"
 PASSWORD="${POSTGRES_PASSWORD:-test_password}"
-IMAGE="docker.io/library/postgres:18.6-alpine@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5"
+IMAGE="docker.io/library/postgres:19.0-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f"
 
 if command -v podman >/dev/null 2>&1; then
   RUNTIME=podman

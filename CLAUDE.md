@@ -14,7 +14,7 @@ Domain: **lumios.at** (landing page), **app.lumios.at** (app), **api.lumios.at**
 | Admin UI | Flask + Jinja2 templates, integrated in backend under `/admin` |
 | Frontend SPA | React 19, TanStack Query, TanStack Router (file-based), Vite 8, TypeScript |
 | Landing page | Separate static site, own nginx Deployment in the Talos cluster |
-| Database | PostgreSQL 18 (StatefulSet in the Talos cluster, PVC on `hcloud-volumes`) |
+| Database | PostgreSQL 19 (StatefulSet in the Talos cluster, PVC on `hcloud-volumes`) |
 | Cache / Sessions | Redis 8 (Deployment in the Talos cluster, no persistence) |
 | File storage | S3-compatible object storage (Versity Gateway locally, Hetzner object storage in production) via boto3 |
 | Image processing | Pillow — inline in Flask for images; videos (ffmpeg) run on the `video` worker |
@@ -122,7 +122,7 @@ podman-compose up -d --build --force-recreate
 podman exec -e FLASK_APP="main:create_app()" lumios-backend /usr/bin/python3 -m flask db migrate -m "description"
 podman exec -e FLASK_APP="main:create_app()" lumios-backend /usr/bin/python3 -m flask db upgrade
 
-# Backend tests run against a real PostgreSQL 18 on tmpfs (fsync off), schema built by the Alembic migrations.
+# Backend tests run against a real PostgreSQL 19 on tmpfs (fsync off), schema built by the Alembic migrations.
 # Start the throwaway test database first (set POSTGRES_TEST_PORT / POSTGRES_PORT if 5432 is taken):
 ./scripts/test-db.sh start               # or: podman compose --profile test up -d postgres-test
 ./scripts/test-db.sh stop                # remove it again
