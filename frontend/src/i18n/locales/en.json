@@ -238,8 +238,8 @@
     "uploadFailed": "Upload failed"
   },
   "public": {
-    "login": "Login",
     "done": "Done selecting",
+    "doneShort": "Finish ({{count}})",
     "doneTitle": "Mark your selection as complete",
     "downloadAll": "Download all",
     "downloadAllTitle": "Download all photos as ZIP",
