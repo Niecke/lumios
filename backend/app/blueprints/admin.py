@@ -38,6 +38,7 @@ from models import (
 from config import MAX_USERS, CURRENT_AGB_VERSION
 from security import login_required, require_role
 from services.audit import write_audit_log
+from services.auth import occupies_registration_slot
 from services.backups import get_backup_summary
 from services.system import get_dashboard_status, get_system_status
 from services.workers import (
@@ -77,7 +78,7 @@ def index():
     ).one()
     beta_slots_used = db.session.scalar(
         select(func.count(User.id)).where(
-            db.or_(User.active.is_(True), User.activation_pending.is_(True)),
+            occupies_registration_slot(),
             User.deleted_at.is_(None),
         )
     )

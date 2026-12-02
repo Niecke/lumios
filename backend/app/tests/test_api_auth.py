@@ -13,7 +13,7 @@ from datetime import datetime, timezone, timedelta
 import jwt as pyjwt
 
 from models import db, User, Role, SubscriptionType
-from sqlalchemy import select
+from sqlalchemy import func, select
 from services.token import create_token, decode_token
 
 BASE = "/api/v1/auth"
@@ -993,6 +993,146 @@ class TestRegisterAdminNotification:
         )
         assert res.status_code == 400
         mock_admin.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# POST /api/v1/auth/register — email validation and MAX_USERS slots
+# ---------------------------------------------------------------------------
+
+
+def _pending(email: str, created_hours_ago: float | None) -> User:
+    user = User(
+        email=email,
+        active=False,
+        activation_pending=True,
+        activation_token=f"token-{email}",
+        activation_token_created_at=(
+            None
+            if created_hours_ago is None
+            else datetime.now(timezone.utc) - timedelta(hours=created_hours_ago)
+        ),
+    )
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+class TestRegisterEmailValidation:
+    ENDPOINT = f"{BASE}/register"
+
+    @pytest.mark.parametrize(
+        "email",
+        [
+            "foo",
+            "a@b",
+            "a b@c.de",
+            "a@@b.de",
+            "@example.com",
+            "a" * 64 + "@" + "b" * 231 + ".de",  # 300 characters
+        ],
+    )
+    @patch("blueprints.api.auth.notify_admin_new_account")
+    @patch("blueprints.api.auth.notify_activation_email")
+    def test_malformed_email_rejected(
+        self, mock_activation, mock_admin, client, photographer_role, email
+    ):
+        res = client.post(
+            self.ENDPOINT,
+            json={"email": email, "password": "SecurePass123!", "agb_accepted": True},
+        )
+        assert res.status_code == 400
+        assert res.get_json() == {"error": "Invalid email address"}
+        assert db.session.scalar(select(func.count(User.id))) == 0
+        mock_activation.assert_not_called()
+        mock_admin.assert_not_called()
+
+    @patch("blueprints.api.auth.notify_admin_new_account")
+    @patch("blueprints.api.auth.notify_activation_email")
+    def test_valid_email_accepted(
+        self, mock_activation, _admin, client, photographer_role
+    ):
+        res = client.post(
+            self.ENDPOINT,
+            json={
+                "email": " New.User+tag@Example.co.at ",
+                "password": "SecurePass123!",
+                "agb_accepted": True,
+            },
+        )
+        assert res.status_code == 201
+        assert db.session.execute(
+            select(User).where(User.email == "new.user+tag@example.co.at")
+        ).scalar_one()
+        mock_activation.assert_called_once()
+
+
+class TestRegisterSlots:
+    ENDPOINT = f"{BASE}/register"
+    PAYLOAD = {
+        "email": "last@test.com",
+        "password": "SecurePass123!",
+        "agb_accepted": True,
+    }
+
+    @patch("blueprints.api.auth.MAX_USERS", 1)
+    @patch("blueprints.api.auth.notify_admin_new_account")
+    @patch("blueprints.api.auth.notify_activation_email")
+    def test_expired_pending_user_releases_slot(
+        self, _activation, _admin, client, photographer_role
+    ):
+        _pending("expired@test.com", created_hours_ago=73)
+        res = client.post(self.ENDPOINT, json=self.PAYLOAD)
+        assert res.status_code == 201
+
+    @pytest.mark.parametrize("created_hours_ago", [1, 71, None])
+    @patch("blueprints.api.auth.MAX_USERS", 1)
+    @patch("blueprints.api.auth.notify_admin_new_account")
+    @patch("blueprints.api.auth.notify_activation_email")
+    def test_valid_or_legacy_pending_user_holds_slot(
+        self, mock_activation, _admin, client, photographer_role, created_hours_ago
+    ):
+        _pending("holder@test.com", created_hours_ago=created_hours_ago)
+        res = client.post(self.ENDPOINT, json=self.PAYLOAD)
+        assert res.status_code == 403
+        assert res.get_json() == {"error": "Registration is currently closed"}
+        mock_activation.assert_not_called()
+
+
+class TestRegistrationSlotHelpers:
+    def test_occupies_and_expired_are_complementary_for_pending(self, app):
+        from services.auth import (
+            expired_pending_users_filter,
+            occupies_registration_slot,
+        )
+
+        expired = _pending("expired@test.com", created_hours_ago=73)
+        fresh = _pending("fresh@test.com", created_hours_ago=1)
+        legacy = _pending("legacy@test.com", created_hours_ago=None)
+        active = User(email="active@test.com", active=True)
+        system = User(
+            email="system@test.com",
+            active=False,
+            activation_pending=True,
+            is_system=True,
+            activation_token_created_at=datetime.now(timezone.utc)
+            - timedelta(days=10),
+        )
+        db.session.add_all([active, system])
+        db.session.commit()
+
+        occupying = set(
+            db.session.execute(
+                select(User.email).where(occupies_registration_slot())
+            ).scalars()
+        )
+        assert occupying == {fresh.email, legacy.email, active.email}
+
+        purgeable = set(
+            db.session.execute(
+                select(User.email).where(*expired_pending_users_filter())
+            ).scalars()
+        )
+        assert purgeable == {expired.email}
 
 
 # ---------------------------------------------------------------------------
