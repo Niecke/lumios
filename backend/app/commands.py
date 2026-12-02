@@ -29,10 +29,13 @@ from models import (
     AuditLogType,
 )
 import services.storage as storage
-from config import MIN_PASSWORD_LENGTH, NOTIFICATION_RETENTION_DAYS
+from config import (
+    ACCOUNT_RETENTION_DAYS,
+    MIN_PASSWORD_LENGTH,
+    NOTIFICATION_RETENTION_DAYS,
+)
 from services.audit import write_audit_log
 
-ACCOUNT_RETENTION_DAYS = 30
 AUDIT_LOG_RETENTION_DAYS = 90
 
 

@@ -48,6 +48,9 @@ WORKER_JOB_RETENTION_DAYS = int(os.getenv("WORKER_JOB_RETENTION_DAYS", "30"))
 # Seen notifications older than this (by seen_at) are deleted by `flask purge-notifications`
 NOTIFICATION_RETENTION_DAYS = int(os.getenv("NOTIFICATION_RETENTION_DAYS", "90"))
 
+# Soft-deleted accounts are hard-deleted by `flask purge-deleted-accounts` after this many days
+ACCOUNT_RETENTION_DAYS = 30
+
 # Database
 POSTGRES_USER = str(os.getenv("POSTGRES_USER", "lumios"))
 POSTGRES_PASSWORD = str(os.getenv("POSTGRES_PASSWORD"))
