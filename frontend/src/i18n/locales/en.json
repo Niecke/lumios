@@ -232,7 +232,8 @@
     "save": "Save position & size",
     "updateExisting": "Update existing images",
     "updating": "Updating watermarks…",
-    "updated": "Updated {{updated}} of {{total}} images.",
+    "runActive": "Updating watermarks in the background…",
+    "runProgress": "{{done}} of {{total}} photos updated, {{failed}} failed.",
     "previewAlt": "Watermark preview",
     "previewFailed": "Failed to load preview",
     "uploadFailed": "Upload failed"
@@ -297,7 +298,10 @@
     "bodyRequired": "Message is required",
     "ratingRequired": "Please choose a rating",
     "accountDeactivated": "Account deactivated",
-    "sessionExpired": "Your session has expired. Please sign in again."
+    "sessionExpired": "Your session has expired. Please sign in again.",
+    "imageDimensionsTooLarge": "The image dimensions are too large",
+    "watermarkRunActive": "The watermarks are already being updated",
+    "watermarkRunNotStarted": "Could not start updating the watermarks. Please try again."
   },
   "uploads": {
     "widgetLabel": "Uploads",

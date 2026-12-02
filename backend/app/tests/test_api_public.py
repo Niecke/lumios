@@ -30,6 +30,7 @@ from models import (
     Role,
     Library,
     Image,
+    ImageProcessingStatus,
     Video,
     VideoProcessingStatus,
     AuditLog,
@@ -320,6 +321,11 @@ class TestGetPublicLibraryPagination:
             client.get(f"{BASE}/libraries/{public_library.uuid}?page=2&page_size=3")
         assert mock_record.call_count == 1
 
+    def test_upload_poll_records_no_view(self, client, public_library):
+        with patch("blueprints.api.public._record_library_view") as mock_record:
+            assert client.get(f"{BASE}/libraries/{public_library.uuid}?poll=1").status_code == 200
+        mock_record.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # POST /api/v1/public/libraries/<uuid>/images  — public upload
@@ -410,13 +416,37 @@ class TestPublicUpload:
         assert res.status_code == 201
         mock_invalidate.assert_called_once_with(upload_library.id)
     
-    def test_upload_enqueues_cover_job(self, client, upload_library):
-        with _patch("services.images.storage"):
+    def test_upload_queues_preview_job_not_cover(self, client, upload_library):
+        with _patch("services.images.storage") as st:
             res = self._post_jpeg(client, upload_library.uuid)
         assert res.status_code == 201
-        (job,) = _cover_jobs()
+        body = res.get_json()
+        assert body["processing_status"] == "processing"
+        assert body["preview_url"] is None and body["thumb_url"] is None
+        assert st.upload_fileobj.call_count == 1  # the original only
+        image = db.session.execute(
+            select(Image).where(Image.uuid == body["uuid"])
+        ).scalar_one()
+        assert image.processing_status == ImageProcessingStatus.processing
+        assert image.is_external is True
+        (job,) = db.session.execute(
+            text(
+                "SELECT queue_name, args FROM procrastinate_jobs "
+                "WHERE task_name = 'process_photo'"
+            )
+        ).mappings().all()
         assert job["queue_name"] == "photo"
-        assert job["queueing_lock"] == f"library-cover-{upload_library.id}"
+        assert job["args"] == {"image_id": image.id, "run_id": None}
+        assert _cover_jobs() == []
+
+    def test_image_over_the_pixel_limit_is_rejected(self, client, upload_library):
+        with _patch("services.images.storage") as st, _patch(
+            "services.images.MAX_IMAGE_PIXELS", 3
+        ):
+            res = self._post_jpeg(client, upload_library.uuid)
+        assert res.status_code == 413
+        assert res.get_json()["error"] == "Image dimensions too large"
+        st.upload_fileobj.assert_not_called()
 
     def test_upload_enabled_accepts_webp(self, client, upload_library):
         from PIL import Image as _PilImage
@@ -518,6 +548,72 @@ class TestPublicUpload:
 
 
 import zipfile as _zipfile
+
+
+class TestUnfinishedPhotosAreHidden:
+    """Customers only see photos whose watermarked preview exists."""
+
+    @pytest.fixture
+    def busy_image(self, public_library, image_in_library):
+        public_library.download_enabled = True
+        img = Image(
+            library_id=public_library.id,
+            s3_key="busy.jpg",
+            original_filename="busy.jpg",
+            content_type="image/jpeg",
+            size=1024,
+            processing_status=ImageProcessingStatus.processing,
+            customer_state=CustomerState.liked,
+        )
+        failed = Image(
+            library_id=public_library.id,
+            s3_key="failed.jpg",
+            original_filename="failed.jpg",
+            content_type="image/jpeg",
+            size=1024,
+            processing_status=ImageProcessingStatus.failed,
+        )
+        db.session.add_all([img, failed])
+        db.session.commit()
+        return img
+
+    def test_list_shows_only_ready_photos(self, client, public_library, image_in_library, busy_image):
+        res = client.get(f"{BASE}/libraries/{public_library.uuid}")
+        body = res.get_json()
+        assert body["total"] == 1
+        assert [i["uuid"] for i in body["images"]] == [image_in_library.uuid]
+
+    def test_state_change_of_unfinished_photo_is_404(self, client, public_library, busy_image):
+        res = client.patch(
+            f"{BASE}/libraries/{public_library.uuid}/images/{busy_image.uuid}/state",
+            json={"customer_state": "liked"},
+        )
+        assert res.status_code == 404
+
+    def test_download_of_unfinished_photo_is_404(self, client, public_library, busy_image):
+        res = client.get(
+            f"{BASE}/libraries/{public_library.uuid}/images/{busy_image.uuid}/download"
+        )
+        assert res.status_code == 404
+
+    def test_finish_does_not_count_unfinished_likes(self, client, public_library, busy_image):
+        res = client.post(f"{BASE}/libraries/{public_library.uuid}/finish")
+        assert res.status_code == 422
+
+    def test_zip_contains_only_ready_photos(self, client, public_library, image_in_library, busy_image):
+        keys = []
+
+        def fake_chunks(key):
+            keys.append(key)
+            yield b"x"
+
+        with _patch("services.storage.iter_object_chunks", side_effect=fake_chunks):
+            res = client.get(f"{BASE}/libraries/{public_library.uuid}/download")
+            b"".join(res.response)
+
+        assert res.status_code == 200
+        assert len(keys) == 1
+        assert keys[0].endswith("/test-uuid.jpg")
 
 
 class TestDownloadLibraryZip:
