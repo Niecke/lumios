@@ -1017,3 +1017,80 @@ class TestCloseWorkerApp:
 
         assert second is not first
         assert not second.closed
+
+
+# ---------------------------------------------------------------------------
+# GDPR export job
+# ---------------------------------------------------------------------------
+
+
+def _gdpr_jobs():
+    return [j for j in _jobs() if j["task_name"] == "gdpr_export"]
+
+
+@pytest.fixture
+def export_user(app):
+    user = User(email="export@test.com", active=True)
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+class TestGdprExportJob:
+    def test_enqueue_defers_one_job_on_photo_queue(self, export_user):
+        from services.gdpr_export import enqueue_gdpr_export
+
+        status, key = enqueue_gdpr_export(export_user.id, 42)
+        assert status == "queued"
+        assert enqueue_gdpr_export(export_user.id, 42) == ("already_queued", None)
+
+        (job,) = _gdpr_jobs()
+        assert job["queue_name"] == "photo"
+        assert job["status"] == "todo"
+        assert job["lock"] == job["queueing_lock"] == f"gdpr-export-{export_user.id}"
+        assert job["args"] == {"user_id": export_user.id, "admin_id": 42, "s3_key": key}
+
+    def test_job_runs_and_succeeds_without_error_row(self, export_user):
+        from models import WorkerJobError
+        from services.gdpr_export import enqueue_gdpr_export
+
+        _, key = enqueue_gdpr_export(export_user.id, 42)
+        with patch("services.gdpr_export.run_gdpr_export") as run:
+            _run_worker("photo")
+
+        run.assert_called_once_with(export_user.id, 42, key)
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "succeeded"
+        assert db.session.execute(select(WorkerJobError)).first() is None
+
+    def test_failure_records_error_and_is_retried_then_failed(self, export_user):
+        from models import WorkerJobError
+        from services.gdpr_export import enqueue_gdpr_export
+
+        enqueue_gdpr_export(export_user.id, 42)
+        with patch(
+            "services.gdpr_export.run_gdpr_export", side_effect=OSError("upload broke")
+        ) as run:
+            _run_worker("photo")
+            (job,) = _gdpr_jobs()
+            assert job["status"] == "todo"
+            assert job["attempts"] == 1
+            row = db.session.get(WorkerJobError, job["id"])
+            assert row.queue_name == "photo" and row.task_name == "gdpr_export"
+            assert row.error_message == "OSError: upload broke"
+
+            for _ in range(worker.GDPR_EXPORT_MAX_RUNS - 1):
+                _make_due()
+                _run_worker("photo")
+
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "failed"
+        assert job["attempts"] == worker.GDPR_EXPORT_MAX_RUNS
+        assert run.call_count == worker.GDPR_EXPORT_MAX_RUNS
+        db.session.expire_all()
+        assert db.session.get(WorkerJobError, job["id"]) is not None
+
+    def test_failed_job_shows_user_id_as_target(self):
+        from services.workers import _target
+
+        assert _target({"user_id": 5, "admin_id": 1, "s3_key": "gdpr-exports/5/x.zip"}) == "5"

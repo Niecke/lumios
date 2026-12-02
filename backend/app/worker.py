@@ -6,7 +6,7 @@ worker --queue <name>), so heavy work cannot starve light work:
 
     default  short jobs (mail, ...)
     video    ffmpeg probing and thumbnail extraction, one job at a time
-    photo    quick image jobs: library covers (thumbnails/previews follow)
+    photo    image jobs: library covers, GDPR exports (thumbnails/previews follow)
 """
 
 import asyncio
@@ -49,6 +49,12 @@ VIDEO_RETRY = RetryStrategy(max_attempts=VIDEO_MAX_RUNS - 1, wait=5, exponential
 # Total runs of a library cover job, the first one included
 COVER_MAX_RUNS = 3
 COVER_RETRY = RetryStrategy(max_attempts=COVER_MAX_RUNS - 1, wait=5, exponential_wait=2)
+
+# Total runs of a GDPR export job, the first one included
+GDPR_EXPORT_MAX_RUNS = 3
+GDPR_EXPORT_RETRY = RetryStrategy(
+    max_attempts=GDPR_EXPORT_MAX_RUNS - 1, wait=5, exponential_wait=2
+)
 
 # Total runs of a mail job, the first one included
 MAIL_MAX_RUNS = 3
@@ -296,6 +302,41 @@ def generate_library_cover_task(context, library_id: int) -> None:
             logger.error(
                 "Cover job for library %s failed in run %d: %s",
                 library_id,
+                context.job.attempts + 1,
+                type(exc).__name__,
+            )
+            raise
+        finally:
+            db.session.remove()
+
+
+@worker_app.task(
+    queue=QUEUE_PHOTO,
+    name="gdpr_export",
+    retry=GDPR_EXPORT_RETRY,
+    pass_context=True,
+)
+def gdpr_export_task(context, user_id: int, admin_id: int, s3_key: str) -> None:
+    """Stream the GDPR export ZIP of a user to object storage.
+
+    Errors propagate so Procrastinate retries with backoff; a retry overwrites
+    the same key, and the audit row is only written after a successful upload.
+    """
+    from models import db
+    from services.gdpr_export import run_gdpr_export
+
+    with get_flask_app().app_context():
+        try:
+            run_gdpr_export(user_id, admin_id, s3_key)
+            clear_job_error(context.job.id)
+        except Exception as exc:
+            db.session.rollback()
+            record_job_error(
+                context.job.id, QUEUE_PHOTO, "gdpr_export", summarize_error(exc)
+            )
+            logger.error(
+                "GDPR export job for user %s failed in run %d: %s",
+                user_id,
                 context.job.attempts + 1,
                 type(exc).__name__,
             )

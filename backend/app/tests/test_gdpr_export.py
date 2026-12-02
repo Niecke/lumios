@@ -1,0 +1,412 @@
+"""services/gdpr_export.py: archive content, missing objects, audit log, enqueue, bounded memory."""
+
+import io
+import json
+import logging
+import re
+import tracemalloc
+import zipfile
+from datetime import datetime, timezone
+from unittest.mock import MagicMock, patch
+
+import pytest
+from botocore.exceptions import ClientError
+from procrastinate.exceptions import AlreadyEnqueued
+from sqlalchemy import select
+
+import worker
+from models import (
+    AuditLog,
+    AuditLogType,
+    Image,
+    Library,
+    User,
+    Video,
+    VideoProcessingStatus,
+    db,
+)
+from services import gdpr_export, storage
+from services.gdpr_export import enqueue_gdpr_export, run_gdpr_export
+
+KEY = "gdpr-exports/1/2026-01-01T00:00:00.zip"
+
+
+def _missing():
+    return ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+
+
+@pytest.fixture(autouse=True)
+def logger_enabled(monkeypatch):
+    # The Alembic fileConfig run by the schema fixture disables loggers that
+    # existed before it, so re-enable this one for caplog.
+    monkeypatch.setattr(gdpr_export.logger, "disabled", False)
+
+
+@pytest.fixture
+def owner(app):
+    user = User(email="owner@test.com", active=True, language="en")
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+@pytest.fixture
+def library(owner):
+    lib = Library(user_id=owner.id, name="Lib")
+    db.session.add(lib)
+    db.session.commit()
+    return lib
+
+
+def _add_image(library, n, filename="photo.jpg"):
+    img = Image(
+        uuid=f"00000000-0000-0000-0000-{n:012d}",
+        library_id=library.id,
+        s3_key=f"img{n}.jpg",
+        original_filename=filename,
+        content_type="image/jpeg",
+        size=100,
+    )
+    db.session.add(img)
+    db.session.commit()
+    return img
+
+
+def _add_video(library, n, status=VideoProcessingStatus.ready, filename="clip.mp4"):
+    video = Video(
+        uuid=f"11111111-0000-0000-0000-{n:012d}",
+        library_id=library.id,
+        s3_key=f"vid{n}.mp4",
+        original_filename=filename,
+        content_type="video/mp4",
+        size=1000,
+        duration_ms=4000,
+        video_codec="h264",
+        audio_codec="aac",
+        processing_status=status,
+    )
+    db.session.add(video)
+    db.session.commit()
+    return video
+
+
+class FakeStorage:
+    """Objects by key; upload_stream collects the archive into a BytesIO."""
+
+    def __init__(self, objects=None):
+        self.objects = dict(objects or {})
+        self.failing: set[str] = set()
+        self.read_keys: list[str] = []
+        self.uploaded = None
+        self.upload_args = None
+
+    def iter_object_chunks(self, key, chunk_size=65536):
+        self.read_keys.append(key)
+        if key in self.failing:
+            raise OSError("storage down")
+        if key not in self.objects:
+            raise _missing()
+        data = self.objects[key]
+        for i in range(0, len(data), 4):
+            yield data[i : i + 4]
+
+    def get_object_bytes(self, key):  # pragma: no cover - must never be used
+        raise AssertionError("the export must stream, not read whole objects")
+
+    def upload_stream(self, chunks, key, content_type):
+        buf = io.BytesIO()
+        for chunk in chunks:
+            buf.write(chunk)
+        self.uploaded = buf.getvalue()
+        self.upload_args = (key, content_type)
+
+    def archive(self) -> zipfile.ZipFile:
+        return zipfile.ZipFile(io.BytesIO(self.uploaded))
+
+
+@pytest.fixture
+def st(monkeypatch):
+    fake = FakeStorage()
+    monkeypatch.setattr(gdpr_export, "storage", fake)
+    return fake
+
+
+def _gdpr_audit_rows():
+    return (
+        db.session.execute(
+            select(AuditLog).where(AuditLog.audit_type == AuditLogType.gdpr_export)
+        )
+        .scalars()
+        .all()
+    )
+
+
+class TestArchive:
+    def test_contains_all_json_files_and_media(self, st, owner, library):
+        img = _add_image(library, 1)
+        ready = _add_video(library, 1, filename="clip.mov")
+        pending = _add_video(library, 2, status=VideoProcessingStatus.processing, filename="raw.mp4")
+        for variant in ("originals", "previews", "thumbs"):
+            st.objects[img.storage_path(variant, user_id=owner.id)] = f"img-{variant}".encode()
+        st.objects[ready.storage_path("originals", user_id=owner.id)] = b"video-original"
+        st.objects[ready.storage_path("thumbs", user_id=owner.id)] = b"video-thumb"
+        st.objects[pending.storage_path("originals", user_id=owner.id)] = b"raw-original"
+
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        assert st.upload_args == (KEY, "application/zip")
+        zf = st.archive()
+        assert zf.testzip() is None
+        names = set(zf.namelist())
+        for name in (
+            "user.json",
+            "libraries.json",
+            "images.json",
+            "videos.json",
+            "audit_logs.json",
+            "support_tickets.json",
+            "notifications.json",
+            "feedbacks.json",
+        ):
+            assert name in names
+        lib = library.id
+        for variant in ("originals", "previews", "thumbs"):
+            assert zf.read(f"photos/{lib}/{variant}/photo.jpg") == f"img-{variant}".encode()
+        assert zf.read(f"videos/{lib}/originals/clip.mov") == b"video-original"
+        assert zf.read(f"videos/{lib}/thumbs/clip.jpg") == b"video-thumb"
+        assert zf.read(f"videos/{lib}/originals/raw.mp4") == b"raw-original"
+        # Only ready videos have a thumbnail
+        assert f"videos/{lib}/thumbs/raw.jpg" not in names
+        assert pending.storage_path("thumbs", user_id=owner.id) not in st.read_keys
+
+    def test_user_json_contains_email_and_language_without_secrets(self, st, owner):
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        user_json = json.loads(st.archive().read("user.json"))
+        assert user_json["email"] == "owner@test.com"
+        assert user_json["id"] == owner.id
+        assert user_json["language"] == "en"
+        assert "auth_string" not in user_json
+        assert "max_libraries" not in user_json
+        assert "max_images_per_library" not in user_json
+
+    def test_videos_json_holds_the_video_fields(self, st, owner, library):
+        video = _add_video(library, 1)
+
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        (entry,) = json.loads(st.archive().read("videos.json"))
+        assert entry["id"] == video.id
+        assert entry["uuid"] == video.uuid
+        assert entry["library_id"] == library.id
+        assert entry["original_filename"] == "clip.mp4"
+        assert entry["duration_ms"] == 4000
+        assert entry["video_codec"] == "h264"
+        assert entry["audio_codec"] == "aac"
+        assert entry["processing_status"] == "ready"
+        assert entry["customer_state"] == "none"
+        assert entry["is_external"] is False
+        assert set(entry) == {
+            "id", "uuid", "library_id", "original_filename", "content_type", "size",
+            "width", "height", "duration_ms", "video_codec", "audio_codec",
+            "processing_status", "customer_state", "is_external", "created_at",
+            "deleted_at",
+        }
+
+    def test_duplicate_filenames_are_all_exported(self, st, owner, library):
+        first = _add_image(library, 1, filename="same.jpg")
+        second = _add_image(library, 2, filename="same.jpg")
+        st.objects[first.storage_path("originals", user_id=owner.id)] = b"first"
+        st.objects[second.storage_path("originals", user_id=owner.id)] = b"second"
+
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        zf = st.archive()
+        originals = sorted(n for n in zf.namelist() if "/originals/" in n)
+        assert len(originals) == 2
+        assert sorted(zf.read(n) for n in originals) == [b"first", b"second"]
+
+    def test_missing_or_failing_object_is_skipped_with_warning(
+        self, st, owner, library, caplog
+    ):
+        broken = _add_image(library, 1, filename="broken.jpg")
+        fine = _add_image(library, 2, filename="fine.jpg")
+        st.failing.add(broken.storage_path("originals", user_id=owner.id))
+        st.objects[fine.storage_path("originals", user_id=owner.id)] = b"fine-bytes"
+
+        with caplog.at_level(logging.WARNING, logger="services.gdpr_export"):
+            run_gdpr_export(owner.id, owner.id, KEY)
+
+        zf = st.archive()
+        assert zf.testzip() is None
+        assert zf.read(f"photos/{library.id}/originals/fine.jpg") == b"fine-bytes"
+        assert zf.read(f"photos/{library.id}/originals/broken.jpg") == b""
+        messages = [r.getMessage() for r in caplog.records]
+        assert f"GDPR export: could not fetch S3 object for image {broken.id} variant originals" in messages
+        # previews/thumbs are missing for both images: logged, never fatal
+        assert any("variant thumbs" in m for m in messages)
+        # The warnings name ids only, never the key or the email
+        assert not any("photos/" in m or "owner@test.com" in m for m in messages)
+
+    def test_object_failing_mid_stream_ends_the_entry_early(self, st, owner, library, monkeypatch):
+        img = _add_image(library, 1)
+        key = img.storage_path("originals", user_id=owner.id)
+        real_iter = st.iter_object_chunks
+
+        def flaky(k, chunk_size=65536):
+            if k == key:
+                yield b"part"
+                raise OSError("connection reset")
+            yield from real_iter(k, chunk_size)
+
+        monkeypatch.setattr(st, "iter_object_chunks", flaky)
+
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        zf = st.archive()
+        assert zf.testzip() is None
+        assert zf.read(f"photos/{library.id}/originals/photo.jpg") == b"part"
+
+    def test_soft_deleted_user_is_exported(self, st, owner):
+        owner.deleted_at = datetime.now(timezone.utc)
+        db.session.commit()
+
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        user_json = json.loads(st.archive().read("user.json"))
+        assert user_json["deleted_at"] is not None
+
+
+class TestAuditLog:
+    def test_written_once_after_upload(self, st, owner, admin_user):
+        run_gdpr_export(owner.id, admin_user.id, KEY)
+
+        (row,) = _gdpr_audit_rows()
+        assert row.creator_id == admin_user.id
+        assert row.related_object_type == "user"
+        assert row.related_object_id == str(owner.id)
+
+    def test_not_written_when_upload_fails(self, st, owner, admin_user, monkeypatch):
+        def broken_upload(chunks, key, content_type):
+            raise RuntimeError("upload failed")
+
+        monkeypatch.setattr(st, "upload_stream", broken_upload)
+
+        with pytest.raises(RuntimeError, match="upload failed"):
+            run_gdpr_export(owner.id, admin_user.id, KEY)
+
+        db.session.rollback()
+        assert _gdpr_audit_rows() == []
+
+    def test_unknown_user_uploads_nothing(self, st, admin_user):
+        run_gdpr_export(999999, admin_user.id, KEY)
+
+        assert st.uploaded is None
+        assert _gdpr_audit_rows() == []
+
+
+class TestEnqueue:
+    def test_queued_returns_key_in_expected_format(self, owner):
+        task = MagicMock()
+        with patch.object(worker, "gdpr_export_task", task), patch.object(
+            worker, "open_for_defer"
+        ):
+            status, key = enqueue_gdpr_export(owner.id, 7)
+
+        assert status == "queued"
+        assert re.fullmatch(
+            rf"gdpr-exports/{owner.id}/\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}\.zip", key
+        )
+        task.configure.assert_called_once_with(
+            lock=f"gdpr-export-{owner.id}", queueing_lock=f"gdpr-export-{owner.id}"
+        )
+        task.configure.return_value.defer.assert_called_once_with(
+            user_id=owner.id, admin_id=7, s3_key=key
+        )
+
+    def test_already_queued(self, owner):
+        task = MagicMock()
+        task.configure.return_value.defer.side_effect = AlreadyEnqueued("dup")
+        with patch.object(worker, "gdpr_export_task", task), patch.object(
+            worker, "open_for_defer"
+        ):
+            assert enqueue_gdpr_export(owner.id, 7) == ("already_queued", None)
+
+    def test_error_is_logged_not_raised(self, owner, caplog):
+        task = MagicMock()
+        task.configure.return_value.defer.side_effect = RuntimeError("db down")
+        with patch.object(worker, "gdpr_export_task", task), patch.object(
+            worker, "open_for_defer"
+        ), caplog.at_level(logging.ERROR, logger="services.gdpr_export"):
+            assert enqueue_gdpr_export(owner.id, 7) == ("error", None)
+        assert "Could not queue the GDPR export" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Bounded memory: the real upload_stream with a fake S3 client
+# ---------------------------------------------------------------------------
+
+MiB = 1024 * 1024
+BIG_CHUNK = 64 * 1024
+BIG_CHUNKS = 1024  # 64 MiB in total
+
+
+class _SpoolingClient:
+    """S3 client stand-in that writes each part to a file instead of keeping it."""
+
+    def __init__(self, path):
+        self.path = path
+        self.part_sizes: list[int] = []
+        self.completed = False
+
+    def create_multipart_upload(self, **kwargs):
+        return {"UploadId": "up"}
+
+    def upload_part(self, *, Body, PartNumber, **kwargs):
+        assert len(Body) <= storage.UPLOAD_STREAM_PART_SIZE
+        self.part_sizes.append(len(Body))
+        with open(self.path, "ab") as fh:
+            fh.write(Body)
+        return {"ETag": f"e{PartNumber}"}
+
+    def complete_multipart_upload(self, **kwargs):
+        self.completed = True
+
+    def abort_multipart_upload(self, **kwargs):  # pragma: no cover - not expected
+        raise AssertionError("upload was aborted")
+
+    def put_object(self, **kwargs):  # pragma: no cover - not expected
+        raise AssertionError("a 64 MiB export must be a multipart upload")
+
+
+def test_large_object_is_streamed_with_bounded_memory(owner, library, tmp_path, monkeypatch):
+    img = _add_image(library, 1, filename="big.jpg")
+    big_key = img.storage_path("originals", user_id=owner.id)
+    chunk = b"\xab" * BIG_CHUNK
+
+    def fake_iter(key, chunk_size=65536):
+        if key != big_key:
+            raise _missing()
+        for _ in range(BIG_CHUNKS):
+            yield chunk
+
+    monkeypatch.setattr(storage, "iter_object_chunks", fake_iter)
+    client = _SpoolingClient(tmp_path / "export.zip")
+    monkeypatch.setattr(storage, "_client", client)
+
+    tracemalloc.start()
+    try:
+        run_gdpr_export(owner.id, owner.id, KEY)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert client.completed
+    assert max(client.part_sizes) <= 8 * MiB
+    assert all(s == 8 * MiB for s in client.part_sizes[:-1])
+    assert peak < 32 * MiB, f"peak {peak / MiB:.1f} MiB"
+
+    with zipfile.ZipFile(tmp_path / "export.zip") as zf:
+        info = zf.getinfo(f"photos/{library.id}/originals/big.jpg")
+        assert info.file_size == BIG_CHUNK * BIG_CHUNKS
+        assert zf.testzip() is None
