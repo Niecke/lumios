@@ -1,8 +1,21 @@
 """Upload quota check shared by every image and video upload endpoint."""
 
 from flask import jsonify
-from sqlalchemy import select, func
-from models import db, User, Library, Image, Video
+from sqlalchemy import select, func, or_
+from models import db, User, Library, Image, Video, VideoProcessingStatus
+from services.videos import stale_upload_cutoff
+
+
+def _video_counts():
+    """Condition for videos that count toward the quota.
+
+    A row still `uploading` after its presigned URL expired can no longer get
+    its file, so it does not hold quota any more.
+    """
+    return or_(
+        Video.processing_status != VideoProcessingStatus.uploading,
+        Video.created_at >= stale_upload_cutoff(),
+    )
 
 
 def check_upload_allowed(
@@ -26,7 +39,9 @@ def check_upload_allowed(
     ) + (
         db.session.scalar(
             select(func.count(Video.id)).where(
-                Video.library_id == library.id, Video.deleted_at.is_(None)
+                Video.library_id == library.id,
+                Video.deleted_at.is_(None),
+                _video_counts(),
             )
         )
         or 0
@@ -62,6 +77,7 @@ def check_upload_allowed(
                 Library.user_id == owner.id,
                 Video.deleted_at.is_(None),
                 Library.deleted_at.is_(None),
+                _video_counts(),
             )
         )
         or 0
