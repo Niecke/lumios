@@ -153,7 +153,7 @@ python3 /entrypoint.py worker --queue video --concurrency 1   # run a pipeline's
 python -m procrastinate --app=worker.worker_app shell         # inspect/retry jobs (from app/)
 
 # CLI commands (registered in main.py)
-flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 30 days (`ACCOUNT_RETENTION_DAYS` in config.py)
+flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 30 days (`ACCOUNT_RETENTION_DAYS` in config.py), and pending accounts whose 72 h activation token expired
 flask purge-audit-logs                   # Purge audit logs older than 90 days
 flask purge-notifications                # Purge notifications seen more than NOTIFICATION_RETENTION_DAYS (90) days ago
 flask check-storage                      # HeadBucket on S3_BUCKET (10 s timeout; a 4xx other than 429 and config errors such as missing credentials fail at once, connection errors/timeouts, 5xx and 429 get 6 tries, 5 s apart); exit 1 naming bucket + endpoint. Run by the entrypoint before Gunicorn; never creates a bucket
@@ -224,7 +224,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `BACKUP_GCS_ENDPOINT` | `https://storage.googleapis.com` | S3-compatible endpoint of the backup buckets |
 | `ADMIN_EMAIL` | — | Admin notification email |
 | `BREVO_WAITLIST_LIST_ID` | `0` | Brevo contact list for waitlist (0 = disabled) |
-| `MAX_USERS` | `100` | Max active users allowed to register |
+| `MAX_USERS` | `100` | Max registered users: active users plus pending users whose activation token is still valid (72 h; a pending row without token timestamp counts too) |
 | `FAILED_LOGIN_MAX_ATTEMPTS` | `5` | Failed password logins per client IP before it is blocked |
 | `FAILED_LOGIN_BLOCK_MINUTES` | `15` | How long a client IP stays blocked (Redis TTL; in-memory fallback without Redis) |
 | `TRUSTED_PROXY_COUNT` | `1` | Proxies appending to `X-Forwarded-For`; the client IP is that many entries from the right (login lockout) |
@@ -343,6 +343,7 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 
 ### Rules
 - `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 30 days (`ACCOUNT_RETENTION_DAYS`, `config.py`) via `flask purge-deleted-accounts`; until then `/admin/users` lists soft-deleted users with a `Deleted` badge and their purge date (only the GDPR export is offered for them).
+- A pending account (`activation_pending`, not `is_system`) whose activation token is older than 72 h does not count toward `MAX_USERS` and is hard-deleted by the same nightly `flask purge-deleted-accounts`, which frees its address. Pending rows without `activation_token_created_at` (legacy) never expire. `POST /api/v1/auth/register` refuses a malformed address with 400 `Invalid email address`.
 - `archived_at` on libraries is currently not set by any lifecycle job (the column exists, nothing populates it; issue #435 was closed as not planned). The object storage provider has no storage tiers, so there is no lifecycle rule either; the column stays unused.
 - Audit logs retain for 90 days then are purged via `flask purge-audit-logs` (IP address is personal data under GDPR).
 - Seen notifications are deleted `NOTIFICATION_RETENTION_DAYS` (90) days after `seen_at` by `flask purge-notifications`; unseen notifications are kept.

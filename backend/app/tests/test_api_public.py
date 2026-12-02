@@ -18,7 +18,7 @@ Private library enforcement: all four routes must return 404 when
 library.is_private is True.
 """
 
-from datetime import datetime as _datetime
+from datetime import datetime as _datetime, timedelta, timezone
 
 import pytest
 from unittest.mock import patch
@@ -1471,6 +1471,45 @@ class TestPublicLibraryLazyLoading:
 
         assert res.status_code == 200
         assert len(res.get_json()["images"]) == 5
+
+
+# ---------------------------------------------------------------------------
+# GET /api/v1/public/registration_status
+# ---------------------------------------------------------------------------
+
+
+def _pending_user(email: str, created_hours_ago: float) -> User:
+    user = User(
+        email=email,
+        active=False,
+        activation_pending=True,
+        activation_token=f"token-{email}",
+        activation_token_created_at=_datetime.now(timezone.utc)
+        - timedelta(hours=created_hours_ago),
+    )
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+class TestRegistrationStatus:
+    URL = f"{BASE}/registration_status"
+
+    @patch("blueprints.api.public.cache_get", return_value=None)
+    @patch("blueprints.api.public.MAX_USERS", 1)
+    def test_expired_pending_users_do_not_close_registration(self, _cache, client):
+        _pending_user("expired1@test.com", created_hours_ago=73)
+        _pending_user("expired2@test.com", created_hours_ago=200)
+        res = client.get(self.URL)
+        assert res.status_code == 200
+        assert res.get_json() == {"can_register": True}
+
+    @patch("blueprints.api.public.cache_get", return_value=None)
+    @patch("blueprints.api.public.MAX_USERS", 1)
+    def test_fresh_pending_user_closes_registration(self, _cache, client):
+        _pending_user("fresh@test.com", created_hours_ago=1)
+        res = client.get(self.URL)
+        assert res.get_json() == {"can_register": False}
 
 
 # ---------------------------------------------------------------------------

@@ -1242,6 +1242,41 @@ class TestAdminUserActivate:
             assert f"/admin/user_resend_activation/{pending_user.id}" in html
 
 
+class TestDashboardBetaSlots:
+    @staticmethod
+    def _slots_used(client) -> str:
+        html = html_text(client.get("/"))
+        return html.split('data-stat="beta-slots">')[1].split("</div>")[0].strip()
+
+    def test_expired_pending_user_not_counted(self, client, admin_user):
+        login_admin(client, admin_user)
+        before = self._slots_used(client)
+        used, maximum = (int(x) for x in before.split(" / "))
+
+        expired = User(
+            email="expired@test.com",
+            active=False,
+            activation_pending=True,
+            activation_token="expired-token",
+            activation_token_created_at=datetime.now(timezone.utc)
+            - timedelta(hours=73),
+        )
+        db.session.add(expired)
+        db.session.commit()
+        assert self._slots_used(client) == before
+
+        fresh = User(
+            email="fresh@test.com",
+            active=False,
+            activation_pending=True,
+            activation_token="fresh-token",
+            activation_token_created_at=datetime.now(timezone.utc),
+        )
+        db.session.add(fresh)
+        db.session.commit()
+        assert self._slots_used(client) == f"{used + 1} / {maximum}"
+
+
 class TestAdminUserResendActivation:
     def test_requires_login(self, client, pending_user):
         response = client.post(f"/admin/user_resend_activation/{pending_user.id}")

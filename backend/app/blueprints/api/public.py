@@ -21,7 +21,8 @@ from models import (
     AuditLogType,
 )
 from services.audit import write_audit_log
-from sqlalchemy import select, func, or_, literal, union_all
+from services.auth import occupies_registration_slot
+from sqlalchemy import select, func, literal, union_all
 from services import storage
 from services.quota import check_finalize_allowed, check_upload_allowed
 from services.zip_stream import stream_zip
@@ -768,7 +769,7 @@ def registration_status():
     slot_count = (
         db.session.execute(
             select(func.count(User.id)).where(
-                or_(User.active.is_(True), User.activation_pending.is_(True)),
+                occupies_registration_slot(),
                 User.deleted_at.is_(None),
             )
         ).scalar()

@@ -48,6 +48,7 @@ from config import (
     S3_ENDPOINT_URL,
 )
 from services.audit import write_audit_log
+from services.auth import expired_pending_users_filter
 
 AUDIT_LOG_RETENTION_DAYS = 90
 
@@ -55,7 +56,8 @@ AUDIT_LOG_RETENTION_DAYS = 90
 @click.command("purge-deleted-accounts")
 @with_appcontext
 def purge_deleted_accounts() -> None:
-    """Hard-delete accounts soft-deleted more than ACCOUNT_RETENTION_DAYS days ago.
+    """Hard-delete accounts soft-deleted more than ACCOUNT_RETENTION_DAYS days ago, and
+    pending accounts whose activation token expired without being used.
 
     For each qualifying user, removes all associated DB rows and object storage objects
     (photos, previews, thumbnails, videos, covers, watermarks, GDPR exports). Object
@@ -69,7 +71,7 @@ def purge_deleted_accounts() -> None:
     ran_at = datetime.now(timezone.utc)
 
     try:
-        user_ids = (
+        deleted_ids = (
             db.session.execute(
                 select(User.id).where(
                     User.deleted_at.isnot(None), User.deleted_at <= cutoff
@@ -78,6 +80,17 @@ def purge_deleted_accounts() -> None:
             .scalars()
             .all()
         )
+        seen_ids = set(deleted_ids)
+        expired_pending_ids = [
+            uid
+            for uid in db.session.execute(
+                select(User.id).where(*expired_pending_users_filter(ran_at))
+            )
+            .scalars()
+            .all()
+            if uid not in seen_ids
+        ]
+        user_ids = [*deleted_ids, *expired_pending_ids]
 
         if not user_ids:
             current_app.logger.info(
@@ -95,12 +108,19 @@ def purge_deleted_accounts() -> None:
             db.session.commit()
             return
 
-        current_app.logger.info(
-            "purge-deleted-accounts: purging %d account(s) deleted before %s",
-            len(user_ids),
-            cutoff.date(),
-            extra={"log_type": "cleanup"},
-        )
+        if deleted_ids:
+            current_app.logger.info(
+                "purge-deleted-accounts: purging %d account(s) deleted before %s",
+                len(deleted_ids),
+                cutoff.date(),
+                extra={"log_type": "cleanup"},
+            )
+        if expired_pending_ids:
+            current_app.logger.info(
+                "purge-deleted-accounts: purging %d expired pending account(s)",
+                len(expired_pending_ids),
+                extra={"log_type": "cleanup"},
+            )
     except Exception as exc:
         current_app.logger.exception(
             "purge-deleted-accounts: failed", extra={"log_type": "cleanup"}
@@ -123,9 +143,25 @@ def purge_deleted_accounts() -> None:
     failed = 0
     skipped = 0
     first_error: Exception | None = None
+    expired_pending_set = set(expired_pending_ids)
     for uid in user_ids:
         try:
-            user = db.session.get(User, uid)
+            if uid in expired_pending_set:
+                # Lock the row until this account's commit and check the condition
+                # again: a resend that refreshed the token since the first query
+                # (or still holds the row) keeps the account.
+                user = (
+                    db.session.execute(
+                        select(User)
+                        .where(User.id == uid, *expired_pending_users_filter(ran_at))
+                        .with_for_update(skip_locked=True)
+                        .execution_options(populate_existing=True)
+                    )
+                    .scalars()
+                    .first()
+                )
+            else:
+                user = db.session.get(User, uid)
             if user is None:
                 continue
             if _gdpr_export_pending(uid):
