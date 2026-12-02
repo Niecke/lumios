@@ -8,6 +8,8 @@ Covers the purge-deleted-accounts command (purge-notifications further below):
 - all associated DB rows are removed (libraries, images, notifications, tickets)
 - Object storage delete_object is called for each image variant
 - Object storage failures do not abort DB deletion
+- videos, feedback, watermarks and GDPR exports are removed too
+- each account is committed separately; one failing account does not block the others
 """
 
 import pytest
@@ -19,6 +21,8 @@ from models import (
     User,
     Library,
     Image,
+    Video,
+    Feedback,
     Notification,
     NotificationType,
     SupportTicket,
@@ -73,6 +77,33 @@ def _make_image(library: Library) -> Image:
     db.session.add(img)
     db.session.commit()
     return img
+
+
+def _make_video(library: Library) -> Video:
+    video = Video(
+        library_id=library.id,
+        s3_key="vid123.mp4",
+        original_filename="clip.mp4",
+        content_type="video/mp4",
+        size=2048,
+    )
+    db.session.add(video)
+    db.session.commit()
+    return video
+
+
+def _make_feedback(user: User) -> Feedback:
+    fb = Feedback(user_id=user.id, rating=4, body="Nice")
+    db.session.add(fb)
+    db.session.commit()
+    return fb
+
+
+@pytest.fixture(autouse=True)
+def _no_s3_prefix_delete():
+    """No test in this module talks to S3 through delete_prefix."""
+    with patch("services.storage.delete_prefix", return_value=0) as mock:
+        yield mock
 
 
 def _run_command(app):
@@ -283,6 +314,160 @@ class TestGcsDeletion:
             app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
 
         mock_del.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Videos, feedback, watermarks, GDPR exports
+# ---------------------------------------------------------------------------
+
+
+class TestPurgeOtherUserData:
+    def test_deletes_video_rows_and_objects(self, app):
+        user = _soft_deleted_user("video@test.com", deleted_days_ago=31)
+        lib = _make_library(user)
+        video = _make_video(lib)
+        user_id, lib_id, video_id = user.id, lib.id, video.id
+        keys = {video.storage_path("originals"), video.storage_path("thumbs")}
+
+        with patch("services.storage.delete_object") as mock_del:
+            result = app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(Video, video_id) is None
+        assert db.session.get(Library, lib_id) is None
+        assert db.session.get(User, user_id) is None
+        assert keys <= {c.args[0] for c in mock_del.call_args_list}
+        assert f"photos/{user_id}/{lib_id}/thumbs/vid123.jpg" in keys
+
+    def test_video_delete_failure_does_not_abort_purge(self, app):
+        user = _soft_deleted_user("videofail@test.com", deleted_days_ago=31)
+        lib = _make_library(user)
+        video = _make_video(lib)
+        user_id, video_id = user.id, video.id
+
+        with patch("services.storage.delete_object", side_effect=Exception("S3 error")):
+            result = app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(Video, video_id) is None
+        assert db.session.get(User, user_id) is None
+
+    def test_deletes_feedback(self, app):
+        user = _soft_deleted_user("feedback@test.com", deleted_days_ago=31)
+        fb = _make_feedback(user)
+        user_id, fb_id = user.id, fb.id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(Feedback, fb_id) is None
+        assert db.session.get(User, user_id) is None
+
+    def test_keeps_feedback_of_active_user(self, app):
+        _soft_deleted_user("gone@test.com", deleted_days_ago=31)
+        active = _active_user("stays@test.com")
+        fb_id = _make_feedback(active).id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(Feedback, fb_id) is not None
+
+    def test_deletes_watermark(self, app):
+        user = _soft_deleted_user("wm@test.com", deleted_days_ago=31)
+        lib = _make_library(user)
+        lib.watermark_gcs_key = "watermarks/1/2/watermark-x.png"
+        db.session.commit()
+
+        with patch("services.storage.delete_object") as mock_del:
+            result = app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
+
+        assert result.exit_code == 0, result.output
+        assert "watermarks/1/2/watermark-x.png" in {
+            c.args[0] for c in mock_del.call_args_list
+        }
+
+    def test_deletes_gdpr_exports(self, app, _no_s3_prefix_delete):
+        user = _soft_deleted_user("export@test.com", deleted_days_ago=31)
+        user_id = user.id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        _no_s3_prefix_delete.assert_called_once_with(f"gdpr-exports/{user_id}/")
+
+    def test_gdpr_export_delete_failure_does_not_abort_purge(
+        self, app, _no_s3_prefix_delete
+    ):
+        user = _soft_deleted_user("exportfail@test.com", deleted_days_ago=31)
+        user_id = user.id
+        _no_s3_prefix_delete.side_effect = Exception("S3 error")
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(User, user_id) is None
+
+
+# ---------------------------------------------------------------------------
+# Per-user commit
+# ---------------------------------------------------------------------------
+
+
+class TestPerUserCommit:
+    def test_failing_account_does_not_block_others(self, app):
+        import commands
+
+        first = _soft_deleted_user("first@test.com", deleted_days_ago=40)
+        _make_feedback(first)
+        second = _soft_deleted_user("second@test.com", deleted_days_ago=35)
+        first_id, second_id = first.id, second.id
+        real_purge = commands._purge_user
+
+        def purge(user):
+            if user.id == first_id:
+                # Partial work before the failure must be rolled back.
+                db.session.execute(
+                    commands.delete(Feedback).where(Feedback.user_id == user.id)
+                )
+                raise RuntimeError("boom")
+            real_purge(user)
+
+        with (
+            patch("commands._purge_user", side_effect=purge),
+            patch("commands.sentry_sdk") as sentry,
+        ):
+            result = _run_command(app)
+
+        assert result.exit_code == 1
+        db.session.expire_all()
+        assert db.session.get(User, first_id) is not None
+        assert db.session.execute(
+            select(Feedback).where(Feedback.user_id == first_id)
+        ).first() is not None
+        assert db.session.get(User, second_id) is None
+
+        run = db.session.execute(
+            select(JobRun).where(JobRun.job_name == "purge-deleted-accounts")
+        ).scalar_one()
+        assert run.status == "error"
+        assert run.records_affected == 1
+        assert run.error_message == "1 account(s) failed: boom"
+        sentry.capture_exception.assert_called_once()
+        sentry.flush.assert_called_once_with(timeout=2.0)
+
+    def test_success_records_job_run_with_count(self, app):
+        _soft_deleted_user("a@test.com", deleted_days_ago=31)
+        _soft_deleted_user("b@test.com", deleted_days_ago=31)
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        run = db.session.execute(
+            select(JobRun).where(JobRun.job_name == "purge-deleted-accounts")
+        ).scalar_one()
+        assert run.status == "success"
+        assert run.records_affected == 2
 
 
 # ---------------------------------------------------------------------------
