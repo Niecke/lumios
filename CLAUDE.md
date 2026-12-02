@@ -521,7 +521,7 @@ The SPA is available in German (default) and English with `i18next` + `react-i18
 ```
 URL: https://app.lumios.at/library/<uuid>
 - No authentication required
-- Backend validates UUID exists and library is active
+- Backend validates UUID exists, library is not deleted or private and the owner account is active and not deleted (`_get_public_library` in `blueprints/api/public.py`, used by every public library route; otherwise the same 404 as an unknown UUID)
 - Writes audit_log entry on access
 - Returns image metadata list (preview URLs and thumb URLs only — never original)
 ```
