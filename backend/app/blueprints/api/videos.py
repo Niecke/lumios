@@ -2,14 +2,19 @@
 
 from flask import Blueprint, request, jsonify, g, current_app
 from security import require_api_auth, require_api_role
-from models import db, Library, Video, VideoProcessingStatus, AuditLogType
+from models import db, Library, User, Video, VideoProcessingStatus, AuditLogType
 from services.audit import write_audit_log
 from sqlalchemy import select
 from datetime import datetime, timezone
 from services import storage
-from services.quota import check_upload_allowed
+from services.quota import check_finalize_allowed, check_upload_allowed
 from services.redis_client import cache_delete, cache_delete_pattern
-from services.videos import validate_video_init, init_video_upload, finalize_video_upload
+from services.videos import (
+    validate_video_init,
+    init_video_upload,
+    finalize_video_upload,
+    select_video_for_finalize,
+)
 from config import VIDEO_UPLOADS_ENABLED
 
 
@@ -45,7 +50,6 @@ def init_upload(library_id: int):
     if library is None:
         return jsonify({"error": "Library not found"}), 404
 
-    from models import User
     user = db.session.get(User, user_id)
     if user is None:
         return jsonify({"error": "User not found"}), 404
@@ -90,7 +94,7 @@ def finalize_upload(library_id: int, video_uuid: str):
         return jsonify({"error": "Library not found"}), 404
 
     video = db.session.execute(
-        select(Video).where(
+        select_video_for_finalize(
             Video.uuid == video_uuid,
             Video.library_id == library_id,
             Video.deleted_at.is_(None),
@@ -100,7 +104,13 @@ def finalize_upload(library_id: int, video_uuid: str):
         return jsonify({"error": "Video not found"}), 404
 
     if video.processing_status != VideoProcessingStatus.uploading:
+        db.session.rollback()
         return jsonify({"error": "Video is not in uploading state"}), 409
+
+    err = check_finalize_allowed(db.session.get(User, user_id), library, video)
+    if err:
+        db.session.rollback()
+        return err
 
     try:
         finalize_video_upload(video)

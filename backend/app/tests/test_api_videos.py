@@ -9,7 +9,7 @@ Coverage targets:
   - quota boundaries of the init route
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import PropertyMock, patch
 
 import pytest
@@ -466,6 +466,69 @@ class TestVideoFinalize:
         assert jobs[0]["queue_name"] == "video"
         assert jobs[0]["task_name"] == "process_video"
         assert jobs[0]["args"] == {"video_uuid": VIDEO_UUID}
+
+
+class TestVideoFinalizeAfterUrlExpiry:
+    """Past the URL TTL the row holds no quota, so finalize checks it again;
+    past TTL + grace the row is as good as deleted."""
+
+    def _age(self, video, age):
+        video.created_at = datetime.now(timezone.utc) - age
+        db.session.commit()
+
+    def test_stale_upload_that_fits_is_accepted(
+        self, client, photographer, library, finalize_storage
+    ):
+        self._age(_make_video(library), timedelta(minutes=65))
+        with _patch_limits(storage=10_000):
+            res = _finalize(client, photographer, library.id)
+        assert res.status_code == 200
+
+    def test_stale_upload_over_storage_quota_is_rejected(
+        self, client, photographer, library, finalize_storage
+    ):
+        self._age(_make_video(library), timedelta(minutes=65))
+        # The space the stale row held was taken by another upload meanwhile.
+        _add_media(library, 1, size=9_500)
+        with _patch_limits(storage=10_000):
+            res = _finalize(client, photographer, library.id)
+
+        assert res.status_code == 422
+        assert "Storage limit reached" in res.get_json()["error"]
+        video = db.session.execute(select(Video)).scalar_one()
+        assert video.processing_status == VideoProcessingStatus.uploading
+        finalize_storage.get_object_size.assert_not_called()
+
+    def test_stale_upload_over_media_limit_is_rejected(
+        self, client, photographer, library, finalize_storage
+    ):
+        self._age(_make_video(library), timedelta(minutes=65))
+        _add_media(library, 2)
+        with _patch_limits(media=2):
+            res = _finalize(client, photographer, library.id)
+        assert res.status_code == 422
+
+    def test_fresh_upload_is_not_checked_against_the_quota(
+        self, client, photographer, library, finalize_storage
+    ):
+        """A fresh row already counts, so a full account may still finalize it."""
+        _make_video(library)
+        _add_media(library, 1, size=9_000)
+        with _patch_limits(storage=10_000):
+            res = _finalize(client, photographer, library.id)
+        assert res.status_code == 200
+
+    def test_after_ttl_and_grace_returns_404(
+        self, client, photographer, library, finalize_storage
+    ):
+        self._age(_make_video(library), timedelta(minutes=76))
+
+        res = _finalize(client, photographer, library.id)
+
+        assert res.status_code == 404
+        video = db.session.execute(select(Video)).scalar_one()
+        assert video.processing_status == VideoProcessingStatus.uploading
+        finalize_storage.get_object_size.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

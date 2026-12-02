@@ -712,6 +712,27 @@ async def apply_agb_acceptance_task(timestamp: int) -> None:
     await asyncio.to_thread(_apply_agb_acceptance_sync)
 
 
+def _expire_unfinalized_videos_sync() -> int:
+    from models import db
+    from services.videos import expire_unfinalized_uploads
+
+    with get_flask_app().app_context():
+        try:
+            return expire_unfinalized_uploads()
+        finally:
+            db.session.remove()
+
+
+@worker_app.periodic(cron="*/15 * * * *")
+@worker_app.task(
+    queue=QUEUE_DEFAULT,
+    name="expire_unfinalized_videos",
+    queueing_lock="expire_unfinalized_videos",
+)
+async def expire_unfinalized_videos_task(timestamp: int) -> None:
+    await asyncio.to_thread(_expire_unfinalized_videos_sync)
+
+
 def check_schema_once(state: ProbeState):
     """One schema check against the database; updates the probe state.
 

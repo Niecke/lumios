@@ -1,8 +1,25 @@
 """Upload quota check shared by every image and video upload endpoint."""
 
 from flask import jsonify
-from sqlalchemy import select, func
-from models import db, User, Library, Image, Video
+from sqlalchemy import select, func, or_
+from models import db, User, Library, Image, Video, VideoProcessingStatus
+from services.videos import (
+    stale_upload_cutoff,
+    upload_expired_for_good,
+    upload_url_expired,
+)
+
+
+def _video_counts():
+    """Condition for videos that count toward the quota.
+
+    A row still `uploading` after its presigned URL expired can no longer get
+    its file, so it does not hold quota any more.
+    """
+    return or_(
+        Video.processing_status != VideoProcessingStatus.uploading,
+        Video.created_at >= stale_upload_cutoff(),
+    )
 
 
 def check_upload_allowed(
@@ -26,7 +43,9 @@ def check_upload_allowed(
     ) + (
         db.session.scalar(
             select(func.count(Video.id)).where(
-                Video.library_id == library.id, Video.deleted_at.is_(None)
+                Video.library_id == library.id,
+                Video.deleted_at.is_(None),
+                _video_counts(),
             )
         )
         or 0
@@ -62,6 +81,7 @@ def check_upload_allowed(
                 Library.user_id == owner.id,
                 Video.deleted_at.is_(None),
                 Library.deleted_at.is_(None),
+                _video_counts(),
             )
         )
         or 0
@@ -75,4 +95,21 @@ def check_upload_allowed(
             422,
         )
 
+    return None
+
+
+def check_finalize_allowed(owner: User, library: Library, video: Video):
+    """Return an error response tuple if this `uploading` video may not be finalized.
+
+    Past URL TTL + grace the row is as good as deleted (404). Between TTL and
+    TTL + grace the row no longer holds quota (see _video_counts), so the quota
+    is checked again for its size: otherwise a stale row would free its space
+    for a new upload and then count again once finalized.
+    """
+    if upload_expired_for_good(video):
+        return jsonify({"error": "Video not found"}), 404
+    if upload_url_expired(video):
+        return check_upload_allowed(
+            owner, library, video.size, is_external=video.is_external
+        )
     return None

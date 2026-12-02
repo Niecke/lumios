@@ -23,7 +23,7 @@ from models import (
 from services.audit import write_audit_log
 from sqlalchemy import select, func, or_, literal, union_all
 from services import storage
-from services.quota import check_upload_allowed
+from services.quota import check_finalize_allowed, check_upload_allowed
 from services.zip_stream import stream_zip
 from services.mail import notify_gallery_finished, add_to_brevo_waitlist
 from config import MAX_USERS, BREVO_WAITLIST_LIST_ID, VIDEO_UPLOADS_ENABLED
@@ -35,6 +35,7 @@ from services.videos import (
     validate_video_init,
     init_video_upload,
     finalize_video_upload,
+    select_video_for_finalize,
 )
 from datetime import datetime, timezone, date
 import re
@@ -691,7 +692,7 @@ def public_finalize_video_upload(library_uuid: str, video_uuid: str):
         )
 
     video = db.session.execute(
-        select(Video).where(
+        select_video_for_finalize(
             Video.uuid == video_uuid,
             Video.library_id == library.id,
             Video.deleted_at.is_(None),
@@ -702,7 +703,14 @@ def public_finalize_video_upload(library_uuid: str, video_uuid: str):
         return jsonify({"error": "Video not found"}), 404
 
     if video.processing_status != VideoProcessingStatus.uploading:
+        db.session.rollback()
         return jsonify({"error": "Video is not in uploading state"}), 409
+
+    owner = db.session.get(User, library.user_id)
+    err = check_finalize_allowed(owner, library, video)
+    if err:
+        db.session.rollback()
+        return err
 
     try:
         finalize_video_upload(video)

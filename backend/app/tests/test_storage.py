@@ -194,6 +194,107 @@ def test_get_object_size_returns_none_for_missing_object(fake_client):
     assert storage.get_object_size("photos/1/2/originals/v.mp4") is None
 
 
+def _paginate(fake_client, pages):
+    paginator = MagicMock()
+    paginator.paginate.return_value = pages
+    fake_client.get_paginator.return_value = paginator
+    return paginator
+
+
+def test_delete_prefix_deletes_every_page(fake_client):
+    paginator = _paginate(
+        fake_client,
+        [
+            {"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]},
+            {"Contents": [{"Key": "gdpr-exports/12/c.zip"}]},
+        ],
+    )
+    fake_client.delete_objects.return_value = {}
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 3
+
+    fake_client.get_paginator.assert_called_once_with("list_objects_v2")
+    paginator.paginate.assert_called_once_with(
+        Bucket=storage.S3_BUCKET, Prefix="gdpr-exports/12/"
+    )
+    calls = fake_client.delete_objects.call_args_list
+    assert len(calls) == 2
+    assert calls[0].kwargs == {
+        "Bucket": storage.S3_BUCKET,
+        "Delete": {
+            "Objects": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}],
+            "Quiet": True,
+        },
+    }
+    assert calls[1].kwargs["Delete"]["Objects"] == [{"Key": "gdpr-exports/12/c.zip"}]
+
+
+def test_delete_prefix_empty_listing(fake_client):
+    _paginate(fake_client, [{"KeyCount": 0}])
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 0
+    fake_client.delete_objects.assert_not_called()
+
+
+def test_delete_prefix_counts_only_deleted_keys(fake_client):
+    _paginate(
+        fake_client,
+        [{"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]}],
+    )
+    fake_client.delete_objects.return_value = {
+        "Errors": [{"Key": "gdpr-exports/12/b.zip", "Code": "AccessDenied"}]
+    }
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 1
+
+
+def test_delete_prefix_logs_every_failed_key(fake_client, caplog):
+    _paginate(
+        fake_client,
+        [{"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]}],
+    )
+    fake_client.delete_objects.return_value = {
+        "Errors": [
+            {"Key": "gdpr-exports/12/a.zip", "Code": "AccessDenied"},
+            {"Key": "gdpr-exports/12/b.zip", "Code": "InternalError"},
+        ]
+    }
+
+    with caplog.at_level("WARNING"):
+        assert storage.delete_prefix("gdpr-exports/12/") == 0
+
+    assert "gdpr-exports/12/a.zip" in caplog.text
+    assert "gdpr-exports/12/b.zip" in caplog.text
+
+
+def test_delete_prefix_falls_back_to_single_deletes(fake_client):
+    _paginate(
+        fake_client,
+        [{"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]}],
+    )
+    fake_client.delete_objects.side_effect = ClientError(
+        {"Error": {"Code": "NotImplemented"}}, "DeleteObjects"
+    )
+    fake_client.delete_object.side_effect = [
+        None,
+        ClientError({"Error": {"Code": "AccessDenied"}}, "DeleteObject"),
+    ]
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 1
+
+    assert [c.kwargs["Key"] for c in fake_client.delete_object.call_args_list] == [
+        "gdpr-exports/12/a.zip",
+        "gdpr-exports/12/b.zip",
+    ]
+
+
+@pytest.mark.parametrize("prefix", ["", "/", "gdpr-exports/12"])
+def test_delete_prefix_rejects_unsafe_prefix(fake_client, prefix):
+    with pytest.raises(ValueError):
+        storage.delete_prefix(prefix)
+    fake_client.get_paginator.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # upload_stream
 # ---------------------------------------------------------------------------

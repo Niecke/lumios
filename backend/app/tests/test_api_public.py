@@ -1074,6 +1074,49 @@ class TestPublicVideoFinalize:
 
 
 @pytest.mark.usefixtures("video_enabled")
+class TestPublicVideoFinalizeAfterUrlExpiry:
+    @pytest.fixture(autouse=True)
+    def storage(self):
+        with _patch("services.videos.storage") as st:
+            st.get_object_size.return_value = 1000
+            yield st
+
+    def _aged_video(self, library, minutes):
+        from datetime import timedelta, timezone
+
+        video = _add_video(library)
+        video.created_at = _datetime.now(timezone.utc) - timedelta(minutes=minutes)
+        db.session.commit()
+
+    def _post(self, client, library):
+        return client.post(
+            f"{BASE}/libraries/{library.uuid}/videos/{PUBLIC_VIDEO_UUID}/finalize"
+        )
+
+    def test_stale_upload_that_fits_is_accepted(self, client, upload_library):
+        self._aged_video(upload_library, 65)
+        with _patch_quota(storage=10_000):
+            assert self._post(client, upload_library).status_code == 200
+
+    def test_stale_upload_over_quota_is_rejected(self, client, upload_library, storage):
+        self._aged_video(upload_library, 65)
+        _add_media(upload_library, 1, size=9_500)
+        with _patch_quota(storage=10_000):
+            res = self._post(client, upload_library)
+
+        assert res.status_code == 422
+        assert "Storage limit reached" in res.get_json()["error"]
+        video = db.session.execute(select(Video)).scalar_one()
+        assert video.processing_status == VideoProcessingStatus.uploading
+        storage.get_object_size.assert_not_called()
+
+    def test_after_ttl_and_grace_returns_404(self, client, upload_library, storage):
+        self._aged_video(upload_library, 76)
+        assert self._post(client, upload_library).status_code == 404
+        storage.get_object_size.assert_not_called()
+
+
+@pytest.mark.usefixtures("video_enabled")
 class TestPublicVideoStatus:
     def _get(self, client, library_uuid, video_uuid=PUBLIC_VIDEO_UUID):
         return client.get(f"{BASE}/libraries/{library_uuid}/videos/{video_uuid}")
