@@ -1,10 +1,12 @@
-"""GDPR export (Art. 15/20) of one account as a ZIP in object storage.
+"""GDPR export (Art. 15/20) of one account as ZIP files in object storage.
 
 The export runs as the ``gdpr_export`` job on the ``photo`` queue. Every photo
 and video object is read chunk by chunk, written into a streamed ZIP
-(``services/zip_stream.stream_zip``) and uploaded part by part
-(``storage.upload_stream``), so neither the archive nor a single object is
-ever held in memory or on disk as a whole.
+(``services/zip_stream.stream_zip``) and uploaded in 8 MiB parts
+(``storage.upload_stream``), so neither an archive nor a single object is
+ever held in memory or on disk as a whole. A large export is split into
+several ZIPs (``<prefix>-part01.zip``, ``-part02.zip``, ...) of at most about
+``GDPR_EXPORT_ARCHIVE_MAX_BYTES`` each; the JSON files go into the first one.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from procrastinate.exceptions import AlreadyEnqueued
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from config import GDPR_EXPORT_ARCHIVE_MAX_BYTES
 from models import (
     AuditLog,
     AuditLogType,
@@ -55,9 +58,20 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
-def build_s3_key(user_id: int) -> str:
+def build_key_prefix(user_id: int) -> str:
+    """``gdpr-exports/<id>/<timestamp>``; the archives append ``-partNN.zip``."""
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    return f"gdpr-exports/{user_id}/{timestamp}.zip"
+    return f"gdpr-exports/{user_id}/{timestamp}"
+
+
+def part_key(key_prefix: str, number: int) -> str:
+    """Storage key of archive ``number`` (1-based) of an export."""
+    return f"{key_prefix}-part{number:02d}.zip"
+
+
+def _part_prefix(key_prefix: str) -> str:
+    """Common prefix of every archive key of an export (and nothing else)."""
+    return f"{key_prefix}-part"
 
 
 def collect_export_data(user: User) -> dict:
@@ -300,13 +314,69 @@ def _media_entries(
     return media
 
 
-def run_gdpr_export(user_id: int, admin_id: int, s3_key: str) -> None:
-    """Build the export of ``user_id``, upload it to ``s3_key`` and audit log it.
+def _upload_archives(
+    entries: Iterator[tuple[str, Callable[[], Iterable[bytes]]]],
+    key_prefix: str,
+    max_bytes: int,
+    keep_first: int = 0,
+) -> list[str]:
+    """Stream ``entries`` into as many ZIPs as needed; returns their keys.
 
-    A failing upload or object read raises (the job is retried); a user that
-    no longer exists raises ``GdprExportUserMissing`` (not retried, the job
-    ends failed and shows on /admin/workers). The audit row is only written
-    after the archive is stored.
+    An archive takes entries until its bytes written so far reach
+    ``max_bytes``, so it ends at most one entry above that; the first
+    ``keep_first`` entries always stay in the first archive. Member names are
+    deduplicated across all archives, so unpacking them into one folder never
+    overwrites a file. There is always at least one archive.
+    """
+    used: dict[str, int] = {}
+    keys: list[str] = []
+    pending = next(entries, None)
+    written = 0
+    taken = 0
+
+    def archive_entries():
+        nonlocal pending, taken
+        while pending is not None:
+            yield pending
+            taken += 1
+            pending = next(entries, None)
+            if written >= max_bytes and taken >= keep_first:
+                return
+
+    def counted(chunks: Iterable[bytes]) -> Iterator[bytes]:
+        nonlocal written
+        for chunk in chunks:
+            written += len(chunk)
+            yield chunk
+
+    while pending is not None or not keys:
+        written = 0
+        key = part_key(key_prefix, len(keys) + 1)
+        storage.upload_stream(
+            counted(stream_zip(archive_entries(), used=used)), key, "application/zip"
+        )
+        keys.append(key)
+    return keys
+
+
+def _delete_stale_parts(key_prefix: str, keys: list[str], user_id: int) -> None:
+    """Remove archives of an earlier, failed run that this run did not rewrite."""
+    try:
+        for key in storage.list_keys(_part_prefix(key_prefix)):
+            if key not in keys:
+                storage.delete_object(key)
+    except Exception:
+        logger.warning("GDPR export: could not remove stale parts of user %d", user_id)
+
+
+def run_gdpr_export(user_id: int, admin_id: int, key_prefix: str) -> list[str]:
+    """Build the export of ``user_id``, upload it as ZIPs and audit log it.
+
+    The archives are stored at ``part_key(key_prefix, n)``; their keys are
+    returned. A failing upload or object read raises (the job is retried); a
+    user that no longer exists raises ``GdprExportUserMissing`` (not retried,
+    the job ends failed and shows on /admin/workers). The audit row is only
+    written after every archive is stored.
     """
     # db.session.get() returns soft-deleted users — intentional for GDPR
     user = db.session.get(User, user_id)
@@ -319,12 +389,18 @@ def run_gdpr_export(user_id: int, admin_id: int, s3_key: str) -> None:
     # migration's ALTER TABLE (and every query queued behind it) and vacuum.
     db.session.rollback()
     # A run killed hard (SIGKILL, OOM) never aborts its multipart upload, and
-    # the bucket has no lifecycle rule: drop such leftovers of this key first.
+    # the bucket has no lifecycle rule: drop such leftovers of this export first.
     try:
-        storage.abort_multipart_uploads(s3_key)
+        storage.abort_multipart_uploads(_part_prefix(key_prefix))
     except Exception:
         logger.warning("GDPR export: could not clean up unfinished uploads of user %d", user_id)
-    storage.upload_stream(stream_zip(_entries(data)), s3_key, "application/zip")
+    keys = _upload_archives(
+        _entries(data),
+        key_prefix,
+        GDPR_EXPORT_ARCHIVE_MAX_BYTES,
+        keep_first=len(data["json"]),
+    )
+    _delete_stale_parts(key_prefix, keys, user_id)
 
     write_audit_log(
         AuditLogType.gdpr_export,
@@ -335,32 +411,34 @@ def run_gdpr_export(user_id: int, admin_id: int, s3_key: str) -> None:
     db.session.commit()
 
     logger.info(
-        "GDPR export created for user %d: %s",
+        "GDPR export created for user %d in %d file(s): %s",
         user_id,
-        s3_key,
+        len(keys),
+        ", ".join(keys),
         extra={"log_type": "audit"},
     )
+    return keys
 
 
 def enqueue_gdpr_export(user_id: int, admin_id: int) -> tuple[str, str | None]:
     """Queue the export job; never raises.
 
-    Returns ``("queued", s3_key)``, ``("already_queued", None)`` while a job
-    for the same user is still waiting, or ``("error", None)``.
+    Returns ``("queued", key_prefix)``, ``("already_queued", None)`` while a
+    job for the same user is still waiting, or ``("error", None)``.
     """
     # Imported here: worker.py imports the services for the job bodies.
     from worker import gdpr_export_task, open_for_defer
 
     lock = f"gdpr-export-{user_id}"
-    s3_key = build_s3_key(user_id)
+    key_prefix = build_key_prefix(user_id)
     try:
         open_for_defer()
         gdpr_export_task.configure(lock=lock, queueing_lock=lock).defer(
-            user_id=user_id, admin_id=admin_id, s3_key=s3_key
+            user_id=user_id, admin_id=admin_id, key_prefix=key_prefix
         )
     except AlreadyEnqueued:
         return "already_queued", None
     except Exception:
         logger.exception("Could not queue the GDPR export of user %s", user_id)
         return "error", None
-    return "queued", s3_key
+    return "queued", key_prefix

@@ -106,6 +106,8 @@ backend:
   jobRetentionDays: 30
   # Days after being seen that a notification is deleted by the purge-notifications CronJob.
   notificationRetentionDays: 90
+  # GDPR exports are split into ZIP files of at most about this many GiB (1-70).
+  gdprExportArchiveMaxGib: 50
   # entrypoint.py defaults to 2 * cpus + 1, which is far more than a shared
   # 2-vCPU node has memory for.
   gunicornWorkers: 2

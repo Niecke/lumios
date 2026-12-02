@@ -29,7 +29,8 @@ from models import (
 from services import gdpr_export, storage
 from services.gdpr_export import enqueue_gdpr_export, run_gdpr_export
 
-KEY = "gdpr-exports/1/2026-01-01T00:00:00.zip"
+PREFIX = "gdpr-exports/1/2026-01-01T00:00:00"
+KEY = PREFIX + "-part01.zip"
 
 
 def _missing():
@@ -92,15 +93,22 @@ def _add_video(library, n, status=VideoProcessingStatus.ready, filename="clip.mp
 
 
 class FakeStorage:
-    """Objects by key; upload_stream collects the archive into a BytesIO."""
+    """Objects by key; upload_stream collects each archive into ``uploads``."""
 
     def __init__(self, objects=None):
         self.objects = dict(objects or {})
         self.read_keys: list[str] = []
-        self.uploaded = None
+        self.uploads: dict[str, bytes] = {}
         self.upload_args = None
         self.aborted_keys: list[str] = []
         self.closed_keys: list[str] = []
+        self.stored_keys: list[str] = []
+        self.deleted_keys: list[str] = []
+
+    @property
+    def uploaded(self):
+        """The first archive's bytes, None before any upload."""
+        return next(iter(self.uploads.values()), None)
 
     def iter_object_chunks(self, key, chunk_size=65536):
         self.read_keys.append(key)
@@ -113,9 +121,15 @@ class FakeStorage:
         finally:
             self.closed_keys.append(key)
 
-    def abort_multipart_uploads(self, key):
-        self.aborted_keys.append(key)
+    def abort_multipart_uploads(self, prefix):
+        self.aborted_keys.append(prefix)
         return 0
+
+    def list_keys(self, prefix):
+        return [k for k in [*self.stored_keys, *self.uploads] if k.startswith(prefix)]
+
+    def delete_object(self, key):
+        self.deleted_keys.append(key)
 
     def get_object_bytes(self, key):  # pragma: no cover - must never be used
         raise AssertionError("the export must stream, not read whole objects")
@@ -124,11 +138,12 @@ class FakeStorage:
         buf = io.BytesIO()
         for chunk in chunks:
             buf.write(chunk)
-        self.uploaded = buf.getvalue()
-        self.upload_args = (key, content_type)
+        self.uploads[key] = buf.getvalue()
+        if self.upload_args is None:
+            self.upload_args = (key, content_type)
 
-    def archive(self) -> zipfile.ZipFile:
-        return zipfile.ZipFile(io.BytesIO(self.uploaded))
+    def archive(self, key=KEY) -> zipfile.ZipFile:
+        return zipfile.ZipFile(io.BytesIO(self.uploads[key]))
 
 
 @pytest.fixture
@@ -159,7 +174,7 @@ class TestArchive:
         st.objects[ready.storage_path("thumbs", user_id=owner.id)] = b"video-thumb"
         st.objects[pending.storage_path("originals", user_id=owner.id)] = b"raw-original"
 
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
         assert st.upload_args == (KEY, "application/zip")
         zf = st.archive()
@@ -187,7 +202,7 @@ class TestArchive:
         assert pending.storage_path("thumbs", user_id=owner.id) not in st.read_keys
 
     def test_user_json_contains_email_and_language_without_secrets(self, st, owner):
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
         user_json = json.loads(st.archive().read("user.json"))
         assert user_json["email"] == "owner@test.com"
@@ -200,7 +215,7 @@ class TestArchive:
     def test_videos_json_holds_the_video_fields(self, st, owner, library):
         video = _add_video(library, 1)
 
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
         (entry,) = json.loads(st.archive().read("videos.json"))
         assert entry["id"] == video.id
@@ -226,7 +241,7 @@ class TestArchive:
         st.objects[first.storage_path("originals", user_id=owner.id)] = b"first"
         st.objects[second.storage_path("originals", user_id=owner.id)] = b"second"
 
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
         zf = st.archive()
         originals = sorted(n for n in zf.namelist() if "/originals/" in n)
@@ -241,7 +256,7 @@ class TestArchive:
         for img in images:
             st.objects[img.storage_path("originals", user_id=owner.id)] = img.uuid.encode()
 
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
         zf = st.archive()
         originals = [n for n in zf.namelist() if "/originals/" in n]
@@ -254,7 +269,7 @@ class TestArchive:
         st.objects[fine.storage_path("originals", user_id=owner.id)] = b"fine-bytes"
 
         with caplog.at_level(logging.WARNING, logger="services.gdpr_export"):
-            run_gdpr_export(owner.id, owner.id, KEY)
+            run_gdpr_export(owner.id, owner.id, PREFIX)
 
         zf = st.archive()
         assert zf.testzip() is None
@@ -295,7 +310,7 @@ class TestArchive:
         monkeypatch.setattr(st, "iter_object_chunks", failing)
 
         with pytest.raises(type(error)):
-            run_gdpr_export(owner.id, admin_user.id, KEY)
+            run_gdpr_export(owner.id, admin_user.id, PREFIX)
 
         db.session.rollback()
         assert st.uploaded is None
@@ -305,7 +320,7 @@ class TestArchive:
         img = _add_image(library, 1, filename="empty.jpg")
         st.objects[img.storage_path("originals", user_id=owner.id)] = b""
 
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
         assert st.archive().read(f"photos/{library.id}/originals/empty.jpg") == b""
         # The body of the empty object is closed right away, not left to the GC
@@ -327,7 +342,7 @@ class TestArchive:
         monkeypatch.setattr(st, "iter_object_chunks", flaky)
 
         with pytest.raises(OSError, match="connection reset"):
-            run_gdpr_export(owner.id, admin_user.id, KEY)
+            run_gdpr_export(owner.id, admin_user.id, PREFIX)
 
         db.session.rollback()
         assert st.uploaded is None
@@ -352,7 +367,7 @@ class TestArchive:
         st.objects[video.storage_path("thumbs", user_id=owner.id)] = b"t"
         st.objects[img.storage_path("originals", user_id=owner.id)] = b"i"
 
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
         names = st.archive().namelist()
         media = [n for n in names if n.startswith(("photos/", "videos/"))]
@@ -379,7 +394,7 @@ class TestArchive:
 
         st.upload_stream = checking_upload
 
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
         assert seen == [False, False]
         assert st.archive().read(f"photos/{library.id}/originals/photo.jpg") == b"bytes"
@@ -389,17 +404,17 @@ class TestArchive:
         owner.deleted_at = datetime.now(timezone.utc)
         db.session.commit()
 
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
         user_json = json.loads(st.archive().read("user.json"))
         assert user_json["deleted_at"] is not None
 
 
 class TestUnfinishedUploads:
-    def test_leftover_uploads_of_the_key_are_aborted_before_the_upload(self, st, owner):
+    def test_leftover_uploads_of_the_export_are_aborted_before_the_upload(self, st, owner):
         order = []
         real_upload = st.upload_stream
-        st.abort_multipart_uploads = lambda key: order.append(("abort", key))
+        st.abort_multipart_uploads = lambda prefix: order.append(("abort", prefix))
 
         def upload(chunks, key, content_type):
             order.append(("upload", key))
@@ -407,9 +422,10 @@ class TestUnfinishedUploads:
 
         st.upload_stream = upload
 
-        run_gdpr_export(owner.id, owner.id, KEY)
+        run_gdpr_export(owner.id, owner.id, PREFIX)
 
-        assert order == [("abort", KEY), ("upload", KEY)]
+        # The prefix covers every part of this export and nothing else
+        assert order == [("abort", PREFIX + "-part"), ("upload", KEY)]
 
     def test_cleanup_failure_does_not_stop_the_export(self, st, owner, caplog):
         def broken(key):
@@ -418,7 +434,7 @@ class TestUnfinishedUploads:
         st.abort_multipart_uploads = broken
 
         with caplog.at_level(logging.WARNING, logger="services.gdpr_export"):
-            run_gdpr_export(owner.id, owner.id, KEY)
+            run_gdpr_export(owner.id, owner.id, PREFIX)
 
         assert st.uploaded is not None
         assert any("could not clean up" in r.getMessage() for r in caplog.records)
@@ -426,7 +442,7 @@ class TestUnfinishedUploads:
 
 class TestAuditLog:
     def test_written_once_after_upload(self, st, owner, admin_user):
-        run_gdpr_export(owner.id, admin_user.id, KEY)
+        run_gdpr_export(owner.id, admin_user.id, PREFIX)
 
         (row,) = _gdpr_audit_rows()
         assert row.creator_id == admin_user.id
@@ -440,21 +456,139 @@ class TestAuditLog:
         monkeypatch.setattr(st, "upload_stream", broken_upload)
 
         with pytest.raises(RuntimeError, match="upload failed"):
-            run_gdpr_export(owner.id, admin_user.id, KEY)
+            run_gdpr_export(owner.id, admin_user.id, PREFIX)
 
         db.session.rollback()
         assert _gdpr_audit_rows() == []
 
     def test_unknown_user_raises_and_uploads_nothing(self, st, admin_user):
         with pytest.raises(gdpr_export.GdprExportUserMissing):
-            run_gdpr_export(999999, admin_user.id, KEY)
+            run_gdpr_export(999999, admin_user.id, PREFIX)
 
         assert st.uploaded is None
         assert _gdpr_audit_rows() == []
 
 
+class TestSplit:
+    """Large exports are split into several ZIPs; see GDPR_EXPORT_ARCHIVE_MAX_BYTES."""
+
+    def _images(self, st, owner, library, names):
+        images = [_add_image(library, i, filename=n) for i, n in enumerate(names, start=1)]
+        for img in images:
+            st.objects[img.storage_path("originals", user_id=owner.id)] = img.uuid.encode() * 20
+        return images
+
+    def test_small_export_is_one_part(self, st, owner, library):
+        self._images(st, owner, library, ["a.jpg", "b.jpg"])
+
+        keys = run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        assert keys == [KEY] == list(st.uploads)
+
+    def test_export_above_the_limit_is_split_into_valid_parts(
+        self, st, owner, library, monkeypatch, caplog
+    ):
+        # Every member is larger than the limit, so each archive takes one
+        # entry once the limit is reached: JSON files first, then one photo each.
+        monkeypatch.setattr(gdpr_export, "GDPR_EXPORT_ARCHIVE_MAX_BYTES", 1)
+        images = self._images(st, owner, library, ["a.jpg", "b.jpg", "c.jpg"])
+
+        with caplog.at_level(logging.INFO, logger="services.gdpr_export"):
+            keys = run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        assert len(keys) > 1
+        assert keys == list(st.uploads)
+        assert keys == [gdpr_export.part_key(PREFIX, n) for n in range(1, len(keys) + 1)]
+        assert keys[0] == f"{PREFIX}-part01.zip"
+        members = []
+        for key in keys:
+            zf = st.archive(key)
+            assert zf.testzip() is None
+            members += [(key, n) for n in zf.namelist()]
+        # The JSON files sit in the first part, every photo is in exactly one part
+        json_parts = {key for key, n in members if n.endswith(".json")}
+        assert json_parts == {keys[0]}
+        originals = [(key, n) for key, n in members if "/originals/" in n]
+        assert sorted(n.rsplit("/", 1)[1] for _, n in originals) == ["a.jpg", "b.jpg", "c.jpg"]
+        data = sorted(st.archive(key).read(n) for key, n in originals)
+        assert data == sorted(i.uuid.encode() * 20 for i in images)
+        # One audit row; the audit log line names every part
+        assert len(_gdpr_audit_rows()) == 1
+        (line,) = [r.getMessage() for r in caplog.records if "GDPR export created" in r.getMessage()]
+        assert all(key in line for key in keys)
+
+    def test_part_ends_once_the_limit_is_reached(self, st, owner, library, monkeypatch):
+        self._images(st, owner, library, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
+        run_gdpr_export(owner.id, owner.id, PREFIX)
+        size_one = len(st.uploaded)
+        st.uploads.clear()
+        db.session.query(AuditLog).delete()
+        db.session.commit()
+
+        # A limit of half the single-archive size gives (at least) two parts,
+        # and no part goes past the limit by more than one member
+        monkeypatch.setattr(gdpr_export, "GDPR_EXPORT_ARCHIVE_MAX_BYTES", size_one // 2)
+        keys = run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        assert len(keys) == 2
+        assert all(len(st.uploads[k]) < size_one for k in keys)
+
+    def test_duplicate_names_are_unique_across_parts(self, st, owner, library, monkeypatch):
+        monkeypatch.setattr(gdpr_export, "GDPR_EXPORT_ARCHIVE_MAX_BYTES", 1)
+        self._images(st, owner, library, ["same.jpg", "same.jpg", "same (1).jpg"])
+
+        keys = run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        names = [n for key in keys for n in st.archive(key).namelist()]
+        assert len(names) == len(set(names))
+        assert len([n for n in names if "/originals/" in n]) == 3
+
+    def test_stale_parts_of_an_earlier_run_are_deleted(self, st, owner):
+        stale = gdpr_export.part_key(PREFIX, 3)
+        st.stored_keys = [stale, "gdpr-exports/1/other-part01.zip"]
+
+        keys = run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        assert keys == [KEY]
+        assert st.deleted_keys == [stale]
+
+    def test_stale_part_cleanup_failure_is_only_logged(self, st, owner, caplog):
+        def broken(prefix):
+            raise OSError("listing failed")
+
+        st.list_keys = broken
+
+        with caplog.at_level(logging.WARNING, logger="services.gdpr_export"):
+            keys = run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        assert keys == [KEY]
+        assert len(_gdpr_audit_rows()) == 1
+        assert any("stale parts" in r.getMessage() for r in caplog.records)
+
+    def test_failing_second_part_writes_no_audit_row(
+        self, st, owner, library, admin_user, monkeypatch
+    ):
+        monkeypatch.setattr(gdpr_export, "GDPR_EXPORT_ARCHIVE_MAX_BYTES", 1)
+        self._images(st, owner, library, ["a.jpg"])
+        real_upload = st.upload_stream
+
+        def upload(chunks, key, content_type):
+            if key != KEY:
+                raise RuntimeError("part 2 failed")
+            real_upload(chunks, key, content_type)
+
+        st.upload_stream = upload
+
+        with pytest.raises(RuntimeError, match="part 2 failed"):
+            run_gdpr_export(owner.id, admin_user.id, PREFIX)
+
+        db.session.rollback()
+        assert list(st.uploads) == [KEY]
+        assert _gdpr_audit_rows() == []
+
+
 class TestEnqueue:
-    def test_queued_returns_key_in_expected_format(self, owner):
+    def test_queued_returns_key_prefix_in_expected_format(self, owner):
         task = MagicMock()
         with patch.object(worker, "gdpr_export_task", task), patch.object(
             worker, "open_for_defer"
@@ -463,13 +597,14 @@ class TestEnqueue:
 
         assert status == "queued"
         assert re.fullmatch(
-            rf"gdpr-exports/{owner.id}/\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}\.zip", key
+            rf"gdpr-exports/{owner.id}/\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}", key
         )
+        assert gdpr_export.part_key(key, 2) == f"{key}-part02.zip"
         task.configure.assert_called_once_with(
             lock=f"gdpr-export-{owner.id}", queueing_lock=f"gdpr-export-{owner.id}"
         )
         task.configure.return_value.defer.assert_called_once_with(
-            user_id=owner.id, admin_id=7, s3_key=key
+            user_id=owner.id, admin_id=7, key_prefix=key
         )
 
     def test_already_queued(self, owner):
@@ -496,67 +631,76 @@ class TestEnqueue:
 
 MiB = 1024 * 1024
 BIG_CHUNK = 64 * 1024
-BIG_CHUNKS = 1024  # 64 MiB in total
+BIG_CHUNKS = 512  # 32 MiB per object
 
 
 class _SpoolingClient:
-    """S3 client stand-in that writes each part to a file instead of keeping it."""
+    """S3 client stand-in that writes each part to a file per key instead of keeping it."""
 
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, directory):
+        self.directory = directory
         self.part_sizes: list[int] = []
-        self.completed = False
+        self.completed: list[str] = []
+
+    def path(self, key):
+        return self.directory / key.replace("/", "_")
 
     def create_multipart_upload(self, **kwargs):
         return {"UploadId": "up"}
 
-    def upload_part(self, *, Body, PartNumber, **kwargs):
-        with open(self.path, "ab") as fh:
-            size = 0
-            while block := Body.read(BIG_CHUNK):
-                fh.write(block)
-                size += len(block)
-        self.part_sizes.append(size)
+    def upload_part(self, *, Key, Body, PartNumber, **kwargs):
+        assert len(Body) <= storage.UPLOAD_STREAM_PART_SIZE
+        self.part_sizes.append(len(Body))
+        with open(self.path(Key), "ab") as fh:
+            fh.write(Body)
         return {"ETag": f"e{PartNumber}"}
 
-    def complete_multipart_upload(self, **kwargs):
-        self.completed = True
+    def complete_multipart_upload(self, *, Key, **kwargs):
+        self.completed.append(Key)
 
     def abort_multipart_upload(self, **kwargs):  # pragma: no cover - not expected
         raise AssertionError("upload was aborted")
 
     def put_object(self, **kwargs):  # pragma: no cover - not expected
-        raise AssertionError("a 64 MiB export must be a multipart upload")
+        raise AssertionError("each part of this export must be a multipart upload")
 
 
-def test_large_object_is_streamed_with_bounded_memory(owner, library, tmp_path, monkeypatch):
-    img = _add_image(library, 1, filename="big.jpg")
-    big_key = img.storage_path("originals", user_id=owner.id)
+def test_large_export_is_split_and_streamed_with_bounded_memory(
+    owner, library, tmp_path, monkeypatch
+):
+    """Two 32 MiB photos with a 16 MiB split size: two valid ZIPs, 8 MiB parts."""
+    big = [_add_image(library, n, filename=f"big{n}.jpg") for n in (1, 2)]
+    big_keys = {img.storage_path("originals", user_id=owner.id) for img in big}
     chunk = b"\xab" * BIG_CHUNK
 
     def fake_iter(key, chunk_size=65536):
-        if key != big_key:
+        if key not in big_keys:
             raise _missing()
         for _ in range(BIG_CHUNKS):
             yield chunk
 
     monkeypatch.setattr(storage, "iter_object_chunks", fake_iter)
-    client = _SpoolingClient(tmp_path / "export.zip")
+    monkeypatch.setattr(storage, "abort_multipart_uploads", lambda prefix: 0)
+    monkeypatch.setattr(storage, "list_keys", lambda prefix: [])
+    monkeypatch.setattr(gdpr_export, "GDPR_EXPORT_ARCHIVE_MAX_BYTES", 16 * MiB)
+    client = _SpoolingClient(tmp_path)
     monkeypatch.setattr(storage, "_client", client)
 
     tracemalloc.start()
     try:
-        run_gdpr_export(owner.id, owner.id, KEY)
+        keys = run_gdpr_export(owner.id, owner.id, PREFIX)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
-    assert client.completed
+    assert keys == [KEY, gdpr_export.part_key(PREFIX, 2)]
+    assert client.completed == keys
     assert max(client.part_sizes) <= 8 * MiB
-    assert all(s == 8 * MiB for s in client.part_sizes[:-1])
     assert peak < 32 * MiB, f"peak {peak / MiB:.1f} MiB"
 
-    with zipfile.ZipFile(tmp_path / "export.zip") as zf:
-        info = zf.getinfo(f"photos/{library.id}/originals/big.jpg")
-        assert info.file_size == BIG_CHUNK * BIG_CHUNKS
-        assert zf.testzip() is None
+    for key, img in zip(keys, big):
+        with zipfile.ZipFile(client.path(key)) as zf:
+            assert zf.testzip() is None
+            info = zf.getinfo(f"photos/{library.id}/originals/{img.original_filename}")
+            assert info.file_size == BIG_CHUNK * BIG_CHUNKS
+            assert ("user.json" in zf.namelist()) == (key == KEY)

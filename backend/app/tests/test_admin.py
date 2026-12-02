@@ -457,8 +457,8 @@ class TestAdminGdprExport:
     def test_gdpr_export_queues_job_and_flashes_key(
         self, client, admin_user, regular_user, monkeypatch
     ):
-        key = f"gdpr-exports/{regular_user.id}/2026-01-01T00:00:00.zip"
-        calls = self._patch_enqueue(monkeypatch, ("queued", key))
+        prefix = f"gdpr-exports/{regular_user.id}/2026-01-01T00:00:00"
+        calls = self._patch_enqueue(monkeypatch, ("queued", prefix))
         login_admin(client, admin_user)
 
         resp = client.post(
@@ -468,7 +468,8 @@ class TestAdminGdprExport:
         assert resp.status_code == 200
         assert calls == [(regular_user.id, admin_user.id)]
         html = html_text(resp)
-        assert f"GDPR export queued, it will be stored at: {key}" in html
+        assert f"GDPR export queued, it will be stored at: {prefix}-part01.zip" in html
+        assert f"{prefix}-part02.zip" in html
 
     def test_gdpr_export_already_queued_flash(
         self, client, admin_user, regular_user, monkeypatch
@@ -523,8 +524,8 @@ class TestAdminGdprExport:
     ):
         regular_user.deleted_at = datetime.now(timezone.utc)
         db.session.commit()
-        key = f"gdpr-exports/{regular_user.id}/2026-01-01T00:00:00.zip"
-        calls = self._patch_enqueue(monkeypatch, ("queued", key))
+        prefix = f"gdpr-exports/{regular_user.id}/2026-01-01T00:00:00"
+        calls = self._patch_enqueue(monkeypatch, ("queued", prefix))
         login_admin(client, admin_user)
 
         resp = client.post(

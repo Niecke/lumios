@@ -329,18 +329,18 @@ def generate_library_cover_task(context, library_id: int) -> None:
     retry=GDPR_EXPORT_RETRY,
     pass_context=True,
 )
-def gdpr_export_task(context, user_id: int, admin_id: int, s3_key: str) -> None:
-    """Stream the GDPR export ZIP of a user to object storage.
+def gdpr_export_task(context, user_id: int, admin_id: int, key_prefix: str) -> None:
+    """Stream the GDPR export ZIPs of a user to ``<key_prefix>-partNN.zip``.
 
     Errors propagate so Procrastinate retries with backoff; a retry overwrites
-    the same key, and the audit row is only written after a successful upload.
+    the same keys, and the audit row is only written after a successful upload.
     """
     from models import db
     from services.gdpr_export import run_gdpr_export
 
     with get_flask_app().app_context():
         try:
-            run_gdpr_export(user_id, admin_id, s3_key)
+            run_gdpr_export(user_id, admin_id, key_prefix)
             clear_job_error(context.job.id)
         except Exception as exc:
             db.session.rollback()

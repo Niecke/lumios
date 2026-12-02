@@ -1051,7 +1051,7 @@ class TestGdprExportJob:
         assert job["queue_name"] == "photo"
         assert job["status"] == "todo"
         assert job["lock"] == job["queueing_lock"] == f"gdpr-export-{export_user.id}"
-        assert job["args"] == {"user_id": export_user.id, "admin_id": 42, "s3_key": key}
+        assert job["args"] == {"user_id": export_user.id, "admin_id": 42, "key_prefix": key}
 
     def test_job_runs_and_succeeds_without_error_row(self, export_user):
         from models import WorkerJobError
@@ -1113,7 +1113,7 @@ class TestGdprExportJob:
     def test_failed_job_shows_user_id_as_target(self):
         from services.workers import _target
 
-        assert _target({"user_id": 5, "admin_id": 1, "s3_key": "gdpr-exports/5/x.zip"}) == "5"
+        assert _target({"user_id": 5, "admin_id": 1, "key_prefix": "gdpr-exports/5/x"}) == "5"
 
 
 # ---------------------------------------------------------------------------

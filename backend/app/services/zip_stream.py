@@ -96,6 +96,7 @@ def stream_zip(
         tuple[str, Callable[[], Iterable[bytes]]]
         | tuple[str, Callable[[], Iterable[bytes]], DateTime]
     ],
+    used: dict[str, int] | None = None,
 ) -> Iterator[bytes]:
     """Yield the bytes of a ZIP archive built from ``entries``.
 
@@ -103,10 +104,12 @@ def stream_zip(
     called once and is expected to return an iterator that yields the file's
     raw bytes. An optional third element sets the member's modification time
     (``datetime`` or 6-tuple); if omitted or ``None`` the current time is used.
-    Filenames are deduplicated within the archive.
+    Filenames are deduplicated within the archive; pass the same ``used`` dict
+    to several calls to deduplicate across archives that belong together.
     """
     buf = _ChunkBuffer()
-    used: dict[str, int] = {}
+    if used is None:
+        used = {}
     with zipfile.ZipFile(
         buf, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True
     ) as zf:

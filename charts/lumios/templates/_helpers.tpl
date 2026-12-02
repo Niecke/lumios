@@ -122,6 +122,8 @@ they are not repeated here.
   value: {{ .Values.backend.jobRetentionDays | quote }}
 - name: NOTIFICATION_RETENTION_DAYS
   value: {{ .Values.backend.notificationRetentionDays | quote }}
+- name: GDPR_EXPORT_ARCHIVE_MAX_GIB
+  value: {{ .Values.backend.gdprExportArchiveMaxGib | quote }}
 - name: GUNICORN_WORKERS
   value: {{ .Values.backend.gunicornWorkers | quote }}
 - name: VIDEO_UPLOADS_ENABLED

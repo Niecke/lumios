@@ -45,6 +45,15 @@ VIDEO_JOB_TIMEOUT_SECONDS = int(os.getenv("VIDEO_JOB_TIMEOUT_SECONDS", "600"))
 # Finished jobs (and their events) older than this are deleted by the daily clean_old_jobs task
 WORKER_JOB_RETENTION_DAYS = int(os.getenv("WORKER_JOB_RETENTION_DAYS", "30"))
 
+# GDPR exports are split into ZIP files of at most about this size (the
+# split happens between two files, so one archive can exceed it by one
+# photo or video). Each ZIP is one multipart upload of 8 MiB parts, which S3
+# limits to 10,000 parts (78 GiB), hence the upper bound.
+GDPR_EXPORT_ARCHIVE_MAX_GIB = int(os.getenv("GDPR_EXPORT_ARCHIVE_MAX_GIB", "50"))
+if not 1 <= GDPR_EXPORT_ARCHIVE_MAX_GIB <= 70:
+    raise ValueError("GDPR_EXPORT_ARCHIVE_MAX_GIB must be between 1 and 70")
+GDPR_EXPORT_ARCHIVE_MAX_BYTES = GDPR_EXPORT_ARCHIVE_MAX_GIB * 1024**3
+
 # Seen notifications older than this (by seen_at) are deleted by `flask purge-notifications`
 NOTIFICATION_RETENTION_DAYS = int(os.getenv("NOTIFICATION_RETENTION_DAYS", "90"))
 

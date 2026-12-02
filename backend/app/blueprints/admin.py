@@ -573,11 +573,18 @@ def user_gdpr_export(user_id):
         flash(f'User ID "{user_id}" not found.', "error")
         return redirect(url_for("admin.users_view"))
 
-    status, s3_key = gdpr_export.enqueue_gdpr_export(user_id, current_user.id)
+    status, key_prefix = gdpr_export.enqueue_gdpr_export(user_id, current_user.id)
     if status == "queued":
         # The job writes the gdpr_export audit row, only after a successful
         # upload, so the audit log never shows an export that did not happen.
-        flash(f"GDPR export queued, it will be stored at: {s3_key}", "success")
+        # The number of parts is only known once the job ran.
+        flash(
+            "GDPR export queued, it will be stored at: "
+            f"{gdpr_export.part_key(key_prefix, 1)} (a larger export continues "
+            f"in {gdpr_export.part_key(key_prefix, 2)}, "
+            f"{gdpr_export.part_key(key_prefix, 3)}, …)",
+            "success",
+        )
     elif status == "already_queued":
         flash("A GDPR export for this user is already queued.", "warning")
     else:
