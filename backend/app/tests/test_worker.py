@@ -578,6 +578,20 @@ class TestWorkerDashboardSupport:
         db.session.expire_all()
         assert db.session.get(WorkerJobError, 7) is None
 
+    def test_failed_run_counts_a_job_failure(self, video, storage, probe):
+        from prometheus_client import REGISTRY
+
+        labels = {"queue": "video", "task": "process_video"}
+        before = REGISTRY.get_sample_value("lumios_job_failures_total", labels) or 0
+        job = type("J", (), {"id": 8, "attempts": 0})()
+        context = type("C", (), {"job": job})()
+        storage.iter_object_chunks.side_effect = OSError("down")
+
+        with pytest.raises(OSError):
+            worker.process_video_task.func(context, VIDEO_UUID)
+
+        assert REGISTRY.get_sample_value("lumios_job_failures_total", labels) == before + 1
+
     def test_process_video_reports_steps_and_clears_them(self, video, storage, probe):
         from services import videos as video_service
 
@@ -1078,3 +1092,33 @@ class TestApplyAgbAcceptanceTask:
         self._run()
         assert user.agb_version == "manual"
         assert row.applied_at == applied_at
+
+
+def test_get_flask_app_is_built_once_across_threads(monkeypatch):
+    """The metrics server thread and the main thread must not both build the app."""
+    monkeypatch.setattr(worker, "_flask_app", None)
+    calls = []
+    started = threading.Barrier(2)
+
+    def slow_create_app():
+        calls.append(1)
+        threading.Event().wait(0.1)
+        return object()
+
+    import main
+
+    monkeypatch.setattr(main, "create_app", slow_create_app)
+    results = []
+
+    def run():
+        started.wait()
+        results.append(worker.get_flask_app())
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(calls) == 1
+    assert results[0] is results[1]

@@ -59,6 +59,11 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+    # Prometheus /metrics (Gunicorn master, summed over all workers). No Ingress
+    # routes this port; it is for a ServiceMonitor only.
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -107,6 +112,8 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
           envFrom:
             - secretRef:
                 name: {{ include "lumios.fullname" . }}-backend

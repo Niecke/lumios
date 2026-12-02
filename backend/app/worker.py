@@ -19,6 +19,7 @@ import time
 
 from datetime import datetime, timedelta, timezone
 
+from services.metrics import init_job_failure_series, record_job_failure
 from services.schema import schema_status
 from services.worker_probe import ProbeState, start_probe_server  # noqa: F401  (entrypoint.py uses worker.start_probe_server)
 from procrastinate import App, PsycopgConnector, RetryStrategy
@@ -92,15 +93,19 @@ HEARTBEAT_INTERVAL_SECONDS = 10
 HEARTBEAT_PRUNE_SECONDS = 24 * 3600
 
 _flask_app = None
+# The metrics server thread (QueueCollector) and the main thread may both ask for the app
+_flask_app_lock = threading.Lock()
 
 
 def get_flask_app():
     """The Flask app jobs run in (database session, config); built once per process."""
     global _flask_app
     if _flask_app is None:
-        from main import create_app
+        with _flask_app_lock:
+            if _flask_app is None:
+                from main import create_app
 
-        _flask_app = create_app()
+                _flask_app = create_app()
     return _flask_app
 
 
@@ -256,6 +261,7 @@ def process_video_task(context, video_uuid: str) -> None:
             record_job_error(
                 context.job.id, QUEUE_VIDEO, "process_video", summarize_error(exc)
             )
+            record_job_failure(QUEUE_VIDEO, "process_video")
             if context.job.attempts >= VIDEO_MAX_RUNS - 1:
                 video = db.session.execute(
                     select(Video).where(Video.uuid == video_uuid)
@@ -293,6 +299,7 @@ def generate_library_cover_task(context, library_id: int) -> None:
             record_job_error(
                 context.job.id, QUEUE_PHOTO, "generate_library_cover", summarize_error(exc)
             )
+            record_job_failure(QUEUE_PHOTO, "generate_library_cover")
             logger.error(
                 "Cover job for library %s failed in run %d: %s",
                 library_id,
@@ -317,6 +324,7 @@ def _run_mail_job(context, task_name: str, fn, **kwargs) -> None:
             record_job_error(
                 context.job.id, QUEUE_DEFAULT, task_name, summarize_error(exc)
             )
+            record_job_failure(QUEUE_DEFAULT, task_name)
             logger.error(
                 "Mail job %s (%s) failed in run %d: %s",
                 context.job.id,
@@ -329,7 +337,22 @@ def _run_mail_job(context, task_name: str, fn, **kwargs) -> None:
             db.session.remove()
 
 
+# Tasks whose raised runs count in lumios_job_failures_total, per queue; the mail
+# tasks are added by _mail_task. init_failure_metrics() creates their series at 0.
+FAILURE_COUNTED_TASKS: dict[str, list[str]] = {
+    QUEUE_DEFAULT: [],
+    QUEUE_VIDEO: ["process_video"],
+    QUEUE_PHOTO: ["generate_library_cover"],
+}
+
+
+def init_failure_metrics(queue: str) -> None:
+    """Create this pod's lumios_job_failures_total series at 0 (called by entrypoint.py)."""
+    init_job_failure_series(queue, FAILURE_COUNTED_TASKS.get(queue, ()))
+
+
 def _mail_task(name: str):
+    FAILURE_COUNTED_TASKS[QUEUE_DEFAULT].append(name)
     return worker_app.task(
         queue=QUEUE_DEFAULT, name=name, retry=MAIL_RETRY, pass_context=True
     )

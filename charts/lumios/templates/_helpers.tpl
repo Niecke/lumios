@@ -94,6 +94,8 @@ they are not repeated here.
   value: {{ .Values.backup.photos.gcs.bucket | quote }}
 {{- end }}
 {{- end }}
+- name: METRICS_PORT
+  value: {{ .Values.metrics.port | quote }}
 - name: MAIL_SENDER_EMAIL
   value: {{ .Values.backend.mail.senderEmail | quote }}
 - name: MAIL_SENDER_NAME
