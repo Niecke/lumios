@@ -1,5 +1,5 @@
 {{- /*
-Background workers, one Deployment per enabled pipeline (default, video, photo).
+Background workers, one Deployment per enabled pipeline (default, video, photo, export).
 Same image and credentials Secret as the backend, a different command. Jobs live
 in PostgreSQL, so a worker restart loses nothing: a job it was running is picked
 up again by the recovery task of the default worker (backend/app/worker.py).

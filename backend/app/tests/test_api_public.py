@@ -321,6 +321,11 @@ class TestGetPublicLibraryPagination:
             client.get(f"{BASE}/libraries/{public_library.uuid}?page=2&page_size=3")
         assert mock_record.call_count == 1
 
+    def test_upload_poll_records_no_view(self, client, public_library):
+        with patch("blueprints.api.public._record_library_view") as mock_record:
+            assert client.get(f"{BASE}/libraries/{public_library.uuid}?poll=1").status_code == 200
+        mock_record.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # POST /api/v1/public/libraries/<uuid>/images  — public upload

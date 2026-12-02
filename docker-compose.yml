@@ -167,6 +167,19 @@ services:
       - ./backend/app:/app:Z
     restart: unless-stopped
 
+  worker-export:
+    build: backend/.
+    container_name: lumios-worker-export
+    env_file: .env
+    command: ["worker", "--queue", "export", "--concurrency", "1"]
+    environment:
+      RUN_MIGRATIONS: "false"
+    depends_on:
+      - backend
+    volumes:
+      - ./backend/app:/app:Z
+    restart: unless-stopped
+
   frontend:
     build:
       context: frontend/.

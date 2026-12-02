@@ -159,7 +159,7 @@ jobs:
             [ "$(probe backend startupProbe.httpGet.path)" = /health ]
             [ "$(probe backend livenessProbe.tcpSocket.port)" = http ]
             # Workers: HTTP probes only (no exec), liveness never looks at the schema.
-            for w in worker-default worker-video worker-photo; do
+            for w in worker-default worker-video worker-photo worker-export; do
               [ "$(probe $w readinessProbe.httpGet.path)" = /ready ]
               [ "$(probe $w startupProbe.httpGet.path)" = /live ]
               [ "$(probe $w livenessProbe.httpGet.path)" = /live ]

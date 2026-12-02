@@ -796,17 +796,26 @@ def mark_photo_failed(
 ) -> None:
     """Final outcome of a preview job that used up its runs (app context required).
 
-    Outside a watermark run the image becomes ``failed``. Within a run its old
-    preview still exists, so the image keeps its status and only the run counts
-    the failure. ``library_id`` (set on run jobs) counts it even when the image
-    row is gone; jobs queued without it look the library up from the image.
+    Outside a watermark run the image becomes ``failed``, but only while it is
+    still ``processing``: the job may have committed ``ready`` before its worker
+    died or a later step raised, and such a photo keeps its derivatives. Within
+    a run its old preview still exists, so the image keeps its status and only
+    the run counts the failure. ``library_id`` (set on run jobs) counts it even
+    when the image row is gone; jobs queued without it look the library up from
+    the image.
     """
-    image = db.session.get(Image, image_id)
     if run_id is None:
-        if image is not None:
-            image.processing_status = ImageProcessingStatus.failed
-            db.session.commit()
+        db.session.execute(
+            update(Image)
+            .where(
+                Image.id == image_id,
+                Image.processing_status == ImageProcessingStatus.processing,
+            )
+            .values(processing_status=ImageProcessingStatus.failed)
+        )
+        db.session.commit()
         return
+    image = db.session.get(Image, image_id)
     if library_id is None:
         if image is None:
             return

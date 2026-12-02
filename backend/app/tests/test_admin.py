@@ -1413,7 +1413,7 @@ class TestAdminWorkers:
         response = client.get("/admin/workers")
         assert response.status_code == 200
         html = html_text(response)
-        for queue in ("default", "video", "photo"):
+        for queue in ("default", "video", "photo", "export"):
             assert f'id="pipeline-{queue}"' in html
         assert "No job is running." in html
         assert "No failed jobs." in html
@@ -1802,6 +1802,7 @@ class TestAdminWorkers:
         _beat("default", 1)
         _beat("video", 1)
         _beat("photo", 1)
+        _beat("export", 1)
         login_admin(client, admin_user)
 
         html = html_text(client.get("/"))
@@ -1836,6 +1837,7 @@ class TestAdminWorkers:
         _beat("default", 1)
         _beat("video", 1)
         _beat("photo", 1)
+        _beat("export", 1)
 
         status = get_workers_status()
 
@@ -1854,6 +1856,18 @@ class TestAdminWorkers:
         assert status["pipelines"]["photo"]["alive"] == 0
         assert status["verdict"] == "error"
         assert status["summary"] == "No worker is alive for photo"
+
+    def test_verdict_requires_pod_for_idle_export_queue(self, app):
+        from services.workers import get_workers_status
+
+        _beat("default", 1)
+        _beat("video", 1)
+        _beat("photo", 1)
+
+        status = get_workers_status()
+
+        assert status["verdict"] == "error"
+        assert status["summary"] == "No worker is alive for export"
 
     def test_verdict_requires_pod_for_photo_queue_with_work(self, app):
         from services.workers import get_workers_status

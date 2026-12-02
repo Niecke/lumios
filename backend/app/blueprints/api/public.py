@@ -232,21 +232,24 @@ def get_public_library(library_uuid: str):
         max(1, request.args.get("page_size", PUBLIC_PAGE_SIZE_DEFAULT, type=int)),
     )
 
-    if page == 1:
+    # The gallery's post-upload poll (?poll=1) reloads page 1 every few seconds:
+    # it is not a new visit, so it records no view.
+    count_view = page == 1 and request.args.get("poll") != "1"
+    if count_view:
         _record_library_view(library)
 
     cache_key = f"public:library:{library_uuid}:p{page}:s{page_size}"
     cached = cache_get(cache_key)
     if cached is not None:
         db.session.commit()
-        if page == 1:
+        if count_view:
             record_share_link_view()
         return jsonify(cached)
 
     media_dicts, total = _public_media_page(library, page, page_size)
 
     db.session.commit()
-    if page == 1:
+    if count_view:
         record_share_link_view()
 
     result = {

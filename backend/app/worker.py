@@ -8,7 +8,9 @@ worker --queue <name>), so heavy work cannot starve light work:
     video    ffmpeg probing and thumbnail extraction, one job at a time
     photo    image jobs: thumbnail + watermarked preview of each uploaded photo
              (process_photo), watermark runs over a library
-             (apply_library_watermark), library covers and GDPR exports
+             (apply_library_watermark) and library covers
+    export   GDPR exports: hours of streaming, small memory, so a long export
+             never holds back the photo jobs
 """
 
 import asyncio
@@ -42,7 +44,8 @@ logger = logging.getLogger(__name__)
 QUEUE_DEFAULT = "default"
 QUEUE_VIDEO = "video"
 QUEUE_PHOTO = "photo"
-QUEUES = (QUEUE_DEFAULT, QUEUE_VIDEO, QUEUE_PHOTO)
+QUEUE_EXPORT = "export"
+QUEUES = (QUEUE_DEFAULT, QUEUE_VIDEO, QUEUE_PHOTO, QUEUE_EXPORT)
 
 # Total runs of a video job, the first one included
 VIDEO_MAX_RUNS = 3
@@ -444,7 +447,7 @@ def generate_library_cover_task(context, library_id: int) -> None:
 
 
 @worker_app.task(
-    queue=QUEUE_PHOTO,
+    queue=QUEUE_EXPORT,
     name="gdpr_export",
     retry=GDPR_EXPORT_RETRY,
     pass_context=True,
@@ -465,7 +468,7 @@ def gdpr_export_task(context, user_id: int, admin_id: int, key_prefix: str) -> N
         except Exception as exc:
             db.session.rollback()
             record_job_error(
-                context.job.id, QUEUE_PHOTO, "gdpr_export", summarize_error(exc)
+                context.job.id, QUEUE_EXPORT, "gdpr_export", summarize_error(exc)
             )
             logger.error(
                 "GDPR export job for user %s failed in run %d: %s",
@@ -510,6 +513,7 @@ FAILURE_COUNTED_TASKS: dict[str, list[str]] = {
     QUEUE_DEFAULT: [],
     QUEUE_VIDEO: ["process_video"],
     QUEUE_PHOTO: ["process_photo", "apply_library_watermark", "generate_library_cover"],
+    QUEUE_EXPORT: [],
 }
 
 

@@ -22,7 +22,7 @@ HEARTBEAT_ALIVE_SECONDS = 30
 QUEUE_STALE_SECONDS = 600
 
 # Pipelines whose workers must run even when nothing is queued
-REQUIRED_QUEUES = ("default", "video", "photo")
+REQUIRED_QUEUES = ("default", "video", "photo", "export")
 
 # Finished jobs carry recipient addresses in their arguments: the list and the pruning job
 # must agree on the retention

@@ -219,9 +219,7 @@ workers:
     # a 50 MP camera JPEG ~520 MiB. One job at a time; raise concurrency only
     # together with the memory limit (limit >= concurrency x 930Mi + 175Mi + headroom).
     concurrency: 1
-    # Room for a short job (photo, library cover, small GDPR export) to finish
-    # on a rollout. A large GDPR export takes far longer: it is killed and
-    # retried from part01; such stall retries have their own, higher run limit.
+    # Room for a photo or library cover job to finish on a rollout.
     terminationGracePeriodSeconds: 120
     priorityClassName: ""
     resources:
@@ -230,6 +228,25 @@ workers:
         memory: 1152Mi
       limits:
         memory: 1536Mi
+  export:
+    # GDPR exports (gdpr_export), on their own queue: one export can stream
+    # for hours, and on the photo worker it would hold back every upload.
+    # Memory is the worker baseline (~175 MiB) plus one 8 MiB upload part and
+    # the ZIP stream's small buffers, so the limit stays small.
+    enabled: true
+    replicas: 1
+    concurrency: 1
+    # Room for a small export to finish on a rollout. A large one takes far
+    # longer: it is killed and retried from part01; such stall retries have
+    # their own, higher run limit.
+    terminationGracePeriodSeconds: 120
+    priorityClassName: ""
+    resources:
+      requests:
+        cpu: 25m
+        memory: 256Mi
+      limits:
+        memory: 384Mi
 
 # ---------------------------------------------------------------------------
 # Ingress — Traefik, with cert-manager issuing one certificate per host.

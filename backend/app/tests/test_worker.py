@@ -266,7 +266,7 @@ class TestPipelineIsolation:
         assert _jobs()[0]["status"] == "succeeded"
 
     def test_known_queues(self):
-        assert worker.QUEUES == ("default", "video", "photo")
+        assert worker.QUEUES == ("default", "video", "photo", "export")
 
 
 class TestWaitForSchema:
@@ -1054,7 +1054,7 @@ def export_user(app):
 
 
 class TestGdprExportJob:
-    def test_enqueue_defers_one_job_on_photo_queue(self, export_user):
+    def test_enqueue_defers_one_job_on_export_queue(self, export_user):
         from services.gdpr_export import enqueue_gdpr_export
 
         status, key = enqueue_gdpr_export(export_user.id, 42)
@@ -1062,10 +1062,21 @@ class TestGdprExportJob:
         assert enqueue_gdpr_export(export_user.id, 42) == ("already_queued", None)
 
         (job,) = _gdpr_jobs()
-        assert job["queue_name"] == "photo"
+        assert job["queue_name"] == "export"
         assert job["status"] == "todo"
         assert job["lock"] == job["queueing_lock"] == f"gdpr-export-{export_user.id}"
         assert job["args"] == {"user_id": export_user.id, "admin_id": 42, "key_prefix": key}
+
+    def test_photo_worker_leaves_the_export_alone(self, export_user):
+        from services.gdpr_export import enqueue_gdpr_export
+
+        enqueue_gdpr_export(export_user.id, 42)
+        with patch("services.gdpr_export.run_gdpr_export") as run:
+            _run_worker("photo")
+
+        run.assert_not_called()
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "todo"
 
     def test_job_runs_and_succeeds_without_error_row(self, export_user):
         from models import WorkerJobError
@@ -1073,7 +1084,7 @@ class TestGdprExportJob:
 
         _, key = enqueue_gdpr_export(export_user.id, 42)
         with patch("services.gdpr_export.run_gdpr_export") as run:
-            _run_worker("photo")
+            _run_worker("export")
 
         run.assert_called_once_with(export_user.id, 42, key)
         (job,) = _gdpr_jobs()
@@ -1088,17 +1099,17 @@ class TestGdprExportJob:
         with patch(
             "services.gdpr_export.run_gdpr_export", side_effect=OSError("upload broke")
         ) as run:
-            _run_worker("photo")
+            _run_worker("export")
             (job,) = _gdpr_jobs()
             assert job["status"] == "todo"
             assert job["attempts"] == 1
             row = db.session.get(WorkerJobError, job["id"])
-            assert row.queue_name == "photo" and row.task_name == "gdpr_export"
+            assert row.queue_name == "export" and row.task_name == "gdpr_export"
             assert row.error_message == "OSError: upload broke"
 
             for _ in range(worker.GDPR_EXPORT_MAX_RUNS - 1):
                 _make_due()
-                _run_worker("photo")
+                _run_worker("export")
 
         (job,) = _gdpr_jobs()
         assert job["status"] == "failed"
@@ -1115,7 +1126,7 @@ class TestGdprExportJob:
         db.session.delete(export_user)
         db.session.commit()
         with patch("services.gdpr_export.storage") as st:
-            _run_worker("photo")
+            _run_worker("export")
 
         st.upload_stream.assert_not_called()
         (job,) = _gdpr_jobs()

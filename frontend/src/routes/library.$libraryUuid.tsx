@@ -1206,10 +1206,18 @@ function AuthenticatedLibraryView({ libraryUuid, user }: { libraryUuid: string; 
 
 // ── Public view (read-only gallery) ──────────────────────────────────────────
 
+/** Identity of a gallery item (a photo and a video never share a key). */
+function mediaKey(item: { media_type: string; uuid: string }): string {
+  return `${item.media_type}:${item.uuid}`;
+}
+
 function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const [viewImageIndex, setViewImageIndex] = useState<number | null>(null);
+  // The open lightbox item, by identity: photos that become ready during the
+  // post-upload poll are inserted at the top, which would shift an index.
+  const [viewKey, setViewKey] = useState<string | null>(null);
+  const lastViewIndex = useRef(0);
   const [showLikedOnly, setShowLikedOnly] = useState(false);
   const [finishError, setFinishError] = useState<DisplayError | null>(null);
   const [likeError, setLikeError] = useState<DisplayError | null>(null);
@@ -1218,6 +1226,11 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
   // Photos this visitor uploaded that the worker has not finished yet: the public
   // list only holds ready photos, so the gallery polls until they appear.
   const [pendingUploads, setPendingUploads] = useState<PendingUploads | null>(null);
+  // Read by the query function: while photos are awaited, a refetch is the poll.
+  const pendingUploadsRef = useRef<PendingUploads | null>(null);
+  useEffect(() => {
+    pendingUploadsRef.current = pendingUploads;
+  }, [pendingUploads]);
 
   const {
     data,
@@ -1228,7 +1241,11 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     isFetchingNextPage,
   } = useInfiniteQuery({
     queryKey: ["public-library", libraryUuid],
-    queryFn: ({ pageParam = 1 }) => publicApi.getLibrary(libraryUuid, pageParam as number),
+    queryFn: ({ pageParam = 1 }) => {
+      const pending = pendingUploadsRef.current;
+      const poll = pending !== null && Date.now() < pending.until;
+      return publicApi.getLibrary(libraryUuid, pageParam as number, undefined, poll);
+    },
     initialPageParam: 1,
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.page + 1 : undefined),
     refetchInterval: (query) => pendingUploadPollInterval(pendingUploads, query.state.data?.pages),
@@ -1251,12 +1268,34 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     [allImages, showLikedOnly]
   );
 
-  // Clamp lightbox index when visible images shrink (e.g. un-liking in "liked only" mode)
+  const foundViewIndex =
+    viewKey === null ? -1 : visibleImages.findIndex((img) => mediaKey(img) === viewKey);
+  // When the open item leaves the list (e.g. un-liking in "liked only" mode), show
+  // the item now at its last position, clamped to the end.
+  const viewImageIndex =
+    viewKey === null || visibleImages.length === 0
+      ? null
+      : foundViewIndex >= 0
+        ? foundViewIndex
+        : Math.min(lastViewIndex.current, visibleImages.length - 1);
+
   useEffect(() => {
-    if (viewImageIndex !== null && viewImageIndex >= visibleImages.length) {
-      setViewImageIndex(visibleImages.length > 0 ? visibleImages.length - 1 : null);
+    if (viewKey === null) return;
+    if (foundViewIndex >= 0) {
+      lastViewIndex.current = foundViewIndex;
+      return;
     }
-  }, [viewImageIndex, visibleImages.length]);
+    setViewKey(viewImageIndex === null ? null : mediaKey(visibleImages[viewImageIndex]));
+  }, [viewKey, foundViewIndex, viewImageIndex, visibleImages]);
+
+  const setViewImageIndex = useCallback(
+    (index: number | null) => {
+      const item = index === null ? undefined : visibleImages[index];
+      if (index !== null) lastViewIndex.current = index;
+      setViewKey(item ? mediaKey(item) : null);
+    },
+    [visibleImages]
+  );
 
   // Items with a PATCH in flight: a second click waits for the first to settle,
   // so two opposite requests can never land on the server in the wrong order.

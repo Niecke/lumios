@@ -255,6 +255,12 @@ class TestMarkPhotoFailed:
         mark_photo_failed(img.id)
         assert _status(img.id) == ImageProcessingStatus.failed
 
+    def test_outside_a_run_a_ready_image_stays_ready(self, library):
+        # The job committed ready, then its worker died before the job was done
+        img = _add_image(library, status=ImageProcessingStatus.ready)
+        mark_photo_failed(img.id)
+        assert _status(img.id) == ImageProcessingStatus.ready
+
     def test_in_a_run_the_image_stays_ready_and_the_run_counts_it(self, library):
         img = _add_image(library, status=ImageProcessingStatus.ready)
         state = start_library_watermark_run(library)
