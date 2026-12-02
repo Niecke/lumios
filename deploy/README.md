@@ -668,7 +668,7 @@ a check of the `alembic_version` and row counts. Repeat it from time to time.
    ```bash
    kubectl -n lumios exec lumios-postgres-0 -- psql -U lumios -d lumios \
      -c 'SELECT version_num FROM alembic_version' \
-     -c 'SELECT count(*) FROM users' -c 'SELECT count(*) FROM libraries'
+     -c 'SELECT count(*) FROM "user"' -c 'SELECT count(*) FROM library'
    ```
 
 5. Scale the backend and workers back up (Flux does it on its next reconcile, or
@@ -722,10 +722,11 @@ HelmRelease name (`lumios`).
    uninstalls the release (the app is down from here on: the Ingress and
    Service go with it, so requests get 404 or 503 until step 4 recreates
    them); the claim is not owned by Helm (it comes from the `data`
-   volumeClaimTemplate), so delete it too and check with `kubectl -n <ns> get pvc`. `<ks>` is the Kustomization
-   that owns the HelmRelease: `lumios-staging-talos` or `lumios-prod-talos`
-   (namespace `lumios`). Suspend it first, otherwise it recreates the
-   HelmRelease at once:
+   volumeClaimTemplate), so delete it too and check with
+   `kubectl -n <ns> get pvc`. `<ks>` is the Kustomization that owns the
+   HelmRelease: `lumios-staging-talos` or `lumios-prod-talos` (namespace
+   `lumios`). Suspend it first, otherwise it recreates the HelmRelease at
+   once:
 
    ```bash
    flux suspend ks <ks> -n lumios
@@ -736,10 +737,14 @@ HelmRelease name (`lumios`).
 
 4. Roll out the new image, then recreate the HelmRelease. Keep the
    Kustomization suspended until Flux has fetched the new revision: resumed
-   earlier, it installs the old revision with the old image pin. Both clusters
-   read the GitRepository `lumios` (namespace `lumios`, polled every minute);
-   production also takes its chart from the OCIRepository `lumios-chart`,
-   whose tag the release's Deploy commit updates. In this order:
+   earlier, it installs the old revision with the old image pin. Both
+   Kustomizations (staging and production) read the GitRepository `lumios`
+   (namespace `lumios`, polled every minute; the source-controller keeps
+   polling it while a Kustomization is suspended). Production also takes its
+   chart from the OCIRepository `lumios-chart`, whose tag the release's
+   Deploy commit updates. That object is applied by `lumios-prod-talos`
+   itself, so while it is suspended the new tag never reaches the cluster:
+   apply it by hand from the Deploy commit. In this order:
 
    1. Leave `<ks>` suspended.
    2. Staging: merge the change to `main`. Production: merge the release PR.
@@ -751,8 +756,11 @@ HelmRelease name (`lumios`).
 
       ```bash
       flux reconcile source git lumios -n lumios
-      flux get sources git -A    # revision must be main@sha1:<Deploy commit>
-      # production only:
+      flux get sources git -A    # revision: the Deploy commit or a later one on main
+      # production only: the suspended lumios-prod-talos owns the
+      # OCIRepository, so apply its new tag from the Deploy commit by hand
+      git fetch origin main
+      git show <Deploy commit>:deploy/flux/prod/ocirepository.yaml | kubectl apply -f -
       flux reconcile source oci lumios-chart -n lumios
       flux get sources oci -A    # revision must be the released tag
       ```
