@@ -173,6 +173,18 @@ class Library(db.Model):
     cover_key = db.Column(db.String(512), nullable=True)
     watermark_scale = db.Column(db.Float, nullable=True)
     watermark_position = db.Column(db.String(32), nullable=True)
+    # Progress of the last "apply watermark" run (one process_photo job per image)
+    watermark_run_id = db.Column(db.String(36), nullable=True)
+    watermark_run_total = db.Column(
+        db.Integer(), nullable=False, default=0, server_default="0"
+    )
+    watermark_run_done = db.Column(
+        db.Integer(), nullable=False, default=0, server_default="0"
+    )
+    watermark_run_failed = db.Column(
+        db.Integer(), nullable=False, default=0, server_default="0"
+    )
+    watermark_run_started_at = db.Column(db.DateTime, nullable=True)
 
     photographer = db.relationship(
         "User", backref=db.backref("libraries", lazy="dynamic")
@@ -193,7 +205,32 @@ class Library(db.Model):
             "watermark_gcs_key": self.watermark_gcs_key,
             "watermark_scale": self.watermark_scale,
             "watermark_position": self.watermark_position,
+            "watermark_run": self.watermark_run_state(),
         }
+
+    def watermark_run_state(self) -> dict | None:
+        """Progress of the last watermark run, or None before the first one.
+
+        done + failed is clamped to total: a job retried after it had already
+        counted (dead worker) must not push the run past 100 %.
+        """
+        if self.watermark_run_id is None:
+            return None
+        total = self.watermark_run_total or 0
+        done = min(self.watermark_run_done or 0, total)
+        failed = min(self.watermark_run_failed or 0, total - done)
+        return {
+            "total": total,
+            "done": done,
+            "failed": failed,
+            "active": done + failed < total,
+        }
+
+
+class ImageProcessingStatus(enum.Enum):
+    processing = "processing"
+    ready = "ready"
+    failed = "failed"
 
 
 class Image(db.Model):
@@ -234,6 +271,14 @@ class Image(db.Model):
     is_external = db.Column(
         db.Boolean, nullable=False, default=False, server_default=db.false()
     )
+    # The upload path sets processing explicitly; rows created otherwise (and all
+    # rows that existed before the photo worker) have their previews already.
+    processing_status = db.Column(
+        db.Enum(ImageProcessingStatus, name="imageprocessingstatus"),
+        nullable=False,
+        default=ImageProcessingStatus.ready,
+        server_default=ImageProcessingStatus.ready.value,
+    )
 
     library = db.relationship("Library", backref=db.backref("images", lazy="dynamic"))
 
@@ -266,7 +311,7 @@ class Image(db.Model):
             "width": self.width,
             "height": self.height,
             "media_type": "photo",
-            "processing_status": "ready",
+            "processing_status": self.processing_status.value,
             "customer_state": self.customer_state.value,
             "is_external": self.is_external,
             "created_at": self.created_at.isoformat(),
