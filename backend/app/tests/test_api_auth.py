@@ -12,7 +12,7 @@ from unittest.mock import patch, MagicMock
 from datetime import datetime, timezone, timedelta
 import jwt as pyjwt
 
-from models import db, User, Role, SubscriptionType
+from models import db, User, Role, SubscriptionType, AuditLog, AuditLogType
 from sqlalchemy import select
 from services.token import create_token, decode_token
 
@@ -311,6 +311,81 @@ class TestApiGoogleVerify:
             res = client.post(self.ENDPOINT, json={"credential": "valid.token.value"})
         assert res.status_code == 401
         assert "token" not in res.get_json()
+
+
+# ---------------------------------------------------------------------------
+# POST /api/v1/auth/google/callback (GIS redirect flow, g_csrf_token check)
+# ---------------------------------------------------------------------------
+
+
+class TestApiGoogleCallback:
+    ENDPOINT = f"{BASE}/google/callback"
+    IDINFO = {"email": "googleuser@test.com", "sub": "google-sub-abc"}
+
+    def _post(self, client, cookie=None, form_token=None, idinfo=None):
+        """POST the callback with JWKS mocked; return (response, jwks mock)."""
+        if cookie is not None:
+            client.set_cookie("g_csrf_token", cookie)
+        data = {"credential": "valid.token.value"}
+        if form_token is not None:
+            data["g_csrf_token"] = form_token
+        with (
+            patch("blueprints.api.auth.GOOGLE_FRONTEND_CLIENT_ID", "fake-client-id"),
+            patch(
+                "blueprints.api.auth._google_jwks.get_signing_key_from_jwt",
+                return_value=MagicMock(),
+            ) as jwks,
+            patch("jwt.decode", return_value=idinfo or self.IDINFO),
+        ):
+            res = client.post(self.ENDPOINT, data=data)
+        return res, jwks
+
+    def _assert_rejected(self, res, jwks):
+        assert res.status_code == 302
+        location = res.headers["Location"]
+        assert "error=Invalid+sign-in+request" in location
+        assert "code=" not in location
+        jwks.assert_not_called()
+        audit = db.session.execute(
+            select(AuditLog).where(AuditLog.audit_type == AuditLogType.login_frontend)
+        ).first()
+        assert audit is None
+
+    def test_returns_501_when_not_configured(self, client):
+        client.set_cookie("g_csrf_token", "abc")
+        with patch("blueprints.api.auth.GOOGLE_FRONTEND_CLIENT_ID", None):
+            res = client.post(
+                self.ENDPOINT, data={"credential": "x", "g_csrf_token": "abc"}
+            )
+        assert res.status_code == 501
+
+    def test_missing_cookie_is_rejected(self, client, google_user):
+        res, jwks = self._post(client, cookie=None, form_token="abc")
+        self._assert_rejected(res, jwks)
+
+    def test_missing_form_field_is_rejected(self, client, google_user):
+        res, jwks = self._post(client, cookie="abc", form_token=None)
+        self._assert_rejected(res, jwks)
+
+    def test_empty_values_are_rejected(self, client, google_user):
+        res, jwks = self._post(client, cookie="", form_token="")
+        self._assert_rejected(res, jwks)
+
+    def test_mismatch_is_rejected(self, client, google_user):
+        res, jwks = self._post(client, cookie="abc", form_token="xyz")
+        self._assert_rejected(res, jwks)
+
+    def test_matching_pair_logs_in(self, client, google_user):
+        res, jwks = self._post(client, cookie="abc", form_token="abc")
+        assert res.status_code == 302
+        location = res.headers["Location"]
+        assert "code=" in location
+        assert "error=" not in location
+        jwks.assert_called_once()
+        audit = db.session.execute(
+            select(AuditLog).where(AuditLog.audit_type == AuditLogType.login_frontend)
+        ).first()
+        assert audit is not None
 
 
 # ---------------------------------------------------------------------------
