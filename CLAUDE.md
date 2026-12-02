@@ -70,7 +70,7 @@ lumios/
 │   │   ├── static/
 │   │   ├── templates/
 │   │   ├── tests/
-│   │   ├── commands.py       # CLI commands: purge_deleted_accounts, purge_audit_logs, purge_notifications, apply_agb_acceptance, seed_test_data, create_admin_user, set_admin_password
+│   │   ├── commands.py       # CLI commands: check_storage, purge_deleted_accounts, purge_audit_logs, purge_notifications, apply_agb_acceptance, seed_test_data, create_admin_user, set_admin_password
 │   │   ├── config.py         # All env vars loaded here — fail-fast on missing
 │   │   ├── current_user.py   # Thread-local current user helper
 │   │   ├── log.py            # Structured JSON logging
@@ -83,7 +83,7 @@ lumios/
 │   │   ├── gunicorn_conf.py # Gunicorn hooks: /metrics server in the master, multiprocess cleanup
 │   │   └── gunicorn_logging.conf
 │   ├── Dockerfile            # Multi-stage: builder + python-slim runtime
-│   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
+│   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), checks the S3 bucket (`flask check-storage`, unless STORAGE_STARTUP_CHECK=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
 │   ├── pyproject.toml        # Dependencies (managed via uv)
 │   └── uv.lock               # Locked dependency versions
 ├── frontend/                 # React SPA (TanStack Router file-based routing)
@@ -156,6 +156,7 @@ python -m procrastinate --app=worker.worker_app shell         # inspect/retry jo
 flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 30 days (`ACCOUNT_RETENTION_DAYS` in config.py)
 flask purge-audit-logs                   # Purge audit logs older than 90 days
 flask purge-notifications                # Purge notifications seen more than NOTIFICATION_RETENTION_DAYS (90) days ago
+flask check-storage                      # HeadBucket on S3_BUCKET (10 s timeout; a 4xx other than 429 and config errors such as missing credentials fail at once, connection errors/timeouts, 5xx and 429 get 6 tries, 5 s apart); exit 1 naming bucket + endpoint. Run by the entrypoint before Gunicorn; never creates a bucket
 flask apply-agb-acceptance               # Apply AGB acceptance after effective date (manual run; the default worker does it daily at 03:00 UTC)
 flask create-admin-user --email <email>  # New admin with a random password, printed once (fails if the email exists)
 flask set-admin-password [--email admin] # Set/reset an existing admin's password: hidden prompt on a TTY, else one line of stdin; never an argument
@@ -207,7 +208,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `S3_ACCESS_KEY` | — | S3/HMAC access key |
 | `S3_SECRET_KEY` | — | S3/HMAC secret key |
 | `S3_BUCKET` | `lumios` | Bucket name |
-| `S3_REGION` | `auto` | S3 region name passed to boto3 |
+| `S3_REGION` | `auto` | S3 signing region passed to boto3 (Helm: `s3.region`; Hetzner: `nbg1`/`fsn1`/`hel1`) |
 | `VIDEO_UPLOADS_ENABLED` | `false` | Feature gate for the video upload routes |
 | `MAX_VIDEO_FILE_SIZE` | `209715200` | Max video size in bytes (200MB) |
 | `OTEL_EXPORTER_ENDPOINT` | — | OTLP endpoint (e.g. Jaeger); tracing is enabled when set |
@@ -255,6 +256,7 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `PASSWORD_HASHER_PARALLELISM` | `4` | Argon2id parallelism |
 | `RATELIMIT_ENABLED` | `true` | Rate limiter switch; only disabled in tests |
 | `GUNICORN_WORKERS` | `2*cpu+1` | Gunicorn worker count |
+| `STORAGE_STARTUP_CHECK` | `true` | Read by `entrypoint.py`: only `false`/`0`/`no` skips it, any other value runs `flask check-storage` before Gunicorn and exit 1 when the bucket is missing or unreachable. The app never creates a bucket. With `DEBUG=true` the check also sets the dev bucket CORS rule, so skipping it skips that too |
 | `SEED_TEST_DATA` | unset | `true` makes the entrypoint run `flask seed-test-data` (needs `DEBUG=true`) |
 | `SQLALCHEMY_TRACK_MODIFICATIONS` | `false` | Flask-SQLAlchemy modification tracking |
 | `SQLALCHEMY_ENGINE_OPTIONS_POOL_PRE_PING` | `true` | Engine option `pool_pre_ping` |

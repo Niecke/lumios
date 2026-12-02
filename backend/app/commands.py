@@ -6,6 +6,7 @@ Run via: flask <command-name>
 import secrets
 import string
 import sys
+import time
 
 import click
 import sentry_sdk
@@ -29,10 +30,20 @@ from models import (
     AuditLogType,
 )
 import services.storage as storage
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 from config import (
     ACCOUNT_RETENTION_DAYS,
     MIN_PASSWORD_LENGTH,
     NOTIFICATION_RETENTION_DAYS,
+    S3_BUCKET,
+    S3_ENDPOINT_URL,
 )
 from services.audit import write_audit_log
 
@@ -237,6 +248,88 @@ def apply_agb_acceptance() -> None:
         apply_agb_acceptance_now()
     except Exception as exc:
         raise SystemExit(1) from exc
+
+
+STORAGE_CHECK_ATTEMPTS = 6
+STORAGE_CHECK_RETRY_SECONDS = 5
+
+
+def _storage_error_reason(exc: Exception) -> str:
+    """The botocore error code or class name; never the message, which may
+    carry request details."""
+    if isinstance(exc, ClientError):
+        code = exc.response.get("Error", {}).get("Code")
+        if code:
+            return str(code)
+    return type(exc).__name__
+
+
+_RETRYABLE_STORAGE_CODES = {
+    "SlowDown",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequests",
+    "RequestTimeout",
+}
+_RETRYABLE_STORAGE_EXCEPTIONS = (
+    EndpointConnectionError,
+    ConnectTimeoutError,
+    ReadTimeoutError,
+    ConnectionClosedError,
+)
+
+
+def _storage_error_is_retryable(exc: Exception) -> bool:
+    """Connection errors, 5xx and throttling may pass; a 4xx (missing bucket,
+    wrong key, wrong region) will not, so retrying it only delays the exit.
+    Other botocore errors (missing credentials, invalid bucket name) are
+    configuration errors and are not retried either."""
+    if not isinstance(exc, ClientError):
+        return isinstance(exc, _RETRYABLE_STORAGE_EXCEPTIONS)
+    code = str(exc.response.get("Error", {}).get("Code", ""))
+    if code in _RETRYABLE_STORAGE_CODES:
+        return True
+    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if status is None and code.isdigit():
+        status = int(code)
+    return status is None or status == 429 or status >= 500
+
+
+@click.command("check-storage")
+@with_appcontext
+def check_storage() -> None:
+    """Check that the configured S3 bucket exists and is reachable.
+
+    Run by entrypoint.py before Gunicorn starts. Retries connection errors,
+    5xx and throttling briefly so a slow object store does not fail a rollout,
+    then exits 1; a 4xx answer exits 1 at once. Never creates a bucket.
+    """
+    reason = ""
+    for attempt in range(1, STORAGE_CHECK_ATTEMPTS + 1):
+        try:
+            storage.check_bucket()
+        except (ClientError, BotoCoreError) as exc:
+            reason = _storage_error_reason(exc)
+            if not _storage_error_is_retryable(exc):
+                break
+            if attempt < STORAGE_CHECK_ATTEMPTS:
+                click.echo(
+                    f"Object storage not ready ({reason}, attempt {attempt}/"
+                    f"{STORAGE_CHECK_ATTEMPTS}) - retrying in {STORAGE_CHECK_RETRY_SECONDS}s",
+                    err=True,
+                )
+                time.sleep(STORAGE_CHECK_RETRY_SECONDS)
+            continue
+        click.echo(f"Object storage OK: bucket '{S3_BUCKET}' at endpoint '{S3_ENDPOINT_URL}'")
+        return
+
+    message = (
+        f"Object storage check failed: bucket '{S3_BUCKET}' at endpoint "
+        f"'{S3_ENDPOINT_URL}' is missing or not reachable ({reason})"
+    )
+    current_app.logger.error(message)
+    click.echo(message, err=True)
+    raise SystemExit(1)
 
 
 def _get_or_create_role(name: str, description: str) -> Role:

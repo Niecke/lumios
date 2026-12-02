@@ -126,6 +126,7 @@ S3_PUBLIC_ENDPOINT_URL = os.getenv("S3_PUBLIC_ENDPOINT_URL", S3_ENDPOINT_URL)
 S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "").strip()
 S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "").strip()
 S3_BUCKET = os.getenv("S3_BUCKET", "lumios")
+S3_REGION = os.getenv("S3_REGION", "auto")
 
 # Off-site backups (GCS over its S3-compatible XML API), listed read-only for the
 # admin System page. Use read-only HMAC keys; empty bucket or keys = not configured.

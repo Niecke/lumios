@@ -53,6 +53,8 @@ spec:
     # also delete them.
     s3:
       bucket: lumios-staging
+      # The bucket lumios-staging is in nbg1; requests must be signed for it.
+      region: nbg1
     cleanup:
       enabled: false
     # Disposable data: nothing of it goes to the backup buckets.

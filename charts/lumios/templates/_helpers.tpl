@@ -82,6 +82,8 @@ they are not repeated here.
   value: {{ default .Values.s3.endpointUrl .Values.s3.publicEndpointUrl | quote }}
 - name: S3_BUCKET
   value: {{ .Values.s3.bucket | quote }}
+- name: S3_REGION
+  value: {{ .Values.s3.region | default "auto" | quote }}
 {{- if .Values.backup.enabled }}
 - name: BACKUP_GCS_ENDPOINT
   value: {{ .Values.backup.gcs.endpoint | quote }}
