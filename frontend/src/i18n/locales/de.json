@@ -277,7 +277,7 @@
     "noFile": "Keine Datei ausgewählt",
     "fileTypeMismatch": "Der Dateiinhalt passt nicht zum angegebenen Dateityp",
     "fileTooLarge": "Die Datei ist zu groß (max. {{max}} MB)",
-    "fileSizeMismatch": "Die hochgeladene Datei entspricht nicht der angegebenen Größe",
+    "fileSizeMismatch": "Dateigröße stimmt nicht mit der Angabe überein",
     "ticketSubmitFailed": "Das Ticket konnte nicht gesendet werden. Bitte versuchen Sie es später erneut.",
     "feedbackSubmitFailed": "Das Feedback konnte nicht gesendet werden. Bitte versuchen Sie es später erneut.",
     "videoTimeout": "Zeitüberschreitung bei der Videoverarbeitung",

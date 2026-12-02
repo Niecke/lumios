@@ -1747,7 +1747,10 @@ body {
 .upload-item__error {
   font-size: 0.78rem;
   color: var(--clr-error);
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 65%;
+  overflow-wrap: anywhere;
 }
 
 /* ── Upload widget ─────────────────────────────────────── */
