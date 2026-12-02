@@ -288,11 +288,15 @@ def process_video_task(context, video_uuid: str) -> None:
     retry=PHOTO_RETRY,
     pass_context=True,
 )
-def process_photo_task(context, image_id: int, run_id: str | None = None) -> None:
+def process_photo_task(
+    context, image_id: int, run_id: str | None = None, library_id: int | None = None
+) -> None:
     """Build the thumbnail and the watermarked preview of an uploaded photo.
 
     ``run_id`` is set when the job belongs to a watermark run; the run counts
-    the job once, at its final outcome. Errors propagate so Procrastinate
+    the job once, at its final outcome. ``library_id`` comes with the run jobs,
+    so the count does not depend on the image row (None in jobs queued before
+    it existed: then the library is looked up from the image). Errors propagate so Procrastinate
     retries with backoff; after the last run the job stays ``failed`` and the
     image is marked failed (outside a run, see services.images.mark_photo_failed).
     """
@@ -304,11 +308,14 @@ def process_photo_task(context, image_id: int, run_id: str | None = None) -> Non
             process_photo(image_id, run_id=run_id)
             clear_job_error(context.job.id)
             if run_id is not None:
-                from models import Image
+                run_library_id = library_id
+                if run_library_id is None:
+                    from models import Image
 
-                image = db.session.get(Image, image_id)
-                if image is not None:
-                    record_watermark_run_result(image.library_id, run_id, ok=True)
+                    image = db.session.get(Image, image_id)
+                    run_library_id = image.library_id if image is not None else None
+                if run_library_id is not None:
+                    record_watermark_run_result(run_library_id, run_id, ok=True)
         except Exception as exc:
             db.session.rollback()
             record_job_error(
@@ -316,7 +323,7 @@ def process_photo_task(context, image_id: int, run_id: str | None = None) -> Non
             )
             if context.job.attempts >= PHOTO_MAX_RUNS - 1:
                 try:
-                    mark_photo_failed(image_id, run_id)
+                    mark_photo_failed(image_id, run_id, library_id)
                 except Exception:
                     db.session.rollback()
                     logger.exception("Could not mark image %s as failed", image_id)
@@ -565,13 +572,13 @@ def _mark_video_failed(video_uuid: str) -> None:
         db.session.remove()
 
 
-def _mark_photo_failed(image_id: int, run_id: str | None) -> None:
+def _mark_photo_failed(image_id: int, run_id: str | None, library_id: int | None) -> None:
     from models import db
     from services.images import mark_photo_failed
 
     with get_flask_app().app_context():
         try:
-            mark_photo_failed(image_id, run_id)
+            mark_photo_failed(image_id, run_id, library_id)
         finally:
             db.session.remove()
 
@@ -625,6 +632,7 @@ async def recover_stalled_jobs_now() -> int:
                     _mark_photo_failed,
                     job.task_kwargs["image_id"],
                     job.task_kwargs.get("run_id"),
+                    job.task_kwargs.get("library_id"),
                 )
             elif job.task_name == "apply_library_watermark":
                 await asyncio.to_thread(

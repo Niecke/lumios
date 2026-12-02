@@ -208,21 +208,22 @@ workers:
   photo:
     enabled: true
     replicas: 1
-    # Measured (#521): a 50 MP JPEG (8660x5773, 19.7 MB) peaks at ~885 MiB RSS in
-    # one process_photo job (~175 MiB worker baseline + ~710 MiB for decode,
-    # rotation, thumbnail and watermarked preview; text and logo watermark alike).
-    # Two jobs at once would need ~1.6 GiB, so one job at a time; a job of that
-    # size takes ~3-5 s. Raise concurrency only together with the memory limit
-    # (limit >= concurrency x 710Mi + 175Mi).
+    # Measured (#521) per process_photo job, on top of the ~175 MiB worker
+    # baseline: the worst case is the upload limit (89.5 MP, e.g. 9000x9940)
+    # with a file of 10 MB or more (the downscaled preview path): ~930 MiB,
+    # rotated or not, text and logo watermark alike, so ~1.1 GiB peak RSS.
+    # A smaller file of the same size needs ~350 MiB (~680 MiB when rotated);
+    # a 50 MP camera JPEG ~520 MiB. One job at a time; raise concurrency only
+    # together with the memory limit (limit >= concurrency x 930Mi + 175Mi + headroom).
     concurrency: 1
     terminationGracePeriodSeconds: 30
     priorityClassName: ""
     resources:
       requests:
         cpu: 50m
-        memory: 896Mi
+        memory: 1152Mi
       limits:
-        memory: 1Gi
+        memory: 1536Mi
 
 # ---------------------------------------------------------------------------
 # Ingress — Traefik, with cert-manager issuing one certificate per host.

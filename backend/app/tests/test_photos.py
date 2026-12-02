@@ -248,6 +248,20 @@ class TestMarkPhotoFailed:
     def test_missing_image_is_ignored(self, library):
         mark_photo_failed(999_999)
 
+    def test_in_a_run_a_hard_deleted_image_still_counts(self, library):
+        img = _add_image(library, status=ImageProcessingStatus.ready)
+        start_library_watermark_run(library)
+        run_id = db.session.get(Library, library.id).watermark_run_id
+        db.session.delete(img)
+        db.session.commit()
+
+        mark_photo_failed(img.id, run_id=run_id, library_id=library.id)
+
+        lib = db.session.get(Library, library.id)
+        assert lib.watermark_run_state() == {
+            "total": 1, "done": 0, "failed": 1, "active": False,
+        }
+
 
 class TestWatermarkRun:
     def test_start_counts_non_deleted_images(self, library):
@@ -326,7 +340,7 @@ class TestFanOut:
         assert apply_library_watermark(library.id, run_id) == 3
         jobs = _photo_jobs()
         assert [j["args"] for j in jobs] == [
-            {"image_id": img.id, "run_id": run_id} for img in images
+            {"image_id": img.id, "run_id": run_id, "library_id": library.id} for img in images
         ]
         assert all(j["lock"] == f"photo-{j['args']['image_id']}" for j in jobs)
 
@@ -377,6 +391,44 @@ class TestFanOut:
         apply_library_watermark(library.id, run_id)
 
         assert [j["args"]["run_id"] for j in _photo_jobs()] == [None, run_id]
+
+    def test_run_jobs_have_a_lower_priority_than_uploads(self, library):
+        from services.images import WATERMARK_RUN_JOB_PRIORITY, enqueue_process_photo
+
+        upload_img = _add_image(library, "u")
+        run_img = _add_image(library, "r", ImageProcessingStatus.ready)
+        start_library_watermark_run(library)
+        run_id = db.session.get(Library, library.id).watermark_run_id
+        apply_library_watermark(library.id, run_id)
+        enqueue_process_photo(upload_img.id)  # queued after the run's jobs
+
+        rows = db.session.execute(
+            text(
+                "SELECT args, priority FROM procrastinate_jobs "
+                "WHERE task_name = 'process_photo' ORDER BY id"
+            )
+        ).mappings().all()
+        priorities = {r["args"]["image_id"]: r["priority"] for r in rows if r["args"]["run_id"]}
+        assert priorities == {
+            upload_img.id: WATERMARK_RUN_JOB_PRIORITY, run_img.id: WATERMARK_RUN_JOB_PRIORITY
+        }
+        upload = [r for r in rows if r["args"]["run_id"] is None]
+        assert [r["priority"] for r in upload] == [0]
+        assert WATERMARK_RUN_JOB_PRIORITY < 0
+
+    def test_retried_fan_out_counts_every_photo_once(self, library):
+        _add_image(library, "a", ImageProcessingStatus.ready)
+        _add_image(library, "b", ImageProcessingStatus.ready)
+        start_library_watermark_run(library)
+        run_id = db.session.get(Library, library.id).watermark_run_id
+        # An earlier attempt already counted one photo before it failed
+        record_watermark_run_result(library.id, run_id, ok=True)
+        record_watermark_run_result(library.id, run_id, ok=False)
+
+        apply_library_watermark(library.id, run_id)
+
+        state = db.session.get(Library, library.id).watermark_run_state()
+        assert state == {"total": 2, "done": 0, "failed": 0, "active": True}
 
     def test_enqueue_failure_counts_as_failed(self, library):
         _add_image(library, status=ImageProcessingStatus.ready)

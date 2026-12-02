@@ -605,6 +605,24 @@ class TestCreateWatermarkedPreview:
         buf.seek(0, 2)
         assert buf.tell() <= PREVIEW_MAX_BYTES
 
+    def test_text_watermark_marks_the_photo_and_keeps_the_caller_image(self):
+        from services.images import _create_watermarked_preview
+
+        pil_img = PilImage.new("RGB", (600, 400), color=(0, 0, 0))
+        buf = _create_watermarked_preview(pil_img, original_file_size=100)
+        preview = PilImage.open(buf).convert("L")
+        assert preview.getextrema()[1] > 40  # white text blended in
+        assert pil_img.getextrema() == ((0, 0), (0, 0), (0, 0))  # not consumed
+
+    def test_consume_watermarks_rgb_in_place_and_converts_other_modes(self):
+        from services.images import _create_watermarked_preview
+
+        rgb = PilImage.new("RGB", (300, 200), color=(0, 0, 0))
+        _create_watermarked_preview(rgb, original_file_size=100, consume=True)
+        rgba = PilImage.new("RGBA", (300, 200), color=(0, 0, 0, 255))
+        buf = _create_watermarked_preview(rgba, original_file_size=100, consume=True)
+        assert PilImage.open(buf).mode == "RGB"
+
     def test_logo_composited_at_all_positions(self):
         from services.images import _create_watermarked_preview
 

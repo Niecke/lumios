@@ -1364,6 +1364,25 @@ class TestGetImage:
 
 
 class TestUploadPixelLimitAndSize:
+    @pytest.mark.parametrize("keep", [0.5, 0.9])
+    @patch("services.images.storage")
+    def test_cut_off_jpeg_is_rejected_without_a_decode(
+        self, mock_storage, keep, client, photographer, library
+    ):
+        # The request no longer decodes the pixels; the metadata stripper still
+        # needs the EOI after the scan, so a cut-off upload is never stored.
+        noise = PilImage.effect_noise((64, 48), 50).convert("RGB")
+        buf = io.BytesIO()
+        noise.save(buf, format="JPEG")
+        data = buf.getvalue()
+        res = upload(
+            client, library.id, make_token(photographer),
+            data[: int(len(data) * keep)], "cut.jpg", "image/jpeg",
+        )
+        assert res.status_code == 415
+        mock_storage.upload_fileobj.assert_not_called()
+        assert _photo_jobs() == []
+
     @patch("services.images.storage")
     def test_image_over_the_pixel_limit_is_rejected(
         self, mock_storage, client, photographer, library

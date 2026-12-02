@@ -53,11 +53,9 @@ MAGIC_BYTES = {
 # File extension per allowed content type
 EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
-PREVIEW_MAX_PX = 2048  # max longest side for preview before watermarking
-
 # Largest photo (width x height) accepted for upload; the photo worker decodes it
-# in full, so this bounds its memory. Pillow's own limit (89.5 MP); a 50 MP
-# camera photo is well below it.
+# in full, so this bounds its memory (one RGB copy plus the output, see
+# process_photo; measured in charts/lumios/values.yaml). Pillow's own limit (89.5 MP).
 MAX_IMAGE_PIXELS = PilImage.MAX_IMAGE_PIXELS or 89_478_485
 
 # EXIF Orientation values that rotate by 90/270 degrees (width and height swap)
@@ -370,6 +368,10 @@ def _build_watermark_tile() -> PilImage.Image:
 
 
 _WATERMARK_TILE = _build_watermark_tile()
+# RGB colour and alpha mask of the tile: pasting them onto an opaque RGB photo
+# gives the same result as alpha_composite, without an RGBA copy of the photo
+_WATERMARK_TILE_RGB = _WATERMARK_TILE.convert("RGB")
+_WATERMARK_TILE_MASK = _WATERMARK_TILE.getchannel("A")
 
 _PLACEHOLDER_W = 1200
 _PLACEHOLDER_H = 800
@@ -407,7 +409,11 @@ def _apply_logo_watermark(
     logo_scale: float,
     logo_position: str,
 ) -> PilImage.Image:
-    """Alpha-composite a logo onto the preview at the given position and scale."""
+    """Composite a logo onto the preview (in place) at the given position and scale.
+
+    An RGBA preview gets alpha_composite; an RGB preview gets the logo pasted
+    through its alpha channel, which is the same for an opaque photo.
+    """
     img_w, img_h = preview.size
     logo_w = max(1, int(img_w * logo_scale))
     logo_h = max(1, int(logo.height * logo_w / logo.width))
@@ -425,9 +431,29 @@ def _apply_logo_watermark(
     x = max(0, min(x, img_w - logo_w))
     y = max(0, min(y, img_h - logo_h))
 
-    preview.alpha_composite(logo_resized, dest=(x, y))
+    if preview.mode == "RGBA":
+        preview.alpha_composite(logo_resized, dest=(x, y))
+    else:
+        preview.paste(logo_resized, (x, y), logo_resized)
     logo_resized.close()
     return preview
+
+
+def _apply_watermark(
+    preview: PilImage.Image,
+    logo: PilImage.Image | None,
+    logo_scale: float,
+    logo_position: str,
+) -> None:
+    """Watermark an RGB image in place: the library logo, or the text tile pattern."""
+    if logo is not None:
+        _apply_logo_watermark(preview, logo, logo_scale, logo_position)
+        return
+    w, h = preview.size
+    tw, th = _WATERMARK_TILE.size
+    for ty in range(-th, h, th):
+        for tx in range(-tw, w, tw):
+            preview.paste(_WATERMARK_TILE_RGB, (tx, ty), _WATERMARK_TILE_MASK)
 
 
 def _create_watermarked_preview(
@@ -436,8 +462,15 @@ def _create_watermarked_preview(
     logo: PilImage.Image | None = None,
     logo_scale: float = 0.2,
     logo_position: str = "bottom_right",
+    consume: bool = False,
 ) -> io.BytesIO:
-    """Create a preview with watermark that fits under PREVIEW_MAX_BYTES."""
+    """Create a preview with watermark that fits under PREVIEW_MAX_BYTES.
+
+    The watermark is drawn on an RGB image in place, so no RGBA copy of the
+    photo is made. With ``consume`` the caller hands ``pil_img`` over: an RGB
+    image is watermarked as it is and any other one is closed once converted,
+    so only one full-size copy exists at a time (photo worker memory).
+    """
     w, h = pil_img.size
     icc_profile = pil_img.info.get("icc_profile")
 
@@ -450,38 +483,31 @@ def _create_watermarked_preview(
         img.save(buf, **save_kwargs)
         return buf
 
+    def _full_size_rgb() -> PilImage.Image:
+        if consume and pil_img.mode == "RGB":
+            return pil_img
+        rgb = pil_img.convert("RGB")
+        if consume:
+            pil_img.close()
+        return rgb
+
     if original_file_size < PREVIEW_MAX_BYTES:
-        preview = pil_img.convert("RGBA")
-        if logo is not None:
-            preview = _apply_logo_watermark(preview, logo, logo_scale, logo_position)
-        else:
-            tw, th = _WATERMARK_TILE.size
-            for ty in range(-th, h, th):
-                for tx in range(-tw, w, tw):
-                    preview.alpha_composite(_WATERMARK_TILE, dest=(tx, ty))
-        preview = preview.convert("RGB")
+        preview = _full_size_rgb()
+        _apply_watermark(preview, logo, logo_scale, logo_position)
         start_quality = 99
     else:
         best_buf: io.BytesIO | None = None
         for scale_pct in range(90, 30, -10):
             scale = scale_pct / 100.0
             new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
-            candidate = pil_img.resize(
-                (new_w, new_h), PilImage.Resampling.LANCZOS
-            ).convert("RGBA")
-            if logo is not None:
-                candidate = _apply_logo_watermark(
-                    candidate, logo, logo_scale, logo_position
-                )
-            else:
-                tw, th = _WATERMARK_TILE.size
-                for ty in range(-th, new_h, th):
-                    for tx in range(-tw, new_w, tw):
-                        candidate.alpha_composite(_WATERMARK_TILE, dest=(tx, ty))
-            candidate_rgb = candidate.convert("RGB")
+            candidate = pil_img.resize((new_w, new_h), PilImage.Resampling.LANCZOS)
+            if candidate.mode != "RGB":
+                converted = candidate.convert("RGB")
+                candidate.close()
+                candidate = converted
+            _apply_watermark(candidate, logo, logo_scale, logo_position)
+            buf = _save_jpeg(candidate, quality=90)
             candidate.close()
-            buf = _save_jpeg(candidate_rgb, quality=90)
-            candidate_rgb.close()
             if buf.tell() <= PREVIEW_MAX_BYTES:
                 buf.seek(0)
                 return buf
@@ -489,21 +515,17 @@ def _create_watermarked_preview(
         if best_buf is not None:
             best_buf.seek(0)
             return best_buf
-        preview = pil_img.convert("RGBA")
-        if logo is not None:
-            preview = _apply_logo_watermark(preview, logo, logo_scale, logo_position)
-        preview = preview.convert("RGB")
+        preview = _full_size_rgb()
+        _apply_watermark(preview, logo, logo_scale, logo_position)
         start_quality = 60
 
     for quality in (start_quality, 80, 70, 60):
         buf = _save_jpeg(preview, quality=quality)
         if buf.tell() <= PREVIEW_MAX_BYTES:
-            buf.seek(0)
-            preview.close()
-            return buf
+            break
 
     buf.seek(0)
-    preview.close()
+    preview.close()  # a copy, or the caller's image handed over with consume
     return buf
 
 
@@ -603,13 +625,22 @@ def process_and_store_image(
     return image
 
 
-def enqueue_process_photo(image_id: int, run_id: str | None = None) -> bool:
+# Priority of the jobs of a watermark run: below uploads (default 0), so a run
+# over a large gallery never holds back the new photos of other photographers
+WATERMARK_RUN_JOB_PRIORITY = -1
+
+
+def enqueue_process_photo(
+    image_id: int, run_id: str | None = None, library_id: int | None = None
+) -> bool:
     """Queue the preview job of one photo; never raises.
 
     Without ``run_id`` (upload) a second call while the job still waits is a
-    no-op. A watermark run (``run_id``) uses its own queueing lock, so a waiting
-    upload job never swallows the job the run counts; ``lock`` keeps the two
-    from running at the same time. Returns False when the job was not queued.
+    no-op. A watermark run (``run_id``, with its ``library_id`` so the result is
+    counted even if the image row disappears) uses its own queueing lock, so a
+    waiting upload job never swallows the job the run counts; ``lock`` keeps
+    the two from running at the same time. Run jobs get a lower priority than
+    uploads. Returns False when the job was not queued.
     """
     # Imported here: worker.py imports the services for the job bodies.
     from worker import open_for_defer, process_photo_task
@@ -617,11 +648,14 @@ def enqueue_process_photo(image_id: int, run_id: str | None = None) -> bool:
     queueing_lock = (
         f"photo-{image_id}" if run_id is None else f"photo-{image_id}-run-{run_id}"
     )
+    options: dict = {"lock": f"photo-{image_id}", "queueing_lock": queueing_lock}
+    kwargs: dict = {"image_id": image_id, "run_id": run_id}
+    if run_id is not None:
+        options["priority"] = WATERMARK_RUN_JOB_PRIORITY
+        kwargs["library_id"] = library_id
     try:
         open_for_defer()
-        process_photo_task.configure(
-            lock=f"photo-{image_id}", queueing_lock=queueing_lock
-        ).defer(image_id=image_id, run_id=run_id)
+        process_photo_task.configure(**options).defer(**kwargs)
     except AlreadyEnqueued:
         pass
     except Exception:
@@ -631,11 +665,22 @@ def enqueue_process_photo(image_id: int, run_id: str | None = None) -> bool:
 
 
 def _build_thumbnail(pil_img: PilImage.Image) -> io.BytesIO:
-    """600 px JPEG thumbnail (ICC profile kept, no comment)."""
+    """600 px JPEG thumbnail (ICC profile kept, no comment).
+
+    Resized straight from the photo (reduce first, like Image.thumbnail), so no
+    full-size copy is made.
+    """
     icc_profile = pil_img.info.get("icc_profile")
-    thumb_img = pil_img.copy()
+    w, h = pil_img.size
+    if max(w, h) > THUMB_SIZE:
+        factor = THUMB_SIZE / max(w, h)
+        size = (max(1, round(w * factor)), max(1, round(h * factor)))
+        thumb_img = pil_img.resize(
+            size, PilImage.Resampling.BICUBIC, reducing_gap=2.0
+        )
+    else:
+        thumb_img = pil_img.copy()
     try:
-        thumb_img.thumbnail((THUMB_SIZE, THUMB_SIZE))
         if thumb_img.mode in ("RGBA", "P", "LA"):
             converted = thumb_img.convert("RGB")
             thumb_img.close()
@@ -674,9 +719,9 @@ def process_photo(image_id: int, run_id: str | None = None) -> None:
     pil_img = None
     logo = None
     try:
-        with PilImage.open(io.BytesIO(original_data)) as src:
-            # Returns a (rotated) copy, so the decoded photo outlives the with block
-            pil_img = ImageOps.exif_transpose(src)
+        pil_img = PilImage.open(io.BytesIO(original_data))
+        # In place: an upright photo is not copied, a rotated one only briefly
+        ImageOps.exif_transpose(pil_img, in_place=True)
         # A watermark run only changes the preview; the thumbnail of a ready
         # photo stays as it is.
         thumb_buf = None if (run_id is not None and was_ready) else _build_thumbnail(pil_img)
@@ -687,6 +732,7 @@ def process_photo(image_id: int, run_id: str | None = None) -> None:
             logo=logo,
             logo_scale=library.watermark_scale or 0.2,
             logo_position=library.watermark_position or "bottom_right",
+            consume=True,  # the decoded photo is not needed after the preview
         )
     finally:
         if logo is not None:
@@ -706,21 +752,27 @@ def process_photo(image_id: int, run_id: str | None = None) -> None:
     enqueue_library_cover(library.id)
 
 
-def mark_photo_failed(image_id: int, run_id: str | None = None) -> None:
+def mark_photo_failed(
+    image_id: int, run_id: str | None = None, library_id: int | None = None
+) -> None:
     """Final outcome of a preview job that used up its runs (app context required).
 
     Outside a watermark run the image becomes ``failed``. Within a run its old
     preview still exists, so the image keeps its status and only the run counts
-    the failure.
+    the failure. ``library_id`` (set on run jobs) counts it even when the image
+    row is gone; jobs queued without it look the library up from the image.
     """
     image = db.session.get(Image, image_id)
-    if image is None:
-        return
     if run_id is None:
-        image.processing_status = ImageProcessingStatus.failed
-        db.session.commit()
-    else:
-        record_watermark_run_result(image.library_id, run_id, ok=False)
+        if image is not None:
+            image.processing_status = ImageProcessingStatus.failed
+            db.session.commit()
+        return
+    if library_id is None:
+        if image is None:
+            return
+        library_id = image.library_id
+    record_watermark_run_result(library_id, run_id, ok=False)
 
 
 def record_watermark_run_result(library_id: int, run_id: str, ok: bool) -> None:
@@ -835,16 +887,23 @@ def apply_library_watermark(library_id: int, run_id: str) -> int:
             .order_by(Image.id)
         ).scalars()
     )
-    # Photos may have been added or deleted since the run started
+    # Photos may have been added or deleted since the run started. The counters
+    # start again too: a retried fan-out queues every photo again, also those an
+    # earlier attempt already counted (the photo worker runs one job at a time,
+    # so no job of this run is running while the fan-out runs).
     db.session.execute(
         update(Library)
         .where(Library.id == library_id, Library.watermark_run_id == run_id)
-        .values(watermark_run_total=len(image_ids))
+        .values(
+            watermark_run_total=len(image_ids),
+            watermark_run_done=0,
+            watermark_run_failed=0,
+        )
     )
     db.session.commit()
 
     for image_id in image_ids:
-        if not enqueue_process_photo(image_id, run_id=run_id):
+        if not enqueue_process_photo(image_id, run_id=run_id, library_id=library_id):
             record_watermark_run_result(library_id, run_id, ok=False)
     invalidate_watermark_previews(library_id)
     return len(image_ids)

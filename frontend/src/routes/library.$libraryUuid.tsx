@@ -17,6 +17,12 @@ import { isMediaProcessing } from "../uploads/photoPreview";
 import { dedupeMedia } from "../uploads/appendMedia";
 import { publicApi, type PublicImage, type PublicLibraryPage } from "../api/public";
 import { setItemState } from "../public/customerState.ts";
+import {
+  PENDING_UPLOAD_POLL_MS,
+  isAwaitingUploads,
+  startPendingUploads,
+  type PendingUploads,
+} from "../public/pendingUploads.ts";
 import { videosApi } from "../api/videos";
 import { isVideoFile, uploadStatusIcon, type UploadItem } from "../uploads/uploadStore.ts";
 import { useUploadStore } from "../uploads/UploadContext.tsx";
@@ -112,7 +118,8 @@ function ImageTile({ image, libraryId, onDeleted, onView }: ImageTileProps) {
       {isProcessing ? (
         <div
           className="photo-tile__img photo-tile__img--processing"
-          onClick={onView}
+          // A photo without its preview has nothing to show in the lightbox
+          onClick={isVideo ? onView : undefined}
           style={{ cursor: "default", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--clr-surface-var)" }}
         >
           <span className="material-icons" style={{ fontSize: 36, color: "var(--clr-on-surface-var)", animation: image.processing_status === "failed" ? undefined : "spin 1.5s linear infinite" }}>
@@ -1209,6 +1216,9 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
   const [likeError, setLikeError] = useState<DisplayError | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [publicQueue, setPublicQueue] = useState<UploadItem[]>([]);
+  // Photos this visitor uploaded that the worker has not finished yet: the public
+  // list only holds ready photos, so the gallery polls until they appear.
+  const [pendingUploads, setPendingUploads] = useState<PendingUploads | null>(null);
 
   const {
     data,
@@ -1222,6 +1232,8 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     queryFn: ({ pageParam = 1 }) => publicApi.getLibrary(libraryUuid, pageParam as number),
     initialPageParam: 1,
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.page + 1 : undefined),
+    refetchInterval: (query) =>
+      isAwaitingUploads(pendingUploads, query.state.data?.pages) ? PENDING_UPLOAD_POLL_MS : false,
   });
 
   const allImages = data?.pages.flatMap((p) => p.images) ?? [];
@@ -1320,6 +1332,7 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
       status: "pending",
     }));
     setPublicQueue((q) => [...q, ...newItems]);
+    const uploadedPhotos: string[] = [];
 
     for (const item of newItems) {
       setPublicQueue((q) =>
@@ -1345,7 +1358,8 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
             if (s.processing_status === "ready" || s.processing_status === "failed") break;
           }
         } else {
-          await publicApi.uploadImage(libraryUuid, item.file);
+          const { uuid } = await publicApi.uploadImage(libraryUuid, item.file);
+          uploadedPhotos.push(uuid);
         }
         setPublicQueue((q) =>
           q.map((i) => (i.id === item.id ? { ...i, status: "done" } : i))
@@ -1359,7 +1373,9 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
         );
       }
     }
-    // One refresh for the whole batch instead of one per file (no grid jump meanwhile).
+    // One refresh for the whole batch instead of one per file (no grid jump meanwhile),
+    // then a poll until the worker has processed the new photos.
+    setPendingUploads(startPendingUploads(uploadedPhotos));
     queryClient.invalidateQueries({ queryKey: ["public-library", libraryUuid] });
   }
 
