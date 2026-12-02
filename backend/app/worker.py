@@ -6,7 +6,9 @@ worker --queue <name>), so heavy work cannot starve light work:
 
     default  short jobs (mail, ...)
     video    ffmpeg probing and thumbnail extraction, one job at a time
-    photo    quick image jobs: library covers (thumbnails/previews follow)
+    photo    image jobs: thumbnail + watermarked preview of each uploaded photo
+             (process_photo), watermark runs over a library
+             (apply_library_watermark) and library covers
 """
 
 import asyncio
@@ -45,6 +47,10 @@ QUEUES = (QUEUE_DEFAULT, QUEUE_VIDEO, QUEUE_PHOTO)
 VIDEO_MAX_RUNS = 3
 # Procrastinate counts retries in job.attempts (0 on the first run)
 VIDEO_RETRY = RetryStrategy(max_attempts=VIDEO_MAX_RUNS - 1, wait=5, exponential_wait=2)
+
+# Total runs of a photo preview job (and of a watermark fan-out), the first one included
+PHOTO_MAX_RUNS = 3
+PHOTO_RETRY = RetryStrategy(max_attempts=PHOTO_MAX_RUNS - 1, wait=5, exponential_wait=2)
 
 # Total runs of a library cover job, the first one included
 COVER_MAX_RUNS = 3
@@ -105,7 +111,14 @@ def get_flask_app():
 
 
 def open_for_defer() -> None:
-    """Open the sync connection pool of this process; a no-op once open."""
+    """Open the sync connection pool of this process; a no-op once open.
+
+    Inside a worker (a job that queues another job, e.g. process_photo queuing
+    the cover) the app is already open asynchronously and defers go through
+    that pool; opening it synchronously there would raise NotImplementedError.
+    """
+    if getattr(worker_app.connector, "_async_pool", None) is not None:
+        return
     worker_app.open()
 
 
@@ -264,6 +277,81 @@ def process_video_task(context, video_uuid: str) -> None:
                     video.processing_status = VideoProcessingStatus.failed
                     db.session.commit()
                 logger.error("Video job %s exhausted its retries", video_uuid)
+            raise
+        finally:
+            db.session.remove()
+
+
+@worker_app.task(
+    queue=QUEUE_PHOTO,
+    name="process_photo",
+    retry=PHOTO_RETRY,
+    pass_context=True,
+)
+def process_photo_task(context, image_id: int, run_id: str | None = None) -> None:
+    """Build the thumbnail and the watermarked preview of an uploaded photo.
+
+    ``run_id`` is set when the job belongs to a watermark run; the run counts
+    the job once, at its final outcome. Errors propagate so Procrastinate
+    retries with backoff; after the last run the job stays ``failed`` and the
+    image is marked failed (outside a run, see services.images.mark_photo_failed).
+    """
+    from models import db
+    from services.images import mark_photo_failed, process_photo, record_watermark_run_result
+
+    with get_flask_app().app_context():
+        try:
+            process_photo(image_id, run_id=run_id)
+            clear_job_error(context.job.id)
+            if run_id is not None:
+                from models import Image
+
+                image = db.session.get(Image, image_id)
+                if image is not None:
+                    record_watermark_run_result(image.library_id, run_id, ok=True)
+        except Exception as exc:
+            db.session.rollback()
+            record_job_error(
+                context.job.id, QUEUE_PHOTO, "process_photo", summarize_error(exc)
+            )
+            if context.job.attempts >= PHOTO_MAX_RUNS - 1:
+                try:
+                    mark_photo_failed(image_id, run_id)
+                except Exception:
+                    db.session.rollback()
+                    logger.exception("Could not mark image %s as failed", image_id)
+                logger.error("Photo job for image %s exhausted its retries", image_id)
+            raise
+        finally:
+            db.session.remove()
+
+
+@worker_app.task(
+    queue=QUEUE_PHOTO,
+    name="apply_library_watermark",
+    retry=PHOTO_RETRY,
+    pass_context=True,
+)
+def apply_library_watermark_task(context, library_id: int, run_id: str) -> None:
+    """Queue one process_photo job per photo of a library for a watermark run."""
+    from models import db
+    from services.images import abort_watermark_run, apply_library_watermark
+
+    with get_flask_app().app_context():
+        try:
+            apply_library_watermark(library_id, run_id)
+            clear_job_error(context.job.id)
+        except Exception as exc:
+            db.session.rollback()
+            record_job_error(
+                context.job.id, QUEUE_PHOTO, "apply_library_watermark", summarize_error(exc)
+            )
+            if context.job.attempts >= PHOTO_MAX_RUNS - 1:
+                try:
+                    abort_watermark_run(library_id, run_id)
+                except Exception:
+                    db.session.rollback()
+                    logger.exception("Could not end the watermark run of library %s", library_id)
             raise
         finally:
             db.session.remove()
@@ -477,6 +565,28 @@ def _mark_video_failed(video_uuid: str) -> None:
         db.session.remove()
 
 
+def _mark_photo_failed(image_id: int, run_id: str | None) -> None:
+    from models import db
+    from services.images import mark_photo_failed
+
+    with get_flask_app().app_context():
+        try:
+            mark_photo_failed(image_id, run_id)
+        finally:
+            db.session.remove()
+
+
+def _abort_watermark_run(library_id: int, run_id: str) -> None:
+    from models import db
+    from services.images import abort_watermark_run
+
+    with get_flask_app().app_context():
+        try:
+            abort_watermark_run(library_id, run_id)
+        finally:
+            db.session.remove()
+
+
 def _record_stalled_error(job) -> None:
     with get_flask_app().app_context():
         record_job_error(
@@ -510,6 +620,18 @@ async def recover_stalled_jobs_now() -> int:
             await asyncio.to_thread(_record_stalled_error, job)
             if job.task_name == "process_video":
                 await asyncio.to_thread(_mark_video_failed, job.task_kwargs["video_uuid"])
+            elif job.task_name == "process_photo":
+                await asyncio.to_thread(
+                    _mark_photo_failed,
+                    job.task_kwargs["image_id"],
+                    job.task_kwargs.get("run_id"),
+                )
+            elif job.task_name == "apply_library_watermark":
+                await asyncio.to_thread(
+                    _abort_watermark_run,
+                    job.task_kwargs["library_id"],
+                    job.task_kwargs["run_id"],
+                )
         logger.warning("Recovered stalled job %s (%s)", job.id, job.task_name)
         handled += 1
     return handled

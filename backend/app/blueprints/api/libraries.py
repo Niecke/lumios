@@ -1,15 +1,15 @@
 from flask import Blueprint, request, jsonify, g, current_app, Response
 from security import require_api_auth, require_api_role
-from models import db, User, Library, Image, AuditLogType
+from models import db, User, Library, Image, ImageProcessingStatus, AuditLogType
 from services.audit import write_audit_log
 from sqlalchemy import select, func
 from datetime import datetime, timezone
 import hashlib
 import io
 import secrets
-from PIL import Image as PilImage, ImageOps
+from PIL import Image as PilImage
 from services import storage
-from services.covers import cover_url, enqueue_library_cover
+from services.covers import cover_url
 from config import (
     WATERMARK_PREVIEW_CACHE_MAX_BYTES,
     WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
@@ -19,7 +19,10 @@ from services.images import (
     _build_placeholder_image,
     _create_watermarked_preview,
     _load_library_logo,
+    abort_watermark_run,
+    enqueue_apply_library_watermark,
     invalidate_watermark_previews,
+    start_library_watermark_run,
     WATERMARK_LOGO_MAX_BYTES,
     WATERMARK_LOGO_MAGIC,
 )
@@ -371,7 +374,11 @@ def watermark_preview(library_id: int):
     sample_image = (
         db.session.execute(
             select(Image)
-            .where(Image.library_id == library_id, Image.deleted_at.is_(None))
+            .where(
+                Image.library_id == library_id,
+                Image.deleted_at.is_(None),
+                Image.processing_status == ImageProcessingStatus.ready,
+            )
             .order_by(Image.created_at.desc())
         )
         .scalars()
@@ -434,9 +441,10 @@ def watermark_preview(library_id: int):
 @require_api_auth
 @require_api_role("photographer")
 def apply_watermark(library_id: int):
-    # TODO: This endpoint processes all images synchronously in a single request.
-    # It should be refactored to use an async task queue (e.g. Celery) to avoid
-    # blocking the request for large libraries.
+    """Start a background run that rewrites the previews of every photo.
+
+    Returns 202 with the run's progress; 409 while another run is active.
+    """
     user_id = int(g.token_payload["sub"])
     library = db.session.execute(
         select(Library).where(
@@ -448,54 +456,25 @@ def apply_watermark(library_id: int):
     if library is None:
         return jsonify({"error": "Library not found"}), 404
 
-    images = (
-        db.session.execute(
-            select(Image).where(
-                Image.library_id == library_id, Image.deleted_at.is_(None)
-            )
+    state = start_library_watermark_run(library)
+    if state is None:
+        return (
+            jsonify(
+                {
+                    "error": "A watermark run is already in progress",
+                    "watermark_run": library.watermark_run_state(),
+                }
+            ),
+            409,
         )
-        .scalars()
-        .all()
-    )
 
-    logo = _load_library_logo(library)
+    run_id = library.watermark_run_id
+    if not enqueue_apply_library_watermark(library.id, run_id):
+        abort_watermark_run(library.id, run_id)
+        return jsonify({"error": "Could not start the watermark run. Please try again."}), 503
 
-    updated = 0
-    failed = 0
-    for image in images:
-        try:
-            original_data = storage.get_object_bytes(
-                image.storage_path("originals", user_id=user_id)
-            )
-            pil_img = PilImage.open(io.BytesIO(original_data))
-            pil_img = ImageOps.exif_transpose(pil_img)
-            preview_buf = _create_watermarked_preview(
-                pil_img,
-                len(original_data),
-                logo=logo,
-                logo_scale=library.watermark_scale or 0.2,
-                logo_position=library.watermark_position or "bottom_right",
-            )
-            pil_img.close()
-            storage.upload_fileobj(
-                preview_buf, image.storage_path("previews", user_id=user_id), "image/jpeg"
-            )
-            updated += 1
-        except Exception:
-            current_app.logger.warning(
-                "Failed to apply watermark to image id=%s library=%s",
-                image.id,
-                library_id,
-            )
-            failed += 1
-
-    if logo is not None:
-        logo.close()
-
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
-    if updated > 0:
-        enqueue_library_cover(library.id)
-    return jsonify({"updated": updated, "failed": failed, "total": len(images)}), 200
+    invalidate_watermark_previews(library.id)
+    return jsonify({"watermark_run": state}), 202
 
 
 @libraries_api.route("/<int:library_id>", methods=["DELETE"])

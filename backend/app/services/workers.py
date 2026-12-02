@@ -4,7 +4,16 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select, text
 
-from models import AuditLogType, Video, VideoProcessingStatus, WorkerHeartbeat, WorkerJobError, db
+from models import (
+    AuditLogType,
+    Image,
+    ImageProcessingStatus,
+    Video,
+    VideoProcessingStatus,
+    WorkerHeartbeat,
+    WorkerJobError,
+    db,
+)
 from services.audit import write_audit_log
 from services.videos import get_video_step
 
@@ -34,9 +43,9 @@ def _known_tasks() -> list[str]:
 
 
 def _target(args: dict | None) -> str | None:
-    """What a job works on (video, library, user, ticket or recipient), never the rest of its payload."""
+    """What a job works on (video, image, library, user, ticket or recipient), never the rest of its payload."""
     args = args or {}
-    for key in ("video_uuid", "library_id", "user_id", "ticket_id", "user_email", "photographer_email", "email"):
+    for key in ("video_uuid", "image_id", "library_id", "user_id", "ticket_id", "user_email", "photographer_email", "email"):
         if args.get(key):
             return str(args[key])
     return None
@@ -304,6 +313,10 @@ def retry_failed_job(job_id: int, admin_user_id: int) -> bool:
         ).scalar_one_or_none()
         if video is not None:
             video.processing_status = VideoProcessingStatus.processing
+    elif job["task_name"] == "process_photo" and target and not (job["args"] or {}).get("run_id"):
+        image = db.session.get(Image, int(target))
+        if image is not None and image.processing_status == ImageProcessingStatus.failed:
+            image.processing_status = ImageProcessingStatus.processing
     db.session.execute(delete(WorkerJobError).where(WorkerJobError.job_id == job_id))
     write_audit_log(
         AuditLogType.worker_job_retried,

@@ -1429,6 +1429,34 @@ class TestAdminWorkers:
         assert "4711" in row
         assert "generate_library_cover" in row
 
+    def test_workers_shows_image_id_as_photo_job_target(self, client, admin_user):
+        from sqlalchemy import text
+
+        job_id = db.session.execute(
+            text(
+                "INSERT INTO procrastinate_jobs (queue_name, task_name, args, attempts) "
+                "VALUES ('photo', 'process_photo', CAST(:a AS jsonb), 0) RETURNING id"
+            ),
+            {"a": json.dumps({"image_id": 8642, "run_id": None})},
+        ).scalar_one()
+        for status in ("doing", "failed"):
+            db.session.execute(
+                text(
+                    "UPDATE procrastinate_jobs SET status = CAST(:s AS procrastinate_job_status), "
+                    "attempts = 3 WHERE id = :id"
+                ),
+                {"s": status, "id": job_id},
+            )
+        db.session.commit()
+        login_admin(client, admin_user)
+
+        html = html_text(client.get("/admin/workers"))
+
+        row = html.split('id="failed-jobs-table"')[1].split("</tr>", 2)[1]
+        assert f"<td>{job_id}</td>" in row
+        assert "8642" in row
+        assert "process_photo" in row
+
     def test_workers_renders_failed_jobs(self, client, admin_user):
         from models import WorkerJobError
 

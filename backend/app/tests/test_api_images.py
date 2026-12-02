@@ -25,7 +25,16 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select, text
 
-from models import db, User, Role, Library, Image, Video, VideoProcessingStatus
+from models import (
+    db,
+    User,
+    Role,
+    Library,
+    Image,
+    ImageProcessingStatus,
+    Video,
+    VideoProcessingStatus,
+)
 from services.token import create_token
 
 
@@ -248,6 +257,30 @@ def _cover_jobs():
     ).mappings().all()
 
 
+def _photo_jobs():
+    return db.session.execute(
+        text(
+            "SELECT queue_name, lock, queueing_lock, args FROM procrastinate_jobs "
+            "WHERE task_name = 'process_photo'"
+        )
+    ).mappings().all()
+
+
+def run_photo_job(mock_storage, image_id: int) -> list[bytes]:
+    """Run the worker body for an uploaded photo; returns the derivatives it stored.
+
+    The original stored by the upload (first upload_fileobj call) is served back
+    as the object the worker downloads.
+    """
+    from services.images import process_photo
+
+    original = mock_storage.upload_fileobj.call_args_list[0][0][0].getvalue()
+    mock_storage.get_object_bytes.return_value = original
+    before = len(mock_storage.upload_fileobj.call_args_list)
+    process_photo(image_id)
+    return [c[0][0].getvalue() for c in mock_storage.upload_fileobj.call_args_list[before:]]
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -433,18 +466,25 @@ class TestUploadValidImages:
         assert data["content_type"] == "image/jpeg"
         assert data["width"] == 2
         assert data["height"] == 2
+        assert data["processing_status"] == "processing"
         assert data["original_url"] is not None
-        assert data["preview_url"] is not None
-        assert data["thumb_url"] is not None
+        assert data["preview_url"] is None
+        assert data["thumb_url"] is None
         mock_storage.ensure_bucket.assert_called_once()
-        # Three uploads: original + preview + thumbnail
-        assert mock_storage.upload_fileobj.call_count == 3
-        calls = mock_storage.upload_fileobj.call_args_list
-        original_key = calls[0][0][1]
-        preview_key = calls[1][0][1]
-        thumb_key = calls[2][0][1]
+        # Only the original is stored in the request; the worker writes the rest
+        assert mock_storage.upload_fileobj.call_count == 1
+        original_key = mock_storage.upload_fileobj.call_args_list[0][0][1]
         assert original_key.startswith(f"photos/{photographer.id}/{library.id}/originals/")
         assert original_key.endswith(".jpg")
+        (job,) = _photo_jobs()
+        assert job["queue_name"] == "photo"
+        assert job["args"] == {"image_id": data["id"], "run_id": None}
+        assert job["lock"] == job["queueing_lock"] == f"photo-{data['id']}"
+
+        run_photo_job(mock_storage, data["id"])
+        calls = mock_storage.upload_fileobj.call_args_list
+        thumb_key = calls[1][0][1]
+        preview_key = calls[2][0][1]
         assert preview_key.startswith(f"photos/{photographer.id}/{library.id}/previews/")
         assert preview_key.endswith(".jpg")
         assert thumb_key.startswith(f"photos/{photographer.id}/{library.id}/thumbs/")
@@ -462,16 +502,18 @@ class TestUploadValidImages:
         data = res.get_json()
         assert data["content_type"] == "image/png"
         assert data["original_url"] is not None
-        assert data["preview_url"] is not None
-        assert data["thumb_url"] is not None
+        assert data["preview_url"] is None
+        assert data["thumb_url"] is None
         mock_storage.ensure_bucket.assert_called_once()
-        assert mock_storage.upload_fileobj.call_count == 3
-        calls = mock_storage.upload_fileobj.call_args_list
-        original_key = calls[0][0][1]
-        preview_key = calls[1][0][1]
-        thumb_key = calls[2][0][1]
+        assert mock_storage.upload_fileobj.call_count == 1
+        original_key = mock_storage.upload_fileobj.call_args_list[0][0][1]
         assert original_key.startswith(f"photos/{photographer.id}/{library.id}/originals/")
         assert original_key.endswith(".png")
+
+        run_photo_job(mock_storage, data["id"])
+        calls = mock_storage.upload_fileobj.call_args_list
+        thumb_key = calls[1][0][1]
+        preview_key = calls[2][0][1]
         assert preview_key.startswith(f"photos/{photographer.id}/{library.id}/previews/")
         assert preview_key.endswith(".png")
         assert thumb_key.startswith(f"photos/{photographer.id}/{library.id}/thumbs/")
@@ -490,37 +532,50 @@ class TestUploadValidImages:
         assert data["content_type"] == "image/webp"
         assert data["width"] == 2
         assert data["height"] == 2
-        assert mock_storage.upload_fileobj.call_count == 3
+        assert mock_storage.upload_fileobj.call_count == 1
         calls = mock_storage.upload_fileobj.call_args_list
         assert calls[0][0][1].startswith(f"photos/{photographer.id}/{library.id}/originals/")
         assert calls[0][0][1].endswith(".webp")
+
+        run_photo_job(mock_storage, data["id"])
+        calls = mock_storage.upload_fileobj.call_args_list
         assert calls[1][0][1].endswith(".webp")
         assert calls[2][0][1].endswith(".webp")
 
 
 class TestCoverJobTrigger:
-    """Uploads and deletes queue a (debounced) library cover job."""
+    """Deletes queue a (debounced) cover job; uploads leave it to the preview job."""
 
     @patch("services.images.storage")
-    def test_upload_enqueues_cover_job(self, _storage, client, photographer, library):
+    def test_upload_queues_preview_job_not_cover(self, _storage, client, photographer, library):
         res = upload(
             client, library.id, make_token(photographer),
             make_jpeg_bytes(), "photo.jpg", "image/jpeg",
         )
         assert res.status_code == 201
+        assert _cover_jobs() == []
+        assert len(_photo_jobs()) == 1
+
+    @patch("services.images.storage")
+    def test_preview_job_queues_the_cover(self, mock_storage, client, photographer, library):
+        res = upload(
+            client, library.id, make_token(photographer),
+            make_jpeg_bytes(), "photo.jpg", "image/jpeg",
+        )
+        run_photo_job(mock_storage, res.get_json()["id"])
         (job,) = _cover_jobs()
         assert job["queue_name"] == "photo"
         assert job["queueing_lock"] == f"library-cover-{library.id}"
 
     @patch("services.images.storage")
-    def test_uploads_in_window_give_one_job(self, _storage, client, photographer, library):
+    def test_each_upload_gets_its_own_preview_job(self, _storage, client, photographer, library):
         for _ in range(2):
             res = upload(
                 client, library.id, make_token(photographer),
                 make_jpeg_bytes(), "photo.jpg", "image/jpeg",
             )
             assert res.status_code == 201
-        assert len(_cover_jobs()) == 1
+        assert len(_photo_jobs()) == 2
 
     @patch("services.images.storage")
     def test_upload_succeeds_when_enqueue_fails(self, _storage, client, photographer, library):
@@ -530,6 +585,8 @@ class TestCoverJobTrigger:
                 make_jpeg_bytes(), "photo.jpg", "image/jpeg",
             )
         assert res.status_code == 201
+        assert res.get_json()["processing_status"] == "processing"
+        assert _photo_jobs() == []
         assert _cover_jobs() == []
 
     def test_delete_enqueues_cover_job(self, client, photographer, library):
@@ -804,9 +861,10 @@ class TestExifStripping:
 
         res = upload(client, library.id, make_token(photographer), buf.getvalue(), "c.png", "image/png")
         assert res.status_code == 201
-        uploads = [c[0][0].read() for c in mock_storage.upload_fileobj.call_args_list]
-        assert len(uploads) == 3
-        for data in uploads:
+        original = mock_storage.upload_fileobj.call_args_list[0][0][0].getvalue()
+        derivatives = run_photo_job(mock_storage, res.get_json()["id"])
+        assert len(derivatives) == 2
+        for data in [original, *derivatives]:
             assert b"secret-comment-text" not in data
 
     @pytest.mark.parametrize(
@@ -929,8 +987,9 @@ class TestJpegMetadataStripping:
         jpeg = make_jpeg_with_private_metadata()
         res = upload(client, library.id, make_token(photographer), jpeg, "p.jpg", "image/jpeg")
         assert res.status_code == 201
-        for index in (1, 2):
-            derivative = self._stored(mock_storage, index)
+        derivatives = run_photo_job(mock_storage, res.get_json()["id"])
+        assert len(derivatives) == 2
+        for derivative in derivatives:
             assert b"comment-secret" not in derivative
             assert 0xFE not in jpeg_markers(derivative)
             assert piexif.load(derivative)["0th"] == {}
@@ -1134,7 +1193,7 @@ class TestListMedia:
         )
 
     @staticmethod
-    def _add_image(library, name, created_at):
+    def _add_image(library, name, created_at, status=ImageProcessingStatus.ready):
         db.session.add(
             Image(
                 library_id=library.id,
@@ -1144,6 +1203,7 @@ class TestListMedia:
                 content_type="image/jpeg",
                 size=1024,
                 created_at=created_at,
+                processing_status=status,
             )
         )
 
@@ -1204,7 +1264,24 @@ class TestListMedia:
         items = {i["uuid"]: i for i in self._list(client, photographer, mixed).get_json()["images"]}
 
         photo = items["photo-new"]
+        assert photo["processing_status"] == "ready"
         assert photo["original_url"] and photo["preview_url"] and photo["thumb_url"]
+
+    @pytest.mark.parametrize(
+        "status", [ImageProcessingStatus.processing, ImageProcessingStatus.failed]
+    )
+    def test_unfinished_photo_has_only_the_original_url(
+        self, client, photographer, library, status
+    ):
+        self._add_image(library, "photo-busy", datetime(2026, 1, 5, tzinfo=timezone.utc), status)
+        db.session.commit()
+
+        (photo,) = self._list(client, photographer, library).get_json()["images"]
+
+        assert photo["processing_status"] == status.value
+        assert photo["original_url"]
+        assert photo["preview_url"] is None
+        assert photo["thumb_url"] is None
 
     def test_pagination_spans_both_media_types(self, client, photographer, mixed):
         page1 = self._list(client, photographer, mixed, "?page_size=3").get_json()
@@ -1230,6 +1307,107 @@ class TestListMedia:
 
         assert body["total"] == 3
         assert "video-ready" not in [i["uuid"] for i in body["images"]]
+
+
+class TestGetImage:
+    def _get(self, client, photographer, library_id, image_id):
+        with patch("blueprints.api.images.storage") as st:
+            st.get_presigned_url.side_effect = lambda key: f"http://s3/{key}"
+            return client.get(
+                f"/api/v1/libraries/{library_id}/images/{image_id}",
+                headers=auth_header(make_token(photographer)),
+            )
+
+    def _image(self, library, status, **kw):
+        img = Image(
+            library_id=library.id, s3_key="g.jpg", original_filename="g.jpg",
+            content_type="image/jpeg", size=1, processing_status=status, **kw,
+        )
+        db.session.add(img)
+        db.session.commit()
+        return img
+
+    def test_processing_photo_has_no_preview_urls(self, client, photographer, library):
+        img = self._image(library, ImageProcessingStatus.processing)
+        res = self._get(client, photographer, library.id, img.id)
+        assert res.status_code == 200
+        body = res.get_json()
+        assert body["id"] == img.id
+        assert body["processing_status"] == "processing"
+        assert body["preview_url"] is None and body["thumb_url"] is None
+
+    def test_ready_photo_has_urls(self, client, photographer, library):
+        img = self._image(library, ImageProcessingStatus.ready)
+        body = self._get(client, photographer, library.id, img.id).get_json()
+        assert body["processing_status"] == "ready"
+        assert body["thumb_url"].endswith("/thumbs/g.jpg")
+        assert body["preview_url"].endswith("/previews/g.jpg")
+
+    def test_deleted_or_unknown_photo_is_404(self, client, photographer, library):
+        img = self._image(library, ImageProcessingStatus.ready, deleted_at=datetime(2026, 1, 1))
+        assert self._get(client, photographer, library.id, img.id).status_code == 404
+        assert self._get(client, photographer, library.id, 999_999).status_code == 404
+
+    def test_other_photographers_library_is_404(self, client, photographer, library):
+        other = User(email="other-get@test.com", active=True)
+        db.session.add(other)
+        db.session.commit()
+        lib = Library(user_id=other.id, name="Other")
+        db.session.add(lib)
+        db.session.commit()
+        img = self._image(lib, ImageProcessingStatus.ready)
+        assert self._get(client, photographer, lib.id, img.id).status_code == 404
+
+    def test_requires_auth(self, client, library):
+        res = client.get(f"/api/v1/libraries/{library.id}/images/1")
+        assert res.status_code == 401
+
+
+class TestUploadPixelLimitAndSize:
+    @patch("services.images.storage")
+    def test_image_over_the_pixel_limit_is_rejected(
+        self, mock_storage, client, photographer, library
+    ):
+        with patch("services.images.MAX_IMAGE_PIXELS", 3):
+            res = upload(
+                client, library.id, make_token(photographer),
+                make_jpeg_bytes(), "big.jpg", "image/jpeg",
+            )
+        assert res.status_code == 413
+        assert res.get_json()["error"] == "Image dimensions too large"
+        mock_storage.upload_fileobj.assert_not_called()
+        assert _photo_jobs() == []
+
+    @patch("services.images.storage")
+    def test_decompression_bomb_is_rejected_as_too_large(
+        self, mock_storage, client, photographer, library
+    ):
+        with patch("PIL.Image.MAX_IMAGE_PIXELS", 1):
+            res = upload(
+                client, library.id, make_token(photographer),
+                make_jpeg_with_private_metadata(size=(8, 4)), "bomb.jpg", "image/jpeg",
+            )
+        assert res.status_code == 413
+        mock_storage.upload_fileobj.assert_not_called()
+
+    @patch("services.images.storage")
+    def test_size_is_read_from_the_header_and_follows_orientation(
+        self, mock_storage, client, photographer, library
+    ):
+        jpeg = make_jpeg_with_private_metadata(orientation=6, size=(8, 4))
+        with patch("services.images.ImageOps.exif_transpose") as transpose:
+            res = upload(client, library.id, make_token(photographer), jpeg, "r.jpg", "image/jpeg")
+        assert res.status_code == 201
+        data = res.get_json()
+        assert (data["width"], data["height"]) == (4, 8)
+        transpose.assert_not_called()  # no pixel decode in the request
+
+    @patch("services.images.storage")
+    def test_upright_photo_keeps_its_size(self, mock_storage, client, photographer, library):
+        jpeg = make_jpeg_with_private_metadata(orientation=1, size=(8, 4))
+        res = upload(client, library.id, make_token(photographer), jpeg, "r.jpg", "image/jpeg")
+        data = res.get_json()
+        assert (data["width"], data["height"]) == (8, 4)
 
 
 class TestUploadImageQuotas:
