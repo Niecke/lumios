@@ -7,7 +7,8 @@ round trip of finalize/process is covered end to end in test_worker.py.
 import io
 import logging
 import os
-from datetime import datetime, timezone
+import uuid as uuid_module
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -31,11 +32,13 @@ from services.videos import (
     STEP_SAVING,
     STEP_UPLOADING,
     clear_video_step,
+    expire_unfinalized_uploads,
     finalize_video_upload,
     get_video_step,
     init_video_upload,
     process_video,
     set_video_step,
+    stale_upload_cutoff,
     validate_video_init,
     _extract_video_info,
 )
@@ -605,3 +608,116 @@ class TestVideoSteps:
 
         cdel.assert_called_once_with(f"worker:video-step:{VIDEO_UUID}")
         assert VIDEO_UUID not in videos_service._steps_in_memory
+
+
+# ---------------------------------------------------------------------------
+# expire_unfinalized_uploads: cleanup of `uploading` rows whose URL expired
+# ---------------------------------------------------------------------------
+
+
+def _aged_video(library, age, status=VideoProcessingStatus.uploading, deleted=False):
+    video_uuid = str(uuid_module.uuid4())
+    video = Video(
+        uuid=video_uuid,
+        library_id=library.id,
+        s3_key=f"{video_uuid}.mp4",
+        original_filename="clip.mp4",
+        content_type="video/mp4",
+        size=1000,
+        processing_status=status,
+        created_at=datetime.now(timezone.utc) - age,
+        deleted_at=datetime.now(timezone.utc) if deleted else None,
+    )
+    db.session.add(video)
+    db.session.commit()
+    return video
+
+
+def _uuids():
+    db.session.expire_all()
+    return {v.uuid for v in db.session.execute(select(Video)).scalars()}
+
+
+class TestStaleUploadCutoff:
+    def test_is_naive_utc_one_hour_before_now(self):
+        now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        assert stale_upload_cutoff(now) == datetime(2026, 1, 1, 11, 0)
+
+    def test_converts_other_timezones_to_utc(self):
+        now = datetime(2026, 1, 1, 13, 0, tzinfo=timezone(timedelta(hours=1)))
+        assert stale_upload_cutoff(now) == datetime(2026, 1, 1, 11, 0)
+
+    def test_init_uses_the_same_ttl(self):
+        assert videos_service.VIDEO_UPLOAD_URL_TTL_SECONDS == 3600
+
+
+class TestExpireUnfinalizedUploads:
+    def test_deletes_stale_uploading_rows_and_their_objects(self, owner, library, storage):
+        stale = _aged_video(library, timedelta(hours=2))
+        stale_deleted = _aged_video(library, timedelta(hours=3), deleted=True)
+        expected = {
+            f"photos/{owner.id}/{library.id}/originals/{stale.uuid}.mp4",
+            f"photos/{owner.id}/{library.id}/originals/{stale_deleted.uuid}.mp4",
+        }
+
+        assert expire_unfinalized_uploads() == 2
+
+        assert _uuids() == set()
+        assert {c.args[0] for c in storage.delete_object.call_args_list} == expected
+
+    def test_keeps_fresh_grace_window_and_finalized_rows(self, library, storage):
+        fresh = _aged_video(library, timedelta(minutes=5))
+        in_grace = _aged_video(library, timedelta(minutes=65))
+        ready = _aged_video(library, timedelta(hours=5), status=VideoProcessingStatus.ready)
+        failed = _aged_video(library, timedelta(hours=5), status=VideoProcessingStatus.failed)
+
+        assert expire_unfinalized_uploads() == 0
+
+        assert _uuids() == {fresh.uuid, in_grace.uuid, ready.uuid, failed.uuid}
+        storage.delete_object.assert_not_called()
+
+    def test_storage_error_keeps_that_row_and_goes_on(
+        self, owner, library, storage, caplog, monkeypatch
+    ):
+        broken = _aged_video(library, timedelta(hours=2))
+        _aged_video(library, timedelta(hours=2))
+        broken_key = f"photos/{owner.id}/{library.id}/originals/{broken.uuid}.mp4"
+
+        def delete(key):
+            if key == broken_key:
+                raise RuntimeError("s3 down")
+
+        storage.delete_object.side_effect = delete
+        # Alembic's fileConfig disables existing loggers, see the test above.
+        monkeypatch.setattr(videos_service.logger, "disabled", False)
+
+        with caplog.at_level(logging.WARNING, logger="services.videos"):
+            assert expire_unfinalized_uploads() == 1
+
+        assert _uuids() == {broken.uuid}
+        assert any(broken.uuid in r.getMessage() for r in caplog.records)
+
+        storage.delete_object.side_effect = None
+        assert expire_unfinalized_uploads() == 1
+        assert _uuids() == set()
+
+    def test_evicts_public_and_storage_caches(self, owner, library, storage):
+        _aged_video(library, timedelta(hours=2))
+        with patch("services.videos.cache_delete_pattern") as cdp, patch(
+            "services.videos.cache_delete"
+        ) as cdel:
+            expire_unfinalized_uploads()
+
+        cdp.assert_called_once_with(f"public:library:{library.uuid}:*")
+        cdel.assert_called_once_with(f"user:storage:{owner.id}")
+
+    def test_nothing_to_do_touches_no_cache(self, library, storage):
+        with patch("services.videos.cache_delete_pattern") as cdp:
+            assert expire_unfinalized_uploads() == 0
+        cdp.assert_not_called()
+
+    def test_explicit_now(self, library, storage):
+        video = _aged_video(library, timedelta(minutes=5))
+        later = datetime.now(timezone.utc) + timedelta(hours=2)
+        assert expire_unfinalized_uploads(now=later) == 1
+        assert video.uuid not in _uuids()
