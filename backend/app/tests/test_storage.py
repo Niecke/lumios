@@ -4,7 +4,7 @@ import sys
 from unittest.mock import MagicMock
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError
 
 from services import storage
 
@@ -17,7 +17,6 @@ def _not_found():
 def fake_client(app, monkeypatch):
     client = MagicMock()
     monkeypatch.setattr(storage, "_client", client)
-    monkeypatch.setattr(storage, "_bucket_verified", False)
     return client
 
 
@@ -34,32 +33,60 @@ def test_default_s3_endpoint(app, monkeypatch):
     assert result.stdout.strip() == "http://s3:7070"
 
 
-def test_ensure_bucket_creates_missing_bucket_and_sets_cors(fake_client, monkeypatch):
-    monkeypatch.setattr(storage, "DEBUG", True)
-    fake_client.head_bucket.side_effect = _not_found()
-
-    storage.ensure_bucket()
-
-    fake_client.create_bucket.assert_called_once_with(Bucket=storage.S3_BUCKET)
-    fake_client.put_bucket_cors.assert_called_once()
-
-
-def test_ensure_bucket_skips_create_and_cors_when_not_debug(fake_client, monkeypatch):
+def test_check_bucket_heads_configured_bucket_and_never_creates(fake_client, monkeypatch):
     monkeypatch.setattr(storage, "DEBUG", False)
 
-    storage.ensure_bucket()
+    storage.check_bucket()
+
+    fake_client.head_bucket.assert_called_once_with(Bucket=storage.S3_BUCKET)
+    fake_client.create_bucket.assert_not_called()
+    fake_client.put_bucket_cors.assert_not_called()
+
+
+@pytest.mark.parametrize("debug", [True, False])
+def test_check_bucket_raises_on_missing_bucket_without_creating(fake_client, monkeypatch, debug):
+    monkeypatch.setattr(storage, "DEBUG", debug)
+    fake_client.head_bucket.side_effect = _not_found()
+
+    with pytest.raises(ClientError):
+        storage.check_bucket()
 
     fake_client.create_bucket.assert_not_called()
     fake_client.put_bucket_cors.assert_not_called()
 
 
-def test_ensure_bucket_is_cached_after_first_call(fake_client, monkeypatch):
+def test_check_bucket_raises_when_endpoint_unreachable(fake_client, monkeypatch):
     monkeypatch.setattr(storage, "DEBUG", False)
+    fake_client.head_bucket.side_effect = EndpointConnectionError(endpoint_url="http://s3:7070")
 
-    storage.ensure_bucket()
-    storage.ensure_bucket()
+    with pytest.raises(BotoCoreError):
+        storage.check_bucket()
 
-    fake_client.head_bucket.assert_called_once()
+
+def test_check_bucket_sets_dev_cors_only_in_debug(fake_client, monkeypatch):
+    monkeypatch.setattr(storage, "DEBUG", True)
+
+    storage.check_bucket()
+
+    fake_client.put_bucket_cors.assert_called_once()
+    assert fake_client.put_bucket_cors.call_args.kwargs["Bucket"] == storage.S3_BUCKET
+
+
+def test_storage_code_never_creates_buckets():
+    app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    repo_dir = os.path.dirname(os.path.dirname(app_dir))
+    offenders = []
+    for root in (app_dir, os.path.join(repo_dir, "pentest")):
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in ("tests", "__pycache__", ".venv")]
+            for name in filenames:
+                if not name.endswith(".py") or name.startswith("test_"):
+                    continue
+                path = os.path.join(dirpath, name)
+                with open(path, encoding="utf-8") as fh:
+                    if "create_bucket" in fh.read():
+                        offenders.append(path)
+    assert offenders == []
 
 
 def test_set_bucket_cors_swallows_errors(fake_client):

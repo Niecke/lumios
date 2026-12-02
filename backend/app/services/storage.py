@@ -19,6 +19,7 @@ from config import (
     S3_ACCESS_KEY,
     S3_SECRET_KEY,
     S3_BUCKET,
+    S3_REGION,
     DEBUG,
 )
 
@@ -29,7 +30,7 @@ def _make_client(endpoint_url: str):
         endpoint_url=endpoint_url,
         aws_access_key_id=S3_ACCESS_KEY,
         aws_secret_access_key=S3_SECRET_KEY,
-        region_name=os.getenv("S3_REGION", "auto"),
+        region_name=S3_REGION,
         config=Config(
             signature_version="s3v4",
             s3={"addressing_style": "path"},
@@ -43,22 +44,15 @@ _client = _make_client(S3_ENDPOINT_URL)
 _public_client = _make_client(S3_PUBLIC_ENDPOINT_URL)
 
 
-_bucket_verified = False
+def check_bucket() -> None:
+    """Check that the configured bucket exists and is reachable with our key.
 
-
-def ensure_bucket() -> None:
-    global _bucket_verified
-    if _bucket_verified:
-        return
-    logger = logging.getLogger(__name__)
-    try:
-        _client.head_bucket(Bucket=S3_BUCKET)
-    except ClientError:
-        logger.warning("Bucket %s not found, creating it", S3_BUCKET)
-        _client.create_bucket(Bucket=S3_BUCKET)
+    Never creates a bucket: the bucket, its key and its region are set up by
+    the operator. Errors (``ClientError``, ``BotoCoreError``) propagate to the
+    caller; the ``check-storage`` CLI command runs this at startup."""
+    _client.head_bucket(Bucket=S3_BUCKET)
     if DEBUG:
         _set_bucket_cors_for_dev()
-    _bucket_verified = True
 
 
 def _set_bucket_cors_for_dev() -> None:

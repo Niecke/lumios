@@ -150,7 +150,7 @@ class TestInitVideoUpload:
     def test_storage_key_and_ttl(self, owner, library, storage):
         video, _ = init_video_upload(library, owner, "c.mp4", "video/mp4", 10)
 
-        storage.ensure_bucket.assert_called_once()
+        storage.check_bucket.assert_not_called()
         storage.create_presigned_put_url.assert_called_once_with(
             f"photos/{owner.id}/{library.id}/originals/{video.uuid}.mp4",
             "video/mp4",

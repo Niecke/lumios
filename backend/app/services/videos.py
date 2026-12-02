@@ -90,7 +90,6 @@ def init_video_upload(
     s3_key = f"{video_uuid}.{ext}"
     original_path = f"photos/{owner.id}/{library.id}/originals/{s3_key}"
 
-    storage.ensure_bucket()
     upload_url = storage.create_presigned_put_url(original_path, content_type, expires_in=3600)
 
     video = Video(

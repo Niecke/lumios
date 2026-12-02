@@ -559,7 +559,6 @@ def process_and_store_image(
     preview_path = f"{base_path}/previews/{s3_key}"
     thumb_path = f"{base_path}/thumbs/{s3_key}"
 
-    storage.ensure_bucket()
     storage.upload_fileobj(io.BytesIO(file_data), original_path, content_type)
     storage.upload_fileobj(preview_buf, preview_path, "image/jpeg")
     storage.upload_fileobj(thumb_buf, thumb_path, "image/jpeg")
