@@ -762,6 +762,8 @@ def inject_config():
 
 Production and staging run on the Talos cluster: production is public through `traefik-public`, the staging is private (VPN only, no Basic Auth). Both use Hetzner object storage. The cluster, volumes and DNS are managed in the separate `Niecke/infrastructure` repository; this repo holds no Terraform. Deployment is Flux GitOps with the Helm chart in `charts/lumios/`, see `deploy/README.md`.
 
+Every pod of the chart runs as the ServiceAccount `<fullname>` (the `pre-upgrade` migrate hook as its own hook account `<fullname>-migrate`) with `automountServiceAccountToken: false`, so no pod gets a Kubernetes API token; the chart has no Role or RoleBinding. CI `helm-lint` fails on a pod template without both.
+
 ---
 
 ## Cloudflare and Ingress Setup
