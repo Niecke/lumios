@@ -55,6 +55,7 @@ lumios/
 │   │   │   ├── images.py     # Pillow processing: watermarked preview + thumbnail
 │   │   │   ├── mail.py       # Brevo email sending
 │   │   │   ├── mail_texts.py # Per-language text catalogue of the user-facing mails (de/en)
+│   │   │   ├── metrics.py    # Prometheus counters, queue gauge collector, /metrics server (see Metrics)
 │   │   │   ├── redis_client.py # Shared Redis client
 │   │   │   ├── schema.py     # Is the DB schema at/past this code's Alembic head? (readiness checks)
 │   │   │   ├── storage.py    # S3-compatible storage operations
@@ -77,6 +78,7 @@ lumios/
 │   │   ├── security.py       # @login_required, @require_role, @require_api_auth, @require_api_role
 │   │   ├── worker.py         # Procrastinate app, queues (default/video/photo), tasks, schema wait + probe state
 │   │   ├── tracing.py        # @traced decorator for OpenTelemetry spans
+│   │   ├── gunicorn_conf.py # Gunicorn hooks: /metrics server in the master, multiprocess cleanup
 │   │   └── gunicorn_logging.conf
 │   ├── Dockerfile            # Multi-stage: builder + python-slim runtime
 │   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
@@ -241,6 +243,8 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `VIDEO_JOB_TIMEOUT_SECONDS` | `600` | Upper bound for one ffmpeg call of a video job; a hung process is killed and the job retried |
 | `NOTIFICATION_RETENTION_DAYS` | `90` | Notifications seen (`seen_at`) longer ago than this are deleted by the daily `flask purge-notifications` CronJob; unseen ones are kept (Helm: `backend.notificationRetentionDays`) |
 | `WORKER_JOB_RETENTION_DAYS` | `30` | Finished Procrastinate jobs (`succeeded`, `failed`, `cancelled`, `aborted`) and their events are deleted by the daily `clean_old_jobs` task once the job finished this many days ago (Helm: `backend.jobRetentionDays`) |
+| `METRICS_PORT` | `9090` | Port of the Prometheus `/metrics` server of the backend (Gunicorn master) and of every worker pod; never routed by an Ingress (Helm: `metrics.port`) |
+| `PROMETHEUS_MULTIPROC_DIR` | `/dev/shm/prometheus` | Set and emptied by `entrypoint.py` before Gunicorn starts; the Gunicorn workers write their counters there. Unset for the worker pods (one process each) |
 | `INIT_ADMIN_PASSWORD` | random | Password of the seeded admin; generated (16 chars, letters, digits and `!@#\$%&*`) if empty |
 | `MIN_PASSWORD_LENGTH` | `8` | Minimum password length |
 | `PASSWORD_HASHER_TIME_COST` | `2` | Argon2id time cost |
@@ -477,6 +481,18 @@ The user-facing mails (registration, activation, gallery finished, account cance
 
 The job is enqueued by `enqueue_library_cover()` (best effort, never fails the request, call it after the commit) after an image upload (photographer or customer), an image delete and `POST .../watermark/apply` (when at least one preview was rewritten). `lock` and `queueing_lock` are `library-cover-<id>` and `schedule_in` is 30 s, so a burst of changes gives one job. Retries and the `/admin/workers` error line work like the video job (3 runs, `COVER_MAX_RUNS`); the admin target is the library id. `flask purge-deleted-accounts` deletes the cover object.
 
+### Metrics
+
+Prometheus metrics (`services/metrics.py`, `prometheus_client`) are served on `METRICS_PORT` (9090), never on 8080: the Flask app has no `/metrics` route. The backend runs Gunicorn with `-c /app/gunicorn_conf.py`; its `when_ready` hook serves the counters of all workers, summed from `PROMETHEUS_MULTIPROC_DIR`, from the master, `child_exit` marks a dead worker. Only Counters are used in the request path (Info and Enum do not work in multiprocess mode). Every worker pod serves its own registry (`entrypoint.py worker`). The chart exposes the port as `metrics` on the backend Service and on the headless `<release>-workers-metrics` Service (selects the pod label `lumios.at/metrics: worker`).
+
+- `lumios_logins_total{result=success|failure|locked}`: password and Google logins (API and template routes); `locked` = refused while the client IP is blocked. `lumios_login_lockouts_total`: IPs that reached `FAILED_LOGIN_MAX_ATTEMPTS`
+- `lumios_uploads_total{kind=image|video,source=photographer|customer}` and `lumios_upload_bytes_total{kind,source}`: stored image uploads, finalized video uploads
+- `lumios_share_link_views_total`: first page of `GET /api/v1/public/libraries/<uuid>`
+- `lumios_job_failures_total{queue,task}` (every worker pod): job runs that raised (not stalled recoveries)
+- `worker-default` pod only, read from the database at most every 15 s (`QueueCollector`, `services/workers.py::queue_metrics`): `lumios_jobs{queue,state}`, `lumios_job_oldest_queued_age_seconds{queue}` (0 when nothing waits), `lumios_worker_pods_alive{queue}`
+
+No label carries personal data (IP, email, library uuid, user id). Add a counter in `services/metrics.py` with a never-raising `record_*` helper and call it after the commit.
+
 ### Backups on the admin pages
 
 `services/backups.py` lists the off-site backup buckets (GCS, S3 API, read-only keys, 3 s / 5 s timeouts) and the result is cached in Redis for `BACKUP_CACHE_TTL` (failures only for 60 s; the two listings run concurrently and a listing stops after 20 s as `unavailable`). `/admin/system` has a **Backups** section: per target (database, photos & videos) last backup time, age, status (`on time` / `overdue` after `BACKUP_OVERDUE_SECONDS` or when nothing is found / `unavailable` with the reason / `not configured`) and total size, plus the 30 newest `lumios-postgres-<TS>.tar` archives with size. The photo backup shows total size (current + `deleted/`) and file count; its last-backup time is the newest `.last_sync/<UTC timestamp>` marker key (one new key per run, no overwrite right needed) written by `backup/backup-photos.sh` (fallback: newest object). `/` shows one line per backup under Scheduled Jobs. A backup problem turns the System verdict to `warning`. Never give the backend write keys for these buckets.
@@ -665,6 +681,7 @@ tests/
 ├── test_login_protection.py
 ├── test_mail.py
 ├── test_mail_texts.py        # mail catalogue parity (every mail/field in every language, same placeholders)
+├── test_metrics.py           # counters at their call sites, QueueCollector, gunicorn_conf hooks, no /metrics on 8080
 ├── test_migrations.py
 ├── test_models.py
 ├── test_procrastinate_schema.py
