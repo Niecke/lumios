@@ -233,6 +233,21 @@ class TestArchive:
         assert len(originals) == 2
         assert sorted(zf.read(n) for n in originals) == [b"first", b"second"]
 
+    def test_renamed_duplicate_does_not_collide_with_a_real_name(self, st, owner, library):
+        images = [
+            _add_image(library, i, filename=name)
+            for i, name in enumerate(["same.jpg", "same.jpg", "same (1).jpg"], start=1)
+        ]
+        for img in images:
+            st.objects[img.storage_path("originals", user_id=owner.id)] = img.uuid.encode()
+
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        zf = st.archive()
+        originals = [n for n in zf.namelist() if "/originals/" in n]
+        assert len(originals) == len(set(originals)) == 3
+        assert sorted(zf.read(n) for n in originals) == sorted(i.uuid.encode() for i in images)
+
     def test_missing_object_is_skipped_with_warning(self, st, owner, library, caplog):
         gone = _add_image(library, 1, filename="gone.jpg")
         fine = _add_image(library, 2, filename="fine.jpg")
@@ -496,10 +511,12 @@ class _SpoolingClient:
         return {"UploadId": "up"}
 
     def upload_part(self, *, Body, PartNumber, **kwargs):
-        assert len(Body) <= storage.UPLOAD_STREAM_PART_SIZE
-        self.part_sizes.append(len(Body))
         with open(self.path, "ab") as fh:
-            fh.write(Body)
+            size = 0
+            while block := Body.read(BIG_CHUNK):
+                fh.write(block)
+                size += len(block)
+        self.part_sizes.append(size)
         return {"ETag": f"e{PartNumber}"}
 
     def complete_multipart_upload(self, **kwargs):

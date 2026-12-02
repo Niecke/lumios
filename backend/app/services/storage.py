@@ -7,6 +7,7 @@ import hashlib
 import logging
 import os
 import re
+import tempfile
 import unicodedata
 from typing import Iterable
 from urllib.parse import quote
@@ -96,6 +97,19 @@ def upload_fileobj(file_obj, key: str, content_type: str) -> None:
 UPLOAD_STREAM_PART_SIZE = 8 * 1024 * 1024
 # S3 allows at most 10,000 parts per multipart upload.
 UPLOAD_STREAM_MAX_PARTS = 10_000
+# The part size doubles after every this many parts, at most
+# UPLOAD_STREAM_MAX_DOUBLINGS times: 8 MiB for parts 1-1000, 16 MiB for
+# 1001-2000, ... up to 512 MiB from part 6001 on. 10,000 parts then hold
+# about 2.4 TiB, far above the largest subscription plus its previews and
+# thumbnails, while a small export still uses 8 MiB parts.
+UPLOAD_STREAM_PARTS_PER_STEP = 1000
+UPLOAD_STREAM_MAX_DOUBLINGS = 6
+
+
+def _upload_part_size(number: int, part_size: int) -> int:
+    """Size of part ``number`` (1-based) for a base ``part_size``."""
+    doublings = min((number - 1) // UPLOAD_STREAM_PARTS_PER_STEP, UPLOAD_STREAM_MAX_DOUBLINGS)
+    return part_size << doublings
 
 
 def upload_stream(
@@ -106,61 +120,73 @@ def upload_stream(
 ) -> None:
     """Upload a stream of byte chunks of unknown length, one part at a time.
 
-    At most one part plus one incoming chunk is held in memory. Input smaller
-    than ``part_size`` is sent with a single ``put_object``; anything larger
+    Each part is collected in a ``SpooledTemporaryFile`` that stays in memory
+    up to ``part_size`` bytes and moves to a temporary file beyond that, so at
+    most ``part_size`` bytes plus one incoming chunk are held in memory, while
+    the parts themselves can grow (see ``UPLOAD_STREAM_PARTS_PER_STEP``) and
+    the 10,000-part limit of S3 covers terabytes. Input smaller than
+    ``part_size`` is sent with a single ``put_object``; anything larger
     becomes a multipart upload whose parts (except the last) are exactly
-    ``part_size`` bytes. If anything fails after the multipart upload was
-    created, it is aborted and the exception re-raised. A stream that needs
-    more than ``UPLOAD_STREAM_MAX_PARTS`` parts (about 78 GiB at the default
-    part size) fails with ``ValueError`` as soon as the limit is reached.
+    ``_upload_part_size(n, part_size)`` bytes. If anything fails after the
+    multipart upload was created, it is aborted and the exception re-raised.
+    A stream that needs more than ``UPLOAD_STREAM_MAX_PARTS`` parts fails
+    with ``ValueError`` as soon as the limit is reached.
 
     The multipart calls are made by hand: boto3's ``upload_fileobj`` buffers up
     to ten parts of a non-seekable stream and does not let us lower that.
     """
-    buf = bytearray()
     upload_id: str | None = None
     parts: list[dict] = []
 
-    def _send_part(body: bytes | bytearray) -> None:
+    def _new_spool():
+        return tempfile.SpooledTemporaryFile(max_size=part_size)
+
+    def _send_part(spool) -> None:
         number = len(parts) + 1
         if number > UPLOAD_STREAM_MAX_PARTS:
             raise ValueError(
-                f"upload_stream: more than {UPLOAD_STREAM_MAX_PARTS} parts of "
-                f"{part_size} bytes, the object is too large"
+                f"upload_stream: more than {UPLOAD_STREAM_MAX_PARTS} parts, "
+                "the object is too large"
             )
+        spool.seek(0)
         response = _client.upload_part(
             Bucket=S3_BUCKET,
             Key=key,
             PartNumber=number,
             UploadId=upload_id,
-            Body=body,
+            Body=spool,
         )
         parts.append({"ETag": response["ETag"], "PartNumber": number})
 
+    spool = _new_spool()
+    target = _upload_part_size(1, part_size)
     try:
         for chunk in chunks:
-            buf += chunk
-            while len(buf) >= part_size:
+            view = memoryview(chunk)
+            while view:
+                room = target - spool.tell()
+                spool.write(view[:room])
+                view = view[room:]
+                if spool.tell() < target:
+                    continue
                 if upload_id is None:
                     upload_id = _client.create_multipart_upload(
                         Bucket=S3_BUCKET, Key=key, ContentType=content_type
                     )["UploadId"]
-                # Split without copying the part: the tail moves to a new
-                # buffer, the truncated old one is sent as it is.
-                rest = buf[part_size:]
-                del buf[part_size:]
-                body, buf = buf, rest
-                _send_part(body)
-                del body
+                _send_part(spool)
+                spool.close()
+                spool = _new_spool()
+                target = _upload_part_size(len(parts) + 1, part_size)
 
         if upload_id is None:
+            spool.seek(0)
             _client.put_object(
-                Bucket=S3_BUCKET, Key=key, Body=bytes(buf), ContentType=content_type
+                Bucket=S3_BUCKET, Key=key, Body=spool, ContentType=content_type
             )
             return
 
-        if buf:
-            _send_part(buf)
+        if spool.tell():
+            _send_part(spool)
         _client.complete_multipart_upload(
             Bucket=S3_BUCKET,
             Key=key,
@@ -178,6 +204,8 @@ def upload_stream(
                     "Could not abort the multipart upload of %s", key
                 )
         raise
+    finally:
+        spool.close()
 
 
 def abort_multipart_uploads(key: str) -> int:

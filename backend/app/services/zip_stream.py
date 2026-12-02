@@ -51,13 +51,24 @@ class _ChunkBuffer:
 
 
 def _unique_name(filename: str, used: dict[str, int]) -> str:
-    """Disambiguate duplicate filenames by appending a counter before the extension."""
+    """Disambiguate duplicate filenames by appending a counter before the extension.
+
+    ``used`` maps every name handed out so far to the next counter to try, so
+    a generated ``a (1).jpg`` is reserved too and a later file of that name
+    (or a third ``a.jpg``) gets another counter instead of a duplicate entry.
+    """
     if filename not in used:
         used[filename] = 1
         return filename
-    used[filename] += 1
     base, ext = os.path.splitext(filename)
-    return f"{base} ({used[filename] - 1}){ext}"
+    n = used[filename]
+    candidate = f"{base} ({n}){ext}"
+    while candidate in used:
+        n += 1
+        candidate = f"{base} ({n}){ext}"
+    used[filename] = n + 1
+    used[candidate] = 1
+    return candidate
 
 
 def _zip_date_time(value: DateTime) -> tuple:
