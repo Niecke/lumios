@@ -70,7 +70,7 @@ lumios/
 │   │   ├── static/
 │   │   ├── templates/
 │   │   ├── tests/
-│   │   ├── commands.py       # CLI commands: purge_deleted_accounts, purge_audit_logs, purge_notifications, apply_agb_acceptance, seed_test_data, create_admin_user, set_admin_password
+│   │   ├── commands.py       # CLI commands: check_storage, purge_deleted_accounts, purge_audit_logs, purge_notifications, apply_agb_acceptance, seed_test_data, create_admin_user, set_admin_password
 │   │   ├── config.py         # All env vars loaded here — fail-fast on missing
 │   │   ├── current_user.py   # Thread-local current user helper
 │   │   ├── log.py            # Structured JSON logging
@@ -83,7 +83,7 @@ lumios/
 │   │   ├── gunicorn_conf.py # Gunicorn hooks: /metrics server in the master, multiprocess cleanup
 │   │   └── gunicorn_logging.conf
 │   ├── Dockerfile            # Multi-stage: builder + python-slim runtime
-│   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
+│   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), checks the S3 bucket (`flask check-storage`, unless STORAGE_STARTUP_CHECK=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
 │   ├── pyproject.toml        # Dependencies (managed via uv)
 │   └── uv.lock               # Locked dependency versions
 ├── frontend/                 # React SPA (TanStack Router file-based routing)
@@ -156,6 +156,7 @@ python -m procrastinate --app=worker.worker_app shell         # inspect/retry jo
 flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 30 days (`ACCOUNT_RETENTION_DAYS` in config.py), and pending accounts whose 72 h activation token expired
 flask purge-audit-logs                   # Purge audit logs older than 90 days
 flask purge-notifications                # Purge notifications seen more than NOTIFICATION_RETENTION_DAYS (90) days ago
+flask check-storage                      # HeadBucket on S3_BUCKET (10 s timeout; a 4xx other than 429 and config errors such as missing credentials fail at once, connection errors/timeouts, 5xx and 429 get 6 tries, 5 s apart); exit 1 naming bucket + endpoint. Run by the entrypoint before Gunicorn; never creates a bucket
 flask apply-agb-acceptance               # Apply AGB acceptance after effective date (manual run; the default worker does it daily at 03:00 UTC)
 flask create-admin-user --email <email>  # New admin with a random password, printed once (fails if the email exists)
 flask set-admin-password [--email admin] # Set/reset an existing admin's password: hidden prompt on a TTY, else one line of stdin; never an argument
@@ -207,7 +208,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `S3_ACCESS_KEY` | — | S3/HMAC access key |
 | `S3_SECRET_KEY` | — | S3/HMAC secret key |
 | `S3_BUCKET` | `lumios` | Bucket name |
-| `S3_REGION` | `auto` | S3 region name passed to boto3 |
+| `S3_REGION` | `auto` | S3 signing region passed to boto3 (Helm: `s3.region`; Hetzner: `nbg1`/`fsn1`/`hel1`) |
 | `VIDEO_UPLOADS_ENABLED` | `false` | Feature gate for the video upload routes |
 | `MAX_VIDEO_FILE_SIZE` | `209715200` | Max video size in bytes (200MB) |
 | `OTEL_EXPORTER_ENDPOINT` | — | OTLP endpoint (e.g. Jaeger); tracing is enabled when set |
@@ -255,6 +256,7 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `PASSWORD_HASHER_PARALLELISM` | `4` | Argon2id parallelism |
 | `RATELIMIT_ENABLED` | `true` | Rate limiter switch; only disabled in tests |
 | `GUNICORN_WORKERS` | `2*cpu+1` | Gunicorn worker count |
+| `STORAGE_STARTUP_CHECK` | `true` | Read by `entrypoint.py`: only `false`/`0`/`no` skips it, any other value runs `flask check-storage` before Gunicorn and exit 1 when the bucket is missing or unreachable. The app never creates a bucket. With `DEBUG=true` the check also sets the dev bucket CORS rule, so skipping it skips that too |
 | `SEED_TEST_DATA` | unset | `true` makes the entrypoint run `flask seed-test-data` (needs `DEBUG=true`) |
 | `SQLALCHEMY_TRACK_MODIFICATIONS` | `false` | Flask-SQLAlchemy modification tracking |
 | `SQLALCHEMY_ENGINE_OPTIONS_POOL_PRE_PING` | `true` | Engine option `pool_pre_ping` |
@@ -447,7 +449,8 @@ Videos are gated by `VIDEO_UPLOADS_ENABLED` and capped by `MAX_VIDEO_FILE_SIZE` 
 2. **Upload** — the client PUTs the file straight to S3.
 3. **Finalize** — `POST .../videos/<uuid>/finalize` checks the object exists in storage, sets `processing`, and defers a `process_video` job on the `video` queue (see Background Worker).
 4. **Process** — the `video` worker runs the job: ffmpeg probes metadata (duration, codecs, bitrate, `hevc_warning`) and extracts one frame, Pillow writes a 600px JPEG thumbnail. Status ends as `ready`, or `failed` after the last retry. A video that is already `ready` is left alone, so a re-run is harmless.
-5. **Serving** — there is no preview transcode. Originals are streamed to customers; the thumbnail is the only derived file.
+5. **Expiry** — the presigned PUT URL lives `VIDEO_UPLOAD_URL_TTL_SECONDS` (1 h). A row still `uploading` after that no longer counts toward the media limit or the storage quota (`services/quota.py`), and the `expire_unfinalized_videos` job deletes it (and any object) once `VIDEO_UPLOAD_EXPIRY_GRACE_SECONDS` (15 min) more have passed. Finalize loads the row `FOR UPDATE` and checks its age (`services/quota.py::check_finalize_allowed`): after the TTL it runs the quota check again for the video's size (the stale row freed its space, so it must still fit), after TTL + grace it answers 404 whether or not the job has run. The job takes rows in batches of 100 with `FOR UPDATE SKIP LOCKED` and commits per batch, so it never deletes a row a finalize is holding.
+6. **Serving** — there is no preview transcode. Originals are streamed to customers; the thumbnail is the only derived file.
 
 ### Background Worker
 
@@ -455,7 +458,7 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 
 | Queue | Deployment | Concurrency | Used for |
 |---|---|---|---|
-| `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only) |
+| `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only); the periodic `expire_unfinalized_videos` task (every 15 min: `services/videos.py::expire_unfinalized_uploads` hard-deletes videos still `uploading` 75 min after init, soft-deleted ones included, and their `originals/` object first; a failed object delete keeps the row for the next run; logs the count only) |
 | `video` | `worker-video` | 1 | `process_video`: ffmpeg probe + thumbnail |
 | `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); `gdpr_export` (`services/gdpr_export.py`: JSON files + photo and video objects read with `iter_object_chunks`, ZIP from `stream_zip`, split into ZIPs `gdpr-exports/<id>/<ts>-partNN.zip` of at most about `GDPR_EXPORT_ARCHIVE_MAX_GIB` (50) GiB each (the split happens between two files; the JSON files are always in `part01`), each uploaded with `storage.upload_stream` in fixed 8 MiB parts, so memory stays at one part (10,000 parts = 78 GiB per ZIP); duplicate member names get a ` (n)` counter that never collides with a real name, across all parts); the read transaction ends before the upload; member names are sanitised basenames; only a missing object (`NoSuchKey`/404) is skipped with a warning, any other read error fails the run; unfinished multipart uploads of the export's parts (a run killed hard) are aborted before the upload, and parts of an earlier failed run that this run did not rewrite are deleted after it, and the parts this run stored are deleted when a later part fails; each photo or video gets one member name shared by all its variants; the next object is opened only once its ZIP is known to take it; the audit log line names every part; 3 runs (8 when the earlier runs were only cut off by a dead worker, `WorkerStalled`, e.g. a rollout), a user that no longer exists fails the job at once (`GdprExportUserMissing`, not retried), `lock`/`queueing_lock` `gdpr-export-<user_id>`; audit `gdpr_export` written only by the job, after a successful upload (no IP; the route writes none); pod grace period 120 s, too short for a large export, which then restarts from `part01`); image thumbnails/previews will follow (#521) |
 
@@ -760,6 +763,8 @@ def inject_config():
 ## Infrastructure
 
 Production and staging run on the Talos cluster: production is public through `traefik-public`, the staging is private (VPN only, no Basic Auth). Both use Hetzner object storage. The cluster, volumes and DNS are managed in the separate `Niecke/infrastructure` repository; this repo holds no Terraform. Deployment is Flux GitOps with the Helm chart in `charts/lumios/`, see `deploy/README.md`.
+
+Every pod of the chart runs as the ServiceAccount `<fullname>` (the `pre-upgrade` migrate hook as its own hook account `<fullname>-migrate`) with `automountServiceAccountToken: false`, so no pod gets a Kubernetes API token; the chart has no Role or RoleBinding. CI `helm-lint` fails on a pod template without both.
 
 ---
 

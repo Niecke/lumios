@@ -4,7 +4,7 @@ import sys
 from unittest.mock import MagicMock
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError
 
 from services import storage
 
@@ -17,7 +17,7 @@ def _not_found():
 def fake_client(app, monkeypatch):
     client = MagicMock()
     monkeypatch.setattr(storage, "_client", client)
-    monkeypatch.setattr(storage, "_bucket_verified", False)
+    monkeypatch.setattr(storage, "_check_client", client)
     return client
 
 
@@ -34,32 +34,70 @@ def test_default_s3_endpoint(app, monkeypatch):
     assert result.stdout.strip() == "http://s3:7070"
 
 
-def test_ensure_bucket_creates_missing_bucket_and_sets_cors(fake_client, monkeypatch):
-    monkeypatch.setattr(storage, "DEBUG", True)
-    fake_client.head_bucket.side_effect = _not_found()
-
-    storage.ensure_bucket()
-
-    fake_client.create_bucket.assert_called_once_with(Bucket=storage.S3_BUCKET)
-    fake_client.put_bucket_cors.assert_called_once()
-
-
-def test_ensure_bucket_skips_create_and_cors_when_not_debug(fake_client, monkeypatch):
+def test_check_bucket_heads_configured_bucket_and_never_creates(fake_client, monkeypatch):
     monkeypatch.setattr(storage, "DEBUG", False)
 
-    storage.ensure_bucket()
+    storage.check_bucket()
+
+    fake_client.head_bucket.assert_called_once_with(Bucket=storage.S3_BUCKET)
+    fake_client.create_bucket.assert_not_called()
+    fake_client.put_bucket_cors.assert_not_called()
+
+
+@pytest.mark.parametrize("debug", [True, False])
+def test_check_bucket_raises_on_missing_bucket_without_creating(fake_client, monkeypatch, debug):
+    monkeypatch.setattr(storage, "DEBUG", debug)
+    fake_client.head_bucket.side_effect = _not_found()
+
+    with pytest.raises(ClientError):
+        storage.check_bucket()
 
     fake_client.create_bucket.assert_not_called()
     fake_client.put_bucket_cors.assert_not_called()
 
 
-def test_ensure_bucket_is_cached_after_first_call(fake_client, monkeypatch):
+def test_check_bucket_raises_when_endpoint_unreachable(fake_client, monkeypatch):
     monkeypatch.setattr(storage, "DEBUG", False)
+    fake_client.head_bucket.side_effect = EndpointConnectionError(endpoint_url="http://s3:7070")
 
-    storage.ensure_bucket()
-    storage.ensure_bucket()
+    with pytest.raises(BotoCoreError):
+        storage.check_bucket()
 
-    fake_client.head_bucket.assert_called_once()
+
+def test_check_client_has_short_timeouts_and_no_retries():
+    config = storage._check_client.meta.config
+
+    assert config.connect_timeout == storage.CHECK_TIMEOUT_SECONDS == 10
+    assert config.read_timeout == 10
+    assert config.retries["total_max_attempts"] == 1
+    # The regular client keeps botocore's defaults.
+    assert storage._client.meta.config.connect_timeout == 60
+
+
+def test_check_bucket_sets_dev_cors_only_in_debug(fake_client, monkeypatch):
+    monkeypatch.setattr(storage, "DEBUG", True)
+
+    storage.check_bucket()
+
+    fake_client.put_bucket_cors.assert_called_once()
+    assert fake_client.put_bucket_cors.call_args.kwargs["Bucket"] == storage.S3_BUCKET
+
+
+def test_storage_code_never_creates_buckets():
+    app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    repo_dir = os.path.dirname(os.path.dirname(app_dir))
+    offenders = []
+    for root in (app_dir, os.path.join(repo_dir, "pentest")):
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in ("tests", "__pycache__", ".venv")]
+            for name in filenames:
+                if not name.endswith(".py") or name.startswith("test_"):
+                    continue
+                path = os.path.join(dirpath, name)
+                with open(path, encoding="utf-8") as fh:
+                    if "create_bucket" in fh.read():
+                        offenders.append(path)
+    assert offenders == []
 
 
 def test_set_bucket_cors_swallows_errors(fake_client):
@@ -117,6 +155,107 @@ def test_get_presigned_download_url_formats_disposition(app, monkeypatch):
     assert storage.get_presigned_download_url("k", 'a "b".jpg') == "https://signed"
     params = public.generate_presigned_url.call_args.kwargs["Params"]
     assert params["ResponseContentDisposition"] == storage.format_content_disposition('a "b".jpg')
+
+
+def _paginate(fake_client, pages):
+    paginator = MagicMock()
+    paginator.paginate.return_value = pages
+    fake_client.get_paginator.return_value = paginator
+    return paginator
+
+
+def test_delete_prefix_deletes_every_page(fake_client):
+    paginator = _paginate(
+        fake_client,
+        [
+            {"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]},
+            {"Contents": [{"Key": "gdpr-exports/12/c.zip"}]},
+        ],
+    )
+    fake_client.delete_objects.return_value = {}
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 3
+
+    fake_client.get_paginator.assert_called_once_with("list_objects_v2")
+    paginator.paginate.assert_called_once_with(
+        Bucket=storage.S3_BUCKET, Prefix="gdpr-exports/12/"
+    )
+    calls = fake_client.delete_objects.call_args_list
+    assert len(calls) == 2
+    assert calls[0].kwargs == {
+        "Bucket": storage.S3_BUCKET,
+        "Delete": {
+            "Objects": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}],
+            "Quiet": True,
+        },
+    }
+    assert calls[1].kwargs["Delete"]["Objects"] == [{"Key": "gdpr-exports/12/c.zip"}]
+
+
+def test_delete_prefix_empty_listing(fake_client):
+    _paginate(fake_client, [{"KeyCount": 0}])
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 0
+    fake_client.delete_objects.assert_not_called()
+
+
+def test_delete_prefix_counts_only_deleted_keys(fake_client):
+    _paginate(
+        fake_client,
+        [{"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]}],
+    )
+    fake_client.delete_objects.return_value = {
+        "Errors": [{"Key": "gdpr-exports/12/b.zip", "Code": "AccessDenied"}]
+    }
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 1
+
+
+def test_delete_prefix_logs_every_failed_key(fake_client, caplog):
+    _paginate(
+        fake_client,
+        [{"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]}],
+    )
+    fake_client.delete_objects.return_value = {
+        "Errors": [
+            {"Key": "gdpr-exports/12/a.zip", "Code": "AccessDenied"},
+            {"Key": "gdpr-exports/12/b.zip", "Code": "InternalError"},
+        ]
+    }
+
+    with caplog.at_level("WARNING"):
+        assert storage.delete_prefix("gdpr-exports/12/") == 0
+
+    assert "gdpr-exports/12/a.zip" in caplog.text
+    assert "gdpr-exports/12/b.zip" in caplog.text
+
+
+def test_delete_prefix_falls_back_to_single_deletes(fake_client):
+    _paginate(
+        fake_client,
+        [{"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]}],
+    )
+    fake_client.delete_objects.side_effect = ClientError(
+        {"Error": {"Code": "NotImplemented"}}, "DeleteObjects"
+    )
+    fake_client.delete_object.side_effect = [
+        None,
+        ClientError({"Error": {"Code": "AccessDenied"}}, "DeleteObject"),
+    ]
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 1
+
+    assert [c.kwargs["Key"] for c in fake_client.delete_object.call_args_list] == [
+        "gdpr-exports/12/a.zip",
+        "gdpr-exports/12/b.zip",
+    ]
+
+
+@pytest.mark.parametrize("prefix", ["", "/", "gdpr-exports/12"])
+def test_delete_prefix_rejects_unsafe_prefix(fake_client, prefix):
+    with pytest.raises(ValueError):
+        storage.delete_prefix(prefix)
+    fake_client.get_paginator.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import uuid as uuid_module
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from PIL import Image as PilImage
@@ -19,6 +20,9 @@ from config import (
     VIDEO_EXTENSIONS,
     VIDEO_JOB_TIMEOUT_SECONDS,
 )
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
 from models import db, Video, VideoProcessingStatus, AuditLogType
 from services.audit import write_audit_log
 from services import storage
@@ -31,6 +35,62 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 THUMB_SIZE = 600
+
+# Lifetime of the presigned PUT URL handed out by init. A row still `uploading`
+# after it can no longer receive its file: the quota ignores it, and the
+# expire_unfinalized_videos job deletes it once the grace period has passed too
+# (the grace lets a PUT that started just before expiry still be finalized).
+VIDEO_UPLOAD_URL_TTL_SECONDS = 3600
+VIDEO_UPLOAD_EXPIRY_GRACE_SECONDS = 900
+
+
+def stale_upload_cutoff(now: datetime | None = None) -> datetime:
+    """Naive UTC time before which an `uploading` row's upload URL has expired."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
+    return now - timedelta(seconds=VIDEO_UPLOAD_URL_TTL_SECONDS)
+
+
+def expired_upload_cutoff(now: datetime | None = None) -> datetime:
+    """Naive UTC time before which an `uploading` row is past URL TTL + grace.
+
+    Such a row is deleted by expire_unfinalized_uploads and finalize rejects it.
+    """
+    return stale_upload_cutoff(now) - timedelta(
+        seconds=VIDEO_UPLOAD_EXPIRY_GRACE_SECONDS
+    )
+
+
+def _naive_utc(value: datetime) -> datetime:
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def upload_url_expired(video: "Video", now: datetime | None = None) -> bool:
+    """True once the presigned PUT URL of this video has expired."""
+    return _naive_utc(video.created_at) < stale_upload_cutoff(now)
+
+
+def upload_expired_for_good(video: "Video", now: datetime | None = None) -> bool:
+    """True once the row is past URL TTL + grace and may no longer be finalized."""
+    return _naive_utc(video.created_at) < expired_upload_cutoff(now)
+
+
+def select_video_for_finalize(*conditions):
+    """SELECT of one video for finalize, row-locked until the finalize commits.
+
+    The lock serialises finalize with expire_unfinalized_uploads: the job skips a
+    locked row, and a finalize waiting on the job's lock finds the row gone.
+    populate_existing re-reads the status after waiting on the lock.
+    """
+    return (
+        select(Video)
+        .where(*conditions)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
 STEP_DOWNLOADING = "Downloading"
 STEP_PROBING = "Probing & thumbnail"
@@ -91,8 +151,9 @@ def init_video_upload(
     s3_key = f"{video_uuid}.{ext}"
     original_path = f"photos/{owner.id}/{library.id}/originals/{s3_key}"
 
-    storage.ensure_bucket()
-    upload_url = storage.create_presigned_put_url(original_path, content_type, expires_in=3600)
+    upload_url = storage.create_presigned_put_url(
+        original_path, content_type, expires_in=VIDEO_UPLOAD_URL_TTL_SECONDS
+    )
 
     video = Video(
         uuid=video_uuid,
@@ -115,6 +176,70 @@ def init_video_upload(
     )
     db.session.commit()
     return video, upload_url
+
+
+EXPIRE_BATCH_SIZE = 100
+
+
+def expire_unfinalized_uploads(now: datetime | None = None) -> int:
+    """Hard-delete `uploading` rows whose upload URL expired more than the grace ago.
+
+    Soft-deleted rows are included. The original object (if a PUT ever landed) is
+    deleted first; if that fails the row stays and the next run tries again.
+    Rows are taken in batches of EXPIRE_BATCH_SIZE with `FOR UPDATE SKIP LOCKED`
+    and each batch is committed on its own: a row a finalize holds is skipped
+    (it is no longer `uploading` afterwards), and a finalize that waits on this
+    job's lock finds the row gone and answers 404.
+    Returns the number of deleted rows.
+    """
+    cutoff = expired_upload_cutoff(now)
+
+    deleted = 0
+    last_id = 0
+    libraries: dict[int, tuple[str, int]] = {}
+    while True:
+        videos = (
+            db.session.execute(
+                select(Video)
+                .where(
+                    Video.processing_status == VideoProcessingStatus.uploading,
+                    Video.created_at < cutoff,
+                    Video.id > last_id,
+                )
+                .order_by(Video.id)
+                .limit(EXPIRE_BATCH_SIZE)
+                .with_for_update(skip_locked=True)
+                .options(selectinload(Video.library))
+            )
+            .scalars()
+            .all()
+        )
+        if not videos:
+            break
+        last_id = videos[-1].id
+
+        for video in videos:
+            try:
+                storage.delete_object(video.storage_path("originals"))
+            except Exception:
+                logger.warning(
+                    "Could not delete object of unfinalized video %s, retrying next run",
+                    video.uuid,
+                )
+                continue
+            library = video.library
+            libraries[library.id] = (library.uuid, library.user_id)
+            db.session.delete(video)
+            deleted += 1
+
+        db.session.commit()
+
+    for library_uuid, user_id in libraries.values():
+        cache_delete_pattern(f"public:library:{library_uuid}:*")
+        cache_delete(f"user:storage:{user_id}")
+
+    logger.info("Expired %d unfinalized video upload(s)", deleted)
+    return deleted
 
 
 def finalize_video_upload(video: "Video") -> None:
