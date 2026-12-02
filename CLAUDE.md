@@ -150,7 +150,7 @@ python3 /entrypoint.py worker --queue video --concurrency 1   # run a pipeline's
 python -m procrastinate --app=worker.worker_app shell         # inspect/retry jobs (from app/)
 
 # CLI commands (registered in main.py)
-flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 1 year
+flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 30 days (`ACCOUNT_RETENTION_DAYS` in config.py)
 flask purge-audit-logs                   # Purge audit logs older than 90 days
 flask purge-notifications                # Purge notifications seen more than NOTIFICATION_RETENTION_DAYS (90) days ago
 flask apply-agb-acceptance               # Apply AGB acceptance after effective date (manual run; the default worker does it daily at 03:00 UTC)
@@ -334,7 +334,7 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 **agb_updates** — `id, version, summary, notified_at (indexed), effective_at, applied_at`
 
 ### Rules
-- `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 1 year via `flask purge-deleted-accounts`.
+- `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 30 days (`ACCOUNT_RETENTION_DAYS`, `config.py`) via `flask purge-deleted-accounts`; until then `/admin/users` lists soft-deleted users with a `Deleted` badge and their purge date (only the GDPR export is offered for them).
 - `archived_at` on libraries is currently not set by any lifecycle job (the column exists, nothing populates it; issue #435 was closed as not planned). The object storage provider has no storage tiers, so there is no lifecycle rule either; the column stays unused.
 - Audit logs retain for 90 days then are purged via `flask purge-audit-logs` (IP address is personal data under GDPR).
 - Seen notifications are deleted `NOTIFICATION_RETENTION_DAYS` (90) days after `seen_at` by `flask purge-notifications`; unseen notifications are kept.
@@ -768,7 +768,7 @@ lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumio
 - Application data (database, object storage) lives on Hetzner in the EU
 - Audit logs contain IP address → personal data → purge after 90 days
 - Customer sessions are anonymous — no name or email collected
-- Photographer right-to-erasure: soft-delete → hard-delete after 1 year
+- Photographer right-to-erasure: soft-delete → hard-delete after 30 days
 - AGB (Terms of Service) acceptance tracked per user (`agb_accepted_at`, `agb_version`)
 - DPAs required with the processors in use: Hetzner, Cloudflare, Brevo, Sentry, and Google Cloud for the off-site backups (#411). All are listed in `landingpage/src/datenschutz.html` and `avv.html`; keep them in step when a processor changes
 - Privacy policy + Impressum pages required before go-live
