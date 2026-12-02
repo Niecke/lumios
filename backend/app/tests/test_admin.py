@@ -504,26 +504,13 @@ class TestAdminGdprExport:
         client.post("/admin/user_gdpr_export/99999", follow_redirects=True)
         assert calls == []
 
-    def test_gdpr_export_audit_log_with_ip_when_queued(
-        self, client, admin_user, regular_user, monkeypatch
-    ):
-        self._patch_enqueue(monkeypatch, ("queued", "k"))
-        login_admin(client, admin_user)
-        client.post(
-            f"/admin/user_gdpr_export/{regular_user.id}",
-            follow_redirects=True,
-            environ_base={"REMOTE_ADDR": "203.0.113.7"},
-        )
-        (entry,) = _audit_entries(AuditLogType.gdpr_export)
-        assert entry.creator_id == admin_user.id
-        assert entry.related_object_type == "user"
-        assert entry.related_object_id == str(regular_user.id)
-        assert entry.ip_address == "203.0.113.7"
-
-    @pytest.mark.parametrize("status", [("already_queued", None), ("error", None)])
-    def test_gdpr_export_no_audit_log_when_not_queued(
+    @pytest.mark.parametrize(
+        "status", [("queued", "k"), ("already_queued", None), ("error", None)]
+    )
+    def test_gdpr_export_route_writes_no_audit_log(
         self, client, admin_user, regular_user, monkeypatch, status
     ):
+        # The job writes the row after a successful upload, never the route.
         self._patch_enqueue(monkeypatch, status)
         login_admin(client, admin_user)
         client.post(
