@@ -440,7 +440,8 @@ Videos are gated by `VIDEO_UPLOADS_ENABLED` and capped by `MAX_VIDEO_FILE_SIZE` 
 2. **Upload** — the client PUTs the file straight to S3.
 3. **Finalize** — `POST .../videos/<uuid>/finalize` checks the object exists in storage, sets `processing`, and defers a `process_video` job on the `video` queue (see Background Worker).
 4. **Process** — the `video` worker runs the job: ffmpeg probes metadata (duration, codecs, bitrate, `hevc_warning`) and extracts one frame, Pillow writes a 600px JPEG thumbnail. Status ends as `ready`, or `failed` after the last retry. A video that is already `ready` is left alone, so a re-run is harmless.
-5. **Serving** — there is no preview transcode. Originals are streamed to customers; the thumbnail is the only derived file.
+5. **Expiry** — the presigned PUT URL lives `VIDEO_UPLOAD_URL_TTL_SECONDS` (1 h). A row still `uploading` after that no longer counts toward the media limit or the storage quota (`services/quota.py`), and the `expire_unfinalized_videos` job deletes it (and any object) once `VIDEO_UPLOAD_EXPIRY_GRACE_SECONDS` (15 min) more have passed; a finalize after that gets 404.
+6. **Serving** — there is no preview transcode. Originals are streamed to customers; the thumbnail is the only derived file.
 
 ### Background Worker
 
@@ -448,7 +449,7 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 
 | Queue | Deployment | Concurrency | Used for |
 |---|---|---|---|
-| `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only) |
+| `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only); the periodic `expire_unfinalized_videos` task (every 15 min: `services/videos.py::expire_unfinalized_uploads` hard-deletes videos still `uploading` 75 min after init, soft-deleted ones included, and their `originals/` object first; a failed object delete keeps the row for the next run; logs the count only) |
 | `video` | `worker-video` | 1 | `process_video`: ffmpeg probe + thumbnail |
 | `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); image thumbnails/previews will follow (#521) |
 
