@@ -179,6 +179,38 @@ def delete_object(key: str) -> None:
     _client.delete_object(Bucket=S3_BUCKET, Key=key)
 
 
+def delete_prefix(prefix: str) -> int:
+    """Delete every object whose key starts with prefix; return the number of keys deleted.
+
+    The prefix must end in "/" so that "gdpr-exports/12/" never matches
+    "gdpr-exports/123/". One DeleteObjects call per listing page (at most 1000 keys,
+    the same limit as DeleteObjects).
+    """
+    if not prefix or not prefix.endswith("/") or prefix == "/":
+        raise ValueError("prefix must be non-empty and end in '/'")
+    deleted = 0
+    paginator = _client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=prefix):
+        keys = [obj["Key"] for obj in page.get("Contents", [])]
+        if not keys:
+            continue
+        response = _client.delete_objects(
+            Bucket=S3_BUCKET,
+            Delete={"Objects": [{"Key": k} for k in keys], "Quiet": True},
+        )
+        errors = response.get("Errors", []) if isinstance(response, dict) else []
+        if errors:
+            logging.getLogger(__name__).warning(
+                "delete_prefix: %d of %d key(s) under %s not deleted, first error: %s",
+                len(errors),
+                len(keys),
+                prefix,
+                errors[0].get("Code"),
+            )
+        deleted += len(keys) - len(errors)
+    return deleted
+
+
 def get_object_bytes(key: str) -> bytes:
     """Download an object from object storage and return its raw bytes."""
     response = _client.get_object(Bucket=S3_BUCKET, Key=key)

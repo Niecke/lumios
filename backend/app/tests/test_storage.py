@@ -117,3 +117,64 @@ def test_get_presigned_download_url_formats_disposition(app, monkeypatch):
     assert storage.get_presigned_download_url("k", 'a "b".jpg') == "https://signed"
     params = public.generate_presigned_url.call_args.kwargs["Params"]
     assert params["ResponseContentDisposition"] == storage.format_content_disposition('a "b".jpg')
+
+
+def _paginate(fake_client, pages):
+    paginator = MagicMock()
+    paginator.paginate.return_value = pages
+    fake_client.get_paginator.return_value = paginator
+    return paginator
+
+
+def test_delete_prefix_deletes_every_page(fake_client):
+    paginator = _paginate(
+        fake_client,
+        [
+            {"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]},
+            {"Contents": [{"Key": "gdpr-exports/12/c.zip"}]},
+        ],
+    )
+    fake_client.delete_objects.return_value = {}
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 3
+
+    fake_client.get_paginator.assert_called_once_with("list_objects_v2")
+    paginator.paginate.assert_called_once_with(
+        Bucket=storage.S3_BUCKET, Prefix="gdpr-exports/12/"
+    )
+    calls = fake_client.delete_objects.call_args_list
+    assert len(calls) == 2
+    assert calls[0].kwargs == {
+        "Bucket": storage.S3_BUCKET,
+        "Delete": {
+            "Objects": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}],
+            "Quiet": True,
+        },
+    }
+    assert calls[1].kwargs["Delete"]["Objects"] == [{"Key": "gdpr-exports/12/c.zip"}]
+
+
+def test_delete_prefix_empty_listing(fake_client):
+    _paginate(fake_client, [{"KeyCount": 0}])
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 0
+    fake_client.delete_objects.assert_not_called()
+
+
+def test_delete_prefix_counts_only_deleted_keys(fake_client):
+    _paginate(
+        fake_client,
+        [{"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]}],
+    )
+    fake_client.delete_objects.return_value = {
+        "Errors": [{"Key": "gdpr-exports/12/b.zip", "Code": "AccessDenied"}]
+    }
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 1
+
+
+@pytest.mark.parametrize("prefix", ["", "/", "gdpr-exports/12"])
+def test_delete_prefix_rejects_unsafe_prefix(fake_client, prefix):
+    with pytest.raises(ValueError):
+        storage.delete_prefix(prefix)
+    fake_client.get_paginator.assert_not_called()
