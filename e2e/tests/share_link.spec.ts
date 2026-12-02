@@ -364,4 +364,47 @@ test.describe("customer gallery header", () => {
     expect(box?.height).toBe(64);
     await expectNoSidewaysScroll(page);
   });
+
+  // The title must never be drawn over the buttons in the one-row header.
+  async function expectTitleClearOfButtons(page: Page) {
+    const header = page.locator("header.app-bar");
+    const title = await header.locator(".app-bar__title").boundingBox();
+    const finish = await header
+      .locator('button[title="Ihre Auswahl als abgeschlossen markieren"]')
+      .boundingBox();
+    const heart = await header.locator("button.btn").first().boundingBox();
+    expect(title && finish && heart).toBeTruthy();
+    const buttonsLeft = Math.min(finish!.x, heart!.x);
+    expect(title!.x + title!.width).toBeLessThanOrEqual(buttonsLeft);
+    expect(title!.width).toBeGreaterThan(60);
+  }
+
+  for (const [width, label] of [
+    [760, "Abschließen (1)"],
+    [1024, "Auswahl abschließen"],
+  ] as const) {
+    test(`keeps the title clear of the buttons at ${width}px`, async ({ page }) => {
+      await openGallery(page, headerLibraryUuid, width);
+      const header = page.locator("header.app-bar");
+      await expect(
+        header.locator('button[title="Ihre Auswahl als abgeschlossen markieren"]'),
+      ).toContainText(label, { useInnerText: true });
+      const box = await header.boundingBox();
+      expect(box?.height).toBe(64);
+      await expectNoSidewaysScroll(page);
+      await expectTitleClearOfButtons(page);
+    });
+  }
+
+  test("keeps the title readable at 600px with two-digit like counts", async ({ page, request }) => {
+    const lib = await createLibrary(request, 12);
+    try {
+      await likeAll(request, lib.uuid, lib.imageUuids);
+      await openGallery(page, lib.uuid, 600);
+      await expectNoSidewaysScroll(page);
+      await expectTitleClearOfButtons(page);
+    } finally {
+      await request.delete(`${API}/libraries/${lib.id}`, { headers: bearer(token) });
+    }
+  });
 });

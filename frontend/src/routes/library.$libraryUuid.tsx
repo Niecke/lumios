@@ -1358,7 +1358,7 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
           </div>
           {isFinished && (
             <span className="reviewed-chip" title={t("libraries.reviewed")}>
-              <span className="material-icons">check_circle</span>
+              <span className="material-icons" aria-hidden="true">check_circle</span>
               <span className="reviewed-chip__text">{t("libraries.reviewed")}</span>
             </span>
           )}

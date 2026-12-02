@@ -184,8 +184,15 @@ body {
     padding: 0.1rem 0.35rem;
   }
 
+  /* Hidden visually only, so screen readers still announce "Reviewed". */
   .app-bar--public .reviewed-chip__text {
-    display: none;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .app-bar--public .app-bar__label-long {
@@ -197,10 +204,11 @@ body {
   }
 }
 
-/* Landscape phones and small tablets: still one row, but the long labels do
-   not fit next to the brand and the switcher yet, and the title takes the
-   space left between them instead of being centred over the buttons. */
-@media (min-width: 600px) and (max-width: 759px) {
+/* Landscape phones, tablets and laptops: one 64 px row, but the title is an
+   in-flow item that takes the space left between the brand and the buttons,
+   so it can never be drawn over them. The absolutely centred desktop title
+   only clears the German buttons from about 1440 px. */
+@media (min-width: 600px) and (max-width: 1439px) {
   .app-bar--public .app-bar__title {
     position: static;
     transform: none;
@@ -208,6 +216,34 @@ body {
     flex: 1 1 auto;
     min-width: 0;
     text-align: center;
+  }
+
+  .app-bar--public .app-bar__row--main > :not(.app-bar__title) {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+}
+
+/* Up to 899 px the long labels leave the title (almost) no room: short labels,
+   compact buttons and an icon-only reviewed chip, as on phones. */
+@media (min-width: 600px) and (max-width: 899px) {
+  .app-bar--public .app-bar__row--main .btn {
+    padding-left: 0.6rem;
+    padding-right: 0.6rem;
+  }
+
+  .app-bar--public .reviewed-chip {
+    padding: 0.1rem 0.35rem;
+  }
+
+  .app-bar--public .reviewed-chip__text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .app-bar--public .app-bar__label-long {
