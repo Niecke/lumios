@@ -40,6 +40,7 @@ spec:
       annotations:
         checksum/credentials: {{ printf "%s|%s|%s|%s|%s|%s|%s" $pw $secretKey $jwt $.Values.s3.accessKey $.Values.s3.secretKey $.Values.backend.mail.brevoApiKey $.Values.backend.google.clientSecret | sha256sum }}
     spec:
+      {{- include "lumios.podServiceAccount" (include "lumios.fullname" $) | nindent 6 }}
       {{- with (default $.Values.priorityClassName $worker.priorityClassName) }}
       priorityClassName: {{ . | quote }}
       {{- end }}
