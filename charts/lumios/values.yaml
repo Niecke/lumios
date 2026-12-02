@@ -257,6 +257,15 @@ migration:
       memory: 256Mi
 
 # ---------------------------------------------------------------------------
+# Metrics — Prometheus /metrics of the backend (Gunicorn master) and of every
+# worker pod, on this port. The backend Service and the headless
+# <release>-workers-metrics Service expose it as port `metrics`; no Ingress
+# routes it.
+# ---------------------------------------------------------------------------
+metrics:
+  port: 9090
+
+# ---------------------------------------------------------------------------
 # Monitoring — the read-only PostgreSQL role the cluster's postgres_exporter
 # logs in with. A post-install/post-upgrade hook Job creates or updates it.
 # ---------------------------------------------------------------------------
