@@ -11,6 +11,7 @@ from services.login_protection import (
     is_login_blocked,
     record_login_failure,
 )
+from services.metrics import record_login
 
 
 class AuthError(Exception):
@@ -29,6 +30,16 @@ def login_password(email: str, password: str, ip: str | None = None) -> User:
     Raises a 429 ``AuthError`` before any DB lookup or password hashing when the
     client IP is blocked after too many failed attempts.
     """
+    try:
+        user = _login_password(email, password, ip)
+    except AuthError as e:
+        record_login("locked" if e.status == 429 else "failure")
+        raise
+    record_login("success")
+    return user
+
+
+def _login_password(email: str, password: str, ip: str | None) -> User:
     blocked, remaining = is_login_blocked(ip)
     if blocked:
         minutes = max(1, (remaining + 59) // 60)
@@ -65,6 +76,16 @@ def login_password(email: str, password: str, ip: str | None = None) -> User:
 
 def login_google(userinfo: dict) -> User:
     """Verify Google userinfo and return the User. Caller decides what to do with the session."""
+    try:
+        user = _login_google(userinfo)
+    except AuthError:
+        record_login("failure")
+        raise
+    record_login("success")
+    return user
+
+
+def _login_google(userinfo: dict) -> User:
     email = userinfo.get("email")
     google_sub = userinfo.get("sub")
 

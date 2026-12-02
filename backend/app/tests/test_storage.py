@@ -155,3 +155,191 @@ def test_get_presigned_download_url_formats_disposition(app, monkeypatch):
     assert storage.get_presigned_download_url("k", 'a "b".jpg') == "https://signed"
     params = public.generate_presigned_url.call_args.kwargs["Params"]
     assert params["ResponseContentDisposition"] == storage.format_content_disposition('a "b".jpg')
+
+
+# ---------------------------------------------------------------------------
+# upload_stream
+# ---------------------------------------------------------------------------
+
+
+def _multipart_client(fake_client):
+    fake_client.create_multipart_upload.return_value = {"UploadId": "up-1"}
+    fake_client.upload_part.side_effect = lambda **kw: {"ETag": f"etag-{kw['PartNumber']}"}
+    return fake_client
+
+
+def test_upload_stream_small_input_uses_put_object(fake_client):
+    storage.upload_stream([b"abc", b"def"], "k.zip", "application/zip", part_size=10)
+
+    fake_client.put_object.assert_called_once()
+    kwargs = fake_client.put_object.call_args.kwargs
+    assert kwargs["Key"] == "k.zip"
+    assert bytes(kwargs["Body"]) == b"abcdef"
+    assert kwargs["ContentType"] == "application/zip"
+    fake_client.create_multipart_upload.assert_not_called()
+    fake_client.upload_part.assert_not_called()
+    fake_client.complete_multipart_upload.assert_not_called()
+
+
+def test_upload_stream_empty_input_puts_empty_object(fake_client):
+    storage.upload_stream(iter(()), "k.zip", "application/zip", part_size=10)
+
+    fake_client.put_object.assert_called_once()
+    assert bytes(fake_client.put_object.call_args.kwargs["Body"]) == b""
+    fake_client.create_multipart_upload.assert_not_called()
+
+
+def test_upload_stream_multipart_splits_into_exact_parts(fake_client):
+    client = _multipart_client(fake_client)
+    chunks = [b"0123", b"456789abcdefghijklmnop", b"q", b"rstuvwxyzABCDE"]
+    data = b"".join(chunks)
+
+    storage.upload_stream(chunks, "big.zip", "application/zip", part_size=10)
+
+    client.create_multipart_upload.assert_called_once()
+    create = client.create_multipart_upload.call_args.kwargs
+    assert create["Key"] == "big.zip"
+    assert create["ContentType"] == "application/zip"
+
+    calls = [c.kwargs for c in client.upload_part.call_args_list]
+    bodies = [bytes(c["Body"]) for c in calls]
+    assert len(data) == 41
+    assert [c["PartNumber"] for c in calls] == [1, 2, 3, 4, 5]
+    assert all(c["UploadId"] == "up-1" for c in calls)
+    assert [len(b) for b in bodies] == [10, 10, 10, 10, 1]
+    assert b"".join(bodies) == data
+
+    complete = client.complete_multipart_upload.call_args.kwargs
+    assert complete["UploadId"] == "up-1"
+    assert complete["MultipartUpload"] == {
+        "Parts": [{"ETag": f"etag-{n}", "PartNumber": n} for n in (1, 2, 3, 4, 5)]
+    }
+    client.put_object.assert_not_called()
+    client.abort_multipart_upload.assert_not_called()
+
+
+def test_upload_stream_exact_multiple_has_no_empty_last_part(fake_client):
+    client = _multipart_client(fake_client)
+
+    storage.upload_stream([b"x" * 20], "k", "application/zip", part_size=10)
+
+    assert client.upload_part.call_count == 2
+    client.complete_multipart_upload.assert_called_once()
+
+
+def test_upload_stream_aborts_when_upload_part_fails(fake_client):
+    client = _multipart_client(fake_client)
+    client.upload_part.side_effect = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        storage.upload_stream([b"x" * 25], "k", "application/zip", part_size=10)
+
+    client.abort_multipart_upload.assert_called_once()
+    assert client.abort_multipart_upload.call_args.kwargs["UploadId"] == "up-1"
+    client.complete_multipart_upload.assert_not_called()
+
+
+def test_upload_stream_aborts_when_chunk_iterator_fails(fake_client):
+    client = _multipart_client(fake_client)
+
+    def chunks():
+        yield b"x" * 15
+        raise OSError("source broke")
+
+    with pytest.raises(OSError, match="source broke"):
+        storage.upload_stream(chunks(), "k", "application/zip", part_size=10)
+
+    client.abort_multipart_upload.assert_called_once()
+    client.complete_multipart_upload.assert_not_called()
+    client.put_object.assert_not_called()
+
+
+def test_upload_stream_iterator_failure_before_multipart_uploads_nothing(fake_client):
+    def chunks():
+        yield b"abc"
+        raise OSError("source broke")
+
+    with pytest.raises(OSError):
+        storage.upload_stream(chunks(), "k", "application/zip", part_size=10)
+
+    fake_client.put_object.assert_not_called()
+    fake_client.create_multipart_upload.assert_not_called()
+    fake_client.abort_multipart_upload.assert_not_called()
+
+
+def test_upload_stream_abort_failure_still_raises_original(fake_client):
+    client = _multipart_client(fake_client)
+    client.complete_multipart_upload.side_effect = RuntimeError("complete failed")
+    client.abort_multipart_upload.side_effect = RuntimeError("abort failed")
+
+    with pytest.raises(RuntimeError, match="complete failed"):
+        storage.upload_stream([b"x" * 15], "k", "application/zip", part_size=10)
+
+
+def test_upload_stream_fails_fast_at_the_part_limit(fake_client, monkeypatch):
+    client = _multipart_client(fake_client)
+    monkeypatch.setattr(storage, "UPLOAD_STREAM_MAX_PARTS", 3)
+    pulled = []
+
+    def chunks():
+        for i in range(10):
+            pulled.append(i)
+            yield b"x" * 10
+
+    with pytest.raises(ValueError, match="more than 3 parts"):
+        storage.upload_stream(chunks(), "k", "application/zip", part_size=10)
+
+    assert client.upload_part.call_count == 3
+    # Stops at the limit, not after reading the whole stream
+    assert len(pulled) == 4
+    client.abort_multipart_upload.assert_called_once()
+    client.complete_multipart_upload.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# abort_multipart_uploads
+# ---------------------------------------------------------------------------
+
+
+def test_abort_multipart_uploads_aborts_every_key_with_the_prefix(fake_client):
+    paginator = fake_client.get_paginator.return_value
+    paginator.paginate.return_value = [
+        {"Uploads": [{"Key": "exp/1-part01.zip", "UploadId": "a"}]},
+        {
+            "Uploads": [
+                {"Key": "exp/other.zip", "UploadId": "b"},
+                {"Key": "exp/1-part02.zip", "UploadId": "c"},
+            ]
+        },
+        {},
+    ]
+
+    assert storage.abort_multipart_uploads("exp/1-part") == 2
+
+    fake_client.get_paginator.assert_called_once_with("list_multipart_uploads")
+    assert paginator.paginate.call_args.kwargs["Prefix"] == "exp/1-part"
+    aborted = [
+        (c.kwargs["Key"], c.kwargs["UploadId"])
+        for c in fake_client.abort_multipart_upload.call_args_list
+    ]
+    assert aborted == [("exp/1-part01.zip", "a"), ("exp/1-part02.zip", "c")]
+
+
+def test_abort_multipart_uploads_none_open(fake_client):
+    fake_client.get_paginator.return_value.paginate.return_value = [{}]
+
+    assert storage.abort_multipart_uploads("exp/1.zip") == 0
+    fake_client.abort_multipart_upload.assert_not_called()
+
+
+def test_list_keys_returns_all_pages(fake_client):
+    paginator = fake_client.get_paginator.return_value
+    paginator.paginate.return_value = [
+        {"Contents": [{"Key": "exp/1-part01.zip"}]},
+        {"Contents": [{"Key": "exp/1-part02.zip"}, {"Key": "exp/2.zip"}]},
+        {},
+    ]
+
+    assert storage.list_keys("exp/1-part") == ["exp/1-part01.zip", "exp/1-part02.zip"]
+    fake_client.get_paginator.assert_called_with("list_objects_v2")
+    assert paginator.paginate.call_args.kwargs["Prefix"] == "exp/1-part"

@@ -39,6 +39,7 @@ const EXACT: Record<string, string> = {
   "Unable to submit ticket. Please try again later.": "errors.ticketSubmitFailed",
   "Unable to submit feedback. Please try again later.": "errors.feedbackSubmitFailed",
   "Missing credential": "errors.missingCredential",
+  "Invalid sign-in request": "errors.invalidSignInRequest",
   "Could not verify Google token": "errors.googleVerifyFailed",
   "Email and password are required": "errors.emailPasswordRequired",
   "Email is required": "errors.emailRequired",

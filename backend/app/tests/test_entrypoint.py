@@ -10,7 +10,7 @@ ENTRYPOINT = os.path.join(os.path.dirname(__file__), "..", "..", "entrypoint.py"
 
 
 @pytest.fixture
-def entrypoint(monkeypatch):
+def entrypoint(monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location("lumios_entrypoint", ENTRYPOINT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -19,6 +19,8 @@ def entrypoint(monkeypatch):
     monkeypatch.delenv("SEED_TEST_DATA", raising=False)
     monkeypatch.delenv("DEBUG", raising=False)
     monkeypatch.delenv("STORAGE_STARTUP_CHECK", raising=False)
+    # main() empties this directory: never the real /dev/shm/prometheus in a test
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path / "prometheus"))
     return module
 
 
@@ -243,13 +245,32 @@ def fake_worker(entrypoint, monkeypatch):
         start_schema_monitor=start_schema_monitor,
         start_heartbeat=start_heartbeat,
         close_worker_app=lambda: closed.append(True),
+        init_failure_metrics=lambda queue: failure_series.append(queue),
     )
+    failure_series = []
     runs = []
     closed = []
     beats = []
     order = []
     servers = []
     monkeypatch.setattr(entrypoint, "_import_worker", lambda: module)
+
+    def start_metrics_server(port):
+        metrics_events.append(("start", port))
+        return types.SimpleNamespace(shutdown=lambda: metrics_events.append(("shutdown",)))
+
+    metrics_events = []
+    metrics = types.SimpleNamespace(
+        METRICS_PORT=9090,
+        REGISTRY=types.SimpleNamespace(
+            register=lambda collector: metrics_events.append(("register", collector))
+        ),
+        QueueCollector=lambda: "queue-collector",
+        start_metrics_server=start_metrics_server,
+    )
+    monkeypatch.setattr(entrypoint, "_import_metrics", lambda: metrics)
+    module.metrics_events = metrics_events
+    module.failure_series = failure_series
     module.runs = runs
     module.beats = beats
     module.closed = closed
@@ -344,3 +365,56 @@ def test_worker_waits_for_schema_between_database_and_worker_loop(
         "probe_shutdown",
     ]
     assert calls["run"][0] == ["db", "current"]
+
+
+def test_start_runs_gunicorn_with_metrics_config(entrypoint, calls, monkeypatch, tmp_path):
+    multiproc = tmp_path / "prometheus"
+    multiproc.mkdir()
+    (multiproc / "counter_123.db").write_bytes(b"stale")
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py"])
+
+    entrypoint.main()
+
+    args = calls["execv"][0][1]
+    assert args[args.index("-c") + 1] == "/app/gunicorn_conf.py"
+    # stale files of an earlier run would be summed into the new counters
+    assert multiproc.is_dir()
+    assert list(multiproc.iterdir()) == []
+
+
+def test_start_sets_default_multiproc_dir(entrypoint, calls, monkeypatch):
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR")
+    created = []
+    monkeypatch.setattr(entrypoint.shutil, "rmtree", lambda *a, **kw: None)
+    monkeypatch.setattr(entrypoint.os, "makedirs", lambda p, **kw: created.append(p))
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py"])
+
+    entrypoint.main()
+
+    assert os.environ["PROMETHEUS_MULTIPROC_DIR"] == "/dev/shm/prometheus"
+    assert created == ["/dev/shm/prometheus"]
+
+
+def test_worker_starts_and_stops_metrics_server(entrypoint, calls, fake_worker, monkeypatch):
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py", "worker", "--queue", "video"])
+
+    with pytest.raises(SystemExit):
+        entrypoint.main()
+
+    assert fake_worker.metrics_events == [("start", 9090), ("shutdown",)]
+    assert fake_worker.failure_series == ["video"]
+    # a worker pod is one process and uses the default registry
+    assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
+
+
+def test_default_worker_registers_queue_collector(entrypoint, calls, fake_worker, monkeypatch):
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py", "worker", "--queue", "default"])
+
+    with pytest.raises(SystemExit):
+        entrypoint.main()
+
+    assert fake_worker.metrics_events == [
+        ("register", "queue-collector"),
+        ("start", 9090),
+        ("shutdown",),
+    ]
