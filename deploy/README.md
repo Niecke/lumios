@@ -751,12 +751,17 @@ HelmRelease name (`lumios`).
    3. Wait until the build is green: on staging `promote.yml`, which pushes a
       `Deploy <sha> to staging` commit; on production `release.yml`, which
       pushes `Deploy <version> to production`. That Deploy commit is the
-      revision Flux must deploy.
+      revision Flux must deploy. On staging `promote.yml` pushes no Deploy
+      commit when no application code changed (a change of only the
+      `postgres.image` pin in `charts/`; its summary says "Nothing to
+      promote"): then the merge commit itself is the revision, because
+      staging reads the chart and the HelmRelease from git.
    4. Fetch the new revision and check it:
 
       ```bash
       flux reconcile source git lumios -n lumios
-      flux get sources git -A    # revision: the Deploy commit or a later one on main
+      flux get sources git -A    # revision: the Deploy commit (staging without
+                                 # one: the merge commit) or a later one on main
       # production only: the suspended lumios-prod-talos owns the
       # OCIRepository, so apply its new tag from the Deploy commit by hand
       git fetch origin main
@@ -778,11 +783,13 @@ HelmRelease name (`lumios`).
    (`flux get hr <hr> -n <ns>`) and `lumios-postgres-0` is Ready. If the
    HelmRelease is left in a failed state, run
    `flux reconcile hr <hr> -n <ns> --force`. This flow was run on staging on
-   2026-12-02.
+   2026-12-02; the production-only OCIRepository step has not been run yet.
 
 5. Only when the migrate Job has finished and `lumios-postgres-0` is Ready,
    scale the writers to 0 again (the install started them) and restore as in
-   step 3 of "Restoring the database", with `dump-old.sql`. The schema the
+   step 3 of "Restoring the database", with `-n <ns>` instead of `-n lumios`
+   and the dump from step 1 (`dump-old.sql` on staging, `dump.sql` from the
+   archive on production). The schema the
    migrate Job created is dropped first, so it does not matter that it exists.
    Keep the writers at 0 until the restore is done.
 
@@ -800,7 +807,7 @@ HelmRelease name (`lumios`).
    once against the new server and check `pg_up` in Prometheus.
 
 **Rollback.** Revert the image pin to the old major version and repeat steps
-2 to 5 with `dump-old.sql`: the new data directory cannot be read by the old
+2 to 5 with the dump from step 1: the new data directory cannot be read by the old
 server either.
 
 **Local development.** The compose volume holds the old data directory, which
