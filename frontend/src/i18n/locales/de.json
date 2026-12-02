@@ -238,8 +238,8 @@
     "uploadFailed": "Hochladen fehlgeschlagen"
   },
   "public": {
-    "login": "Anmelden",
     "done": "Auswahl abschließen",
+    "doneShort": "Abschließen ({{count}})",
     "doneTitle": "Ihre Auswahl als abgeschlossen markieren",
     "downloadAll": "Alle herunterladen",
     "downloadAllTitle": "Alle Fotos als ZIP herunterladen",

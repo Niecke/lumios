@@ -9,7 +9,7 @@
  * Test data is set up in beforeAll via the authenticated photographer API and
  * torn down in afterAll. No external mocks — real backend + real DB + real Versity Gateway.
  */
-import { test, expect, type APIRequestContext } from "@playwright/test";
+import { test, expect, type APIRequestContext, type Page } from "@playwright/test";
 import {
   API,
   PHOTOGRAPHER_EMAIL,
@@ -198,4 +198,213 @@ test("POST finish on an already-finished library returns 409", async ({
     `${API}/public/libraries/${libraryUuid}/finish`,
   );
   expect(resp.status()).toBe(409);
+});
+
+// ---------------------------------------------------------------------------
+// Customer gallery header in the browser (#737)
+//
+// Needs the frontend container: FRONTEND_URL points at it (e2e-tests.yml sets
+// it). Without it these tests are skipped, so an API-only run still works.
+// The SPA opens in German on a first visit.
+// ---------------------------------------------------------------------------
+
+const FRONTEND_URL = process.env.FRONTEND_URL;
+
+test.describe("customer gallery header", () => {
+  test.skip(!FRONTEND_URL, "FRONTEND_URL not set (frontend container not running)");
+
+  // A long name, so the title has to shrink (ellipsis) on a phone.
+  const LONG_NAME =
+    "Hochzeit Anna und Benedikt im Schlosspark Schönbrunn, Sommer 2026";
+  let headerLibraryId: number;
+  let headerLibraryUuid: string;
+  let headerImageUuid: string;
+
+  async function createLibrary(request: APIRequestContext, imageCount = 1) {
+    const libResp = await request.post(`${API}/libraries`, {
+      headers: bearer(token),
+      data: { name: LONG_NAME },
+    });
+    expect(libResp.status()).toBe(201);
+    const lib = await libResp.json();
+    const patch = await request.patch(`${API}/libraries/${lib.id}`, {
+      headers: bearer(token),
+      data: { download_enabled: true },
+    });
+    expect(patch.status()).toBe(200);
+    const imageUuids: string[] = [];
+    for (let i = 0; i < imageCount; i++) {
+      const upload = await request.post(`${API}/libraries/${lib.id}/images`, {
+        headers: bearer(token),
+        multipart: {
+          file: { name: `test-${i}.jpg`, mimeType: "image/jpeg", buffer: TINY_JPEG },
+        },
+      });
+      expect(upload.status()).toBe(201);
+      imageUuids.push((await upload.json()).uuid as string);
+    }
+    return { id: lib.id as number, uuid: lib.uuid as string, imageUuid: imageUuids[0], imageUuids };
+  }
+
+  async function likeAll(request: APIRequestContext, uuid: string, imageUuids: string[]) {
+    for (const imageUuid of imageUuids) {
+      const like = await request.patch(
+        `${API}/public/libraries/${uuid}/images/${imageUuid}/state`,
+        { data: { customer_state: "liked" } },
+      );
+      expect(like.status()).toBe(200);
+    }
+  }
+
+  test.beforeAll(async ({ request }) => {
+    const lib = await createLibrary(request);
+    headerLibraryId = lib.id;
+    headerLibraryUuid = lib.uuid;
+    headerImageUuid = lib.imageUuid;
+    // One liked photo: the heart counter and the finish button are shown.
+    const like = await request.patch(
+      `${API}/public/libraries/${headerLibraryUuid}/images/${headerImageUuid}/state`,
+      { data: { customer_state: "liked" } },
+    );
+    expect(like.status()).toBe(200);
+  });
+
+  test.afterAll(async ({ request }) => {
+    if (headerLibraryId) {
+      await request.delete(`${API}/libraries/${headerLibraryId}`, {
+        headers: bearer(token),
+      });
+    }
+  });
+
+  async function openGallery(page: Page, uuid: string, width: number) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(`${FRONTEND_URL}/library/${uuid}`);
+    await expect(page.locator("header .app-bar__title")).toHaveText(LONG_NAME);
+  }
+
+  async function expectNoSidewaysScroll(page: Page) {
+    const { scrollWidth, innerWidth } = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+    expect(scrollWidth).toBeLessThanOrEqual(innerWidth);
+  }
+
+  for (const width of [320, 390, 430]) {
+    test(`fits ${width}px without sideways scroll or login link`, async ({ page }) => {
+      await openGallery(page, headerLibraryUuid, width);
+      const header = page.locator("header.app-bar");
+      await expect(header.locator(".app-bar__brand")).toBeVisible();
+      await expect(header.locator(".lang-switch")).toBeVisible();
+      await expect(header.locator(".app-bar__title")).toBeVisible();
+      await expect(header.locator('a[href="/login"]')).toHaveCount(0);
+      await expectNoSidewaysScroll(page);
+    });
+  }
+
+  test("shows the short finish label with the count at 390px", async ({ page }) => {
+    await openGallery(page, headerLibraryUuid, 390);
+    const finish = page.locator('header button[title="Ihre Auswahl als abgeschlossen markieren"]');
+    await expect(finish).toHaveText(/^\s*done_all\s*Abschließen \(1\)\s*$/, { useInnerText: true });
+    // Download-all is icon-only on a phone.
+    const download = page.locator("header a.btn[href$='/download']");
+    await expect(download).toHaveText(/^\s*download\s*$/, { useInnerText: true });
+  });
+
+  test("keeps the one-row header with long labels at 1280px", async ({ page }) => {
+    await openGallery(page, headerLibraryUuid, 1280);
+    const header = page.locator("header.app-bar");
+    const finish = header.locator('button[title="Ihre Auswahl als abgeschlossen markieren"]');
+    await expect(finish).toHaveText(/^\s*done_all\s*Auswahl abschließen\s*$/, { useInnerText: true });
+    await expect(header.locator("a.btn[href$='/download']")).toContainText("Alle herunterladen", { useInnerText: true });
+    await expect(header.locator('a[href="/login"]')).toHaveCount(0);
+    const box = await header.boundingBox();
+    expect(box?.height).toBe(64);
+  });
+
+  test("fits 320px for a finished gallery with the reviewed chip", async ({ page, request }) => {
+    const lib = await createLibrary(request);
+    try {
+      await likeAll(request, lib.uuid, lib.imageUuids);
+      const finish = await request.post(`${API}/public/libraries/${lib.uuid}/finish`);
+      expect(finish.status()).toBe(200);
+      await openGallery(page, lib.uuid, 320);
+      await expect(page.locator("header .reviewed-chip")).toBeVisible();
+      await expectNoSidewaysScroll(page);
+    } finally {
+      await request.delete(`${API}/libraries/${lib.id}`, { headers: bearer(token) });
+    }
+  });
+
+  test("fits 320px with two-digit like counts and keeps the title readable", async ({ page, request }) => {
+    const lib = await createLibrary(request, 12);
+    try {
+      await likeAll(request, lib.uuid, lib.imageUuids);
+      await openGallery(page, lib.uuid, 320);
+      const header = page.locator("header.app-bar");
+      await expect(
+        header.locator('button[title="Ihre Auswahl als abgeschlossen markieren"]'),
+      ).toHaveText(/Abschließen \(12\)/, { useInnerText: true });
+      await expect(header.locator("a.btn[href$='/download']")).toBeVisible();
+      await expectNoSidewaysScroll(page);
+      const title = await header.locator(".app-bar__title").boundingBox();
+      expect(title?.width).toBeGreaterThan(60);
+    } finally {
+      await request.delete(`${API}/libraries/${lib.id}`, { headers: bearer(token) });
+    }
+  });
+
+  test("fits 667px (landscape phone) in one row with short labels", async ({ page }) => {
+    await openGallery(page, headerLibraryUuid, 667);
+    const header = page.locator("header.app-bar");
+    const finish = header.locator('button[title="Ihre Auswahl als abgeschlossen markieren"]');
+    await expect(finish).toHaveText(/^\s*done_all\s*Abschließen \(1\)\s*$/, { useInnerText: true });
+    const box = await header.boundingBox();
+    expect(box?.height).toBe(64);
+    await expectNoSidewaysScroll(page);
+  });
+
+  // The title must never be drawn over the buttons in the one-row header.
+  async function expectTitleClearOfButtons(page: Page) {
+    const header = page.locator("header.app-bar");
+    const title = await header.locator(".app-bar__title").boundingBox();
+    const finish = await header
+      .locator('button[title="Ihre Auswahl als abgeschlossen markieren"]')
+      .boundingBox();
+    const heart = await header.locator("button.btn").first().boundingBox();
+    expect(title && finish && heart).toBeTruthy();
+    const buttonsLeft = Math.min(finish!.x, heart!.x);
+    expect(title!.x + title!.width).toBeLessThanOrEqual(buttonsLeft);
+    expect(title!.width).toBeGreaterThan(60);
+  }
+
+  for (const [width, label] of [
+    [760, "Abschließen (1)"],
+    [1024, "Auswahl abschließen"],
+  ] as const) {
+    test(`keeps the title clear of the buttons at ${width}px`, async ({ page }) => {
+      await openGallery(page, headerLibraryUuid, width);
+      const header = page.locator("header.app-bar");
+      await expect(
+        header.locator('button[title="Ihre Auswahl als abgeschlossen markieren"]'),
+      ).toContainText(label, { useInnerText: true });
+      const box = await header.boundingBox();
+      expect(box?.height).toBe(64);
+      await expectNoSidewaysScroll(page);
+      await expectTitleClearOfButtons(page);
+    });
+  }
+
+  test("keeps the title readable at 600px with two-digit like counts", async ({ page, request }) => {
+    const lib = await createLibrary(request, 12);
+    try {
+      await likeAll(request, lib.uuid, lib.imageUuids);
+      await openGallery(page, lib.uuid, 600);
+      await expectNoSidewaysScroll(page);
+      await expectTitleClearOfButtons(page);
+    } finally {
+      await request.delete(`${API}/libraries/${lib.id}`, { headers: bearer(token) });
+    }
+  });
 });
