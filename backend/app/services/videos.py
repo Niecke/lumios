@@ -22,6 +22,7 @@ from config import (
 from models import db, Video, VideoProcessingStatus, AuditLogType
 from services.audit import write_audit_log
 from services import storage
+from services.metrics import record_upload
 from services.redis_client import cache_delete, cache_delete_pattern, cache_get, cache_set, get_redis
 
 if TYPE_CHECKING:
@@ -137,13 +138,15 @@ def finalize_video_upload(video: "Video") -> None:
             lock=f"video-{video.uuid}", queueing_lock=f"video-{video.uuid}"
         ).defer(video_uuid=video.uuid)
     except AlreadyEnqueued:
-        pass
+        # A concurrent finalize already queued the job and counted the upload.
+        return
     except Exception:
         # No job exists: go back to uploading so the client can call finalize again.
         db.session.rollback()
         video.processing_status = VideoProcessingStatus.uploading
         db.session.commit()
         raise
+    record_upload("video", "customer" if video.is_external else "photographer", video.size)
 
 
 def process_video(video_uuid: str) -> None:
