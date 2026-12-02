@@ -316,11 +316,20 @@ def change_password():
     except ValueError as ex:
         return jsonify({"error": str(ex)}), 400
 
+    write_audit_log(
+        AuditLogType.password_changed,
+        creator_id=user.id,
+        related_object_type="user",
+        related_object_id=str(user.id),
+    )
     db.session.commit()
     current_app.logger.info(
         "Password changed: %s (self)", user.email, extra={"log_type": "audit"}
     )
-    return jsonify({"ok": True})
+    # The change revoked every earlier token, this one included: hand out a
+    # fresh one so the caller stays logged in.
+    token = create_token(user.id, user.email, [r.name for r in user.roles])
+    return jsonify({"ok": True, "token": token})
 
 
 @auth_api.route("/exchange", methods=["POST"])
