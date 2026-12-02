@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import unicodedata
+from typing import Iterable
 from urllib.parse import quote
 
 import boto3
@@ -90,6 +91,84 @@ def upload_fileobj(file_obj, key: str, content_type: str) -> None:
         key,
         ExtraArgs={"ContentType": content_type},
     )
+
+
+UPLOAD_STREAM_PART_SIZE = 8 * 1024 * 1024
+
+
+def upload_stream(
+    chunks: Iterable[bytes],
+    key: str,
+    content_type: str,
+    part_size: int = UPLOAD_STREAM_PART_SIZE,
+) -> None:
+    """Upload a stream of byte chunks of unknown length, one part at a time.
+
+    At most one part plus one incoming chunk is held in memory. Input smaller
+    than ``part_size`` is sent with a single ``put_object``; anything larger
+    becomes a multipart upload whose parts (except the last) are exactly
+    ``part_size`` bytes. If anything fails after the multipart upload was
+    created, it is aborted and the exception re-raised.
+
+    The multipart calls are made by hand: boto3's ``upload_fileobj`` buffers up
+    to ten parts of a non-seekable stream and does not let us lower that.
+    """
+    buf = bytearray()
+    upload_id: str | None = None
+    parts: list[dict] = []
+
+    def _send_part(body: bytes | bytearray) -> None:
+        number = len(parts) + 1
+        response = _client.upload_part(
+            Bucket=S3_BUCKET,
+            Key=key,
+            PartNumber=number,
+            UploadId=upload_id,
+            Body=body,
+        )
+        parts.append({"ETag": response["ETag"], "PartNumber": number})
+
+    try:
+        for chunk in chunks:
+            buf += chunk
+            while len(buf) >= part_size:
+                if upload_id is None:
+                    upload_id = _client.create_multipart_upload(
+                        Bucket=S3_BUCKET, Key=key, ContentType=content_type
+                    )["UploadId"]
+                # Split without copying the part: the tail moves to a new
+                # buffer, the truncated old one is sent as it is.
+                rest = buf[part_size:]
+                del buf[part_size:]
+                body, buf = buf, rest
+                _send_part(body)
+                del body
+
+        if upload_id is None:
+            _client.put_object(
+                Bucket=S3_BUCKET, Key=key, Body=bytes(buf), ContentType=content_type
+            )
+            return
+
+        if buf:
+            _send_part(buf)
+        _client.complete_multipart_upload(
+            Bucket=S3_BUCKET,
+            Key=key,
+            UploadId=upload_id,
+            MultipartUpload={"Parts": parts},
+        )
+    except BaseException:
+        if upload_id is not None:
+            try:
+                _client.abort_multipart_upload(
+                    Bucket=S3_BUCKET, Key=key, UploadId=upload_id
+                )
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Could not abort the multipart upload of %s", key
+                )
+        raise
 
 
 def get_presigned_url(key: str, expires_in: int = 3600) -> str:
