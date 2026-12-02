@@ -668,7 +668,7 @@ a check of the `alembic_version` and row counts. Repeat it from time to time.
    ```bash
    kubectl -n lumios exec lumios-postgres-0 -- psql -U lumios -d lumios \
      -c 'SELECT version_num FROM alembic_version' \
-     -c 'SELECT count(*) FROM users' -c 'SELECT count(*) FROM libraries'
+     -c 'SELECT count(*) FROM "user"' -c 'SELECT count(*) FROM library'
    ```
 
 5. Scale the backend and workers back up (Flux does it on its next reconcile, or
@@ -698,10 +698,12 @@ HelmRelease name (`lumios`).
      pg_dump -U lumios -d lumios --format=plain --no-owner --no-privileges > dump-old.sql
    kubectl -n <ns> exec lumios-postgres-0 -- psql -U lumios -d lumios \
      -c 'SELECT version_num FROM alembic_version' \
-     -c 'SELECT count(*) FROM users' -c 'SELECT count(*) FROM libraries' \
-     -c 'SELECT count(*) FROM images' -c 'SELECT count(*) FROM videos'
+     -c 'SELECT count(*) FROM "user"' -c 'SELECT count(*) FROM library' \
+     -c 'SELECT count(*) FROM image' -c 'SELECT count(*) FROM video'
    ```
 
+   The tables are named after the model classes (`user`, `library`, `image`,
+   `video`); `user` is a reserved word in PostgreSQL and must stay quoted.
    Note the numbers. Keep `dump-old.sql` (and the archive) until the upgrade is
    verified: it is the rollback.
 
@@ -717,12 +719,14 @@ HelmRelease name (`lumios`).
    before the StatefulSet is recreated and waits for a database that does not
    exist, so the upgrade fails. A fresh *install* applies the regular
    `migrate-install` Job together with PostgreSQL. Deleting the HelmRelease
-   uninstalls the release (the app is down from here on); the claim is not
-   owned by Helm (it comes from the `data` volumeClaimTemplate), so delete it
-   too and check with `kubectl -n <ns> get pvc`. `<ks>` is the Kustomization
-   that owns the HelmRelease: `lumios-staging-talos` or `lumios-prod-talos`
-   (namespace `lumios`). Suspend it first, otherwise it recreates the
-   HelmRelease at once:
+   uninstalls the release (the app is down from here on: the Ingress and
+   Service go with it, so requests get 404 or 503 until step 4 recreates
+   them); the claim is not owned by Helm (it comes from the `data`
+   volumeClaimTemplate), so delete it too and check with
+   `kubectl -n <ns> get pvc`. `<ks>` is the Kustomization that owns the
+   HelmRelease: `lumios-staging-talos` or `lumios-prod-talos` (namespace
+   `lumios`). Suspend it first, otherwise it recreates the HelmRelease at
+   once:
 
    ```bash
    flux suspend ks <ks> -n lumios
@@ -731,19 +735,61 @@ HelmRelease name (`lumios`).
    kubectl -n <ns> delete pvc data-lumios-postgres-0
    ```
 
-4. Roll out the new image (merge the change, or deploy the release), then
-   recreate the HelmRelease: `flux resume ks <ks> -n lumios` and
-   `flux reconcile ks <ks> -n lumios --with-source`. This is a first install:
-   the new pod starts on an empty volume and the `migrate-install` Job creates
-   the schema; the `post-install` hook creates the `postgres_exporter` role.
-   Wait until the release is `Ready` (`flux get hr <hr> -n <ns>`) and
-   `lumios-postgres-0` is Ready. If the HelmRelease is left in a failed state,
-   run `flux reconcile hr <hr> -n <ns> --force`. I have not run this flow:
-   try it on staging first.
+4. Roll out the new image, then recreate the HelmRelease. Keep the
+   Kustomization suspended until Flux has fetched the new revision: resumed
+   earlier, it installs the old revision with the old image pin. Both
+   Kustomizations (staging and production) read the GitRepository `lumios`
+   (namespace `lumios`, polled every minute; the source-controller keeps
+   polling it while a Kustomization is suspended). Production also takes its
+   chart from the OCIRepository `lumios-chart`, whose tag the release's
+   Deploy commit updates. That object is applied by `lumios-prod-talos`
+   itself, so while it is suspended the new tag never reaches the cluster:
+   apply it by hand from the Deploy commit. In this order:
+
+   1. Leave `<ks>` suspended.
+   2. Staging: merge the change to `main`. Production: merge the release PR.
+   3. Wait until the build is green: on staging `promote.yml`, which pushes a
+      `Deploy <sha> to staging` commit; on production `release.yml`, which
+      pushes `Deploy <version> to production`. That Deploy commit is the
+      revision Flux must deploy. On staging `promote.yml` pushes no Deploy
+      commit when no application code changed (a change of only the
+      `postgres.image` pin in `charts/`; its summary says "Nothing to
+      promote"): then the merge commit itself is the revision, because
+      staging reads the chart and the HelmRelease from git.
+   4. Fetch the new revision and check it:
+
+      ```bash
+      flux reconcile source git lumios -n lumios
+      flux get sources git -A    # revision: the Deploy commit (staging without
+                                 # one: the merge commit) or a later one on main
+      # production only: the suspended lumios-prod-talos owns the
+      # OCIRepository, so apply its new tag from the Deploy commit by hand
+      git fetch origin main
+      git show <Deploy commit>:deploy/flux/prod/ocirepository.yaml | kubectl apply -f -
+      flux reconcile source oci lumios-chart -n lumios
+      flux get sources oci -A    # revision must be the released tag
+      ```
+
+   5. Only then resume and reconcile:
+
+      ```bash
+      flux resume ks <ks> -n lumios
+      flux reconcile ks <ks> -n lumios --with-source
+      ```
+
+   This is a first install: the new pod starts on an empty volume and the
+   `migrate-install` Job creates the schema; the `post-install` hook creates
+   the `postgres_exporter` role. Wait until the release is `Ready`
+   (`flux get hr <hr> -n <ns>`) and `lumios-postgres-0` is Ready. If the
+   HelmRelease is left in a failed state, run
+   `flux reconcile hr <hr> -n <ns> --force`. This flow was run on staging on
+   2026-12-02; the production-only OCIRepository step has not been run yet.
 
 5. Only when the migrate Job has finished and `lumios-postgres-0` is Ready,
    scale the writers to 0 again (the install started them) and restore as in
-   step 3 of "Restoring the database", with `dump-old.sql`. The schema the
+   step 3 of "Restoring the database", with `-n <ns>` instead of `-n lumios`
+   and the dump from step 1 (`dump-old.sql` on staging, `dump.sql` from the
+   archive on production). The schema the
    migrate Job created is dropped first, so it does not matter that it exists.
    Keep the writers at 0 until the restore is done.
 
@@ -761,7 +807,7 @@ HelmRelease name (`lumios`).
    once against the new server and check `pg_up` in Prometheus.
 
 **Rollback.** Revert the image pin to the old major version and repeat steps
-2 to 5 with `dump-old.sql`: the new data directory cannot be read by the old
+2 to 5 with the dump from step 1: the new data directory cannot be read by the old
 server either.
 
 **Local development.** The compose volume holds the old data directory, which
