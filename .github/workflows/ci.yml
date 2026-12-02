@@ -307,6 +307,11 @@ jobs:
           [ "$(video_env staging backend VIDEO_UPLOADS_ENABLED)" = true ]
           [ "$(video_env prod-talos backend VIDEO_UPLOADS_ENABLED)" = true ]
           [ "$(video_env staging-talos backend S3_BUCKET)" = lumios-staging ]
+          # Signing region: the chart default, and Hetzner's nbg1 for production,
+          # on the backend and the workers alike.
+          [ "$(video_env default backend S3_REGION)" = auto ]
+          [ "$(video_env prod-talos backend S3_REGION)" = nbg1 ]
+          [ "$(video_env prod-talos worker-video S3_REGION)" = nbg1 ]
           [ "$(video_env staging-talos backend PUBLIC_BASE_URL)" = https://lumios-api-staging.niecke-it.de ]
           [ "$(grep -c 'kind: CronJob' "$RUNNER_TEMP/prod-talos.yaml")" -eq 5 ]
 

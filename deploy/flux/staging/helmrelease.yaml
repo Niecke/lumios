@@ -53,6 +53,8 @@ spec:
     # also delete them.
     s3:
       bucket: lumios-staging
+      # Signing region (S3_REGION): set it to the bucket's Hetzner location
+      # (nbg1, fsn1 or hel1) once confirmed; the chart default is "auto".
     cleanup:
       enabled: false
     # Disposable data: nothing of it goes to the backup buckets.

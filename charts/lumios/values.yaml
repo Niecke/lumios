@@ -77,7 +77,12 @@ s3:
   endpointUrl: ""
   # Reachable from the browser, for presigned URLs. Defaults to endpointUrl.
   publicEndpointUrl: ""
+  # Must exist before the first deploy: the backend never creates it and
+  # refuses to start (HeadBucket check) when it is missing or not reachable.
   bucket: lumios
+  # Signing region passed to boto3 as S3_REGION. Hetzner: nbg1, fsn1 or hel1
+  # (the location of the bucket); "auto" suits Versity Gateway and R2.
+  region: auto
   accessKey: ""
   secretKey: ""
 
