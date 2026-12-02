@@ -211,9 +211,29 @@ def google_callback():
     Google POSTs the credential as a form field. We verify it, create a JWT,
     store it under a short-lived one-time code, and redirect back to the
     frontend with ?code=... so the SPA can exchange it for the JWT via POST.
+    The g_csrf_token cookie and form field (double submit, set by GIS) must
+    both be present and equal, otherwise the request is rejected (login CSRF).
     """
     if not GOOGLE_FRONTEND_CLIENT_ID:
         return jsonify({"error": "Google login is not configured"}), 501
+
+    cookie_token = request.cookies.get("g_csrf_token", "")
+    body_token = request.form.get("g_csrf_token", "")
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str values
+    if not cookie_token:
+        csrf_failure = "missing_cookie"
+    elif not body_token:
+        csrf_failure = "missing_field"
+    elif not secrets.compare_digest(cookie_token.encode(), body_token.encode()):
+        csrf_failure = "mismatch"
+    else:
+        csrf_failure = None
+    if csrf_failure:
+        # never log the token values themselves
+        current_app.logger.warning(
+            "g_csrf_token check failed in Google callback: %s", csrf_failure
+        )
+        return redirect("/login?" + urlencode({"error": "Invalid sign-in request"}))
 
     credential = request.form.get("credential", "")
     if not credential:

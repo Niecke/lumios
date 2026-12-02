@@ -66,6 +66,22 @@ def test_duplicate_filenames_keep_timestamps():
     assert zf.read("same (1).jpg") == b"2"
 
 
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["same.jpg", "same.jpg", "same (1).jpg"],
+        ["same (1).jpg", "same.jpg", "same.jpg"],
+        ["same.jpg", "same (1).jpg", "same.jpg", "same.jpg"],
+    ],
+)
+def test_generated_names_never_collide_with_real_ones(names):
+    entries = [(n, _chunks(str(i).encode())) for i, n in enumerate(names)]
+    zf = _build(entries)
+    members = zf.namelist()
+    assert len(members) == len(set(members)) == len(names)
+    assert sorted(zf.read(m) for m in members) == [str(i).encode() for i in range(len(names))]
+
+
 def test_empty_entries_generate_a_valid_empty_zip():
     body = b"".join(stream_zip([]))
 

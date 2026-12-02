@@ -281,6 +281,10 @@ test.describe("customer gallery header", () => {
     await page.setViewportSize({ width, height: 800 });
     await page.goto(`${FRONTEND_URL}/library/${uuid}`);
     await expect(page.locator("header .app-bar__title")).toHaveText(LONG_NAME);
+    // Measure only after the web fonts are in: until Material Icons loads, a
+    // ligature like "done_all" is drawn as plain text and the header is a few
+    // pixels wider (603px at 600px with two-digit counts).
+    await page.evaluate(() => document.fonts.ready);
   }
 
   async function expectNoSidewaysScroll(page: Page) {
