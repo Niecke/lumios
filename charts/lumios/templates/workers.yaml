@@ -6,12 +6,17 @@ up again by the recovery task of the default worker (backend/app/worker.py).
 
 Distroless: no shell, so the command is the interpreter itself. The probes are
 HTTP, served by a tiny stdlib thread inside the worker process (port 8081, only
-for the kubelet; no Service): an exec probe would start a second Python that
+for the kubelet; the probe port has no Service): an exec probe would start a second Python that
 imports the app inside the pod's memory limit. /live asks whether the database
 answered recently, not the worker loop: a worker that cannot reach PostgreSQL is
 restarted, one that is merely busy is left alone. /ready also needs the schema
 at or past the code's head, so a worker is not ready (and Helm's wait does not
 finish) until the migration has run.
+
+Prometheus metrics are served on the `metrics` port (metrics.port, default 9090),
+which does have a Service: the headless `-workers-metrics` Service at the end
+selects every worker pod through the pod-template label lumios.at/metrics: worker.
+That label is not part of the Deployment selector, which is immutable.
 */ -}}
 {{- $pw := required "postgres.password is required — generate one with `openssl rand -base64 24`" .Values.postgres.password }}
 {{- $secretKey := required "backend.secretKey is required — generate one with `openssl rand -hex 32`" .Values.backend.secretKey }}
@@ -37,9 +42,11 @@ spec:
       labels:
         {{- include "lumios.selectorLabels" $ | nindent 8 }}
         app.kubernetes.io/component: worker-{{ $name }}
+        lumios.at/metrics: worker
       annotations:
         checksum/credentials: {{ printf "%s|%s|%s|%s|%s|%s|%s" $pw $secretKey $jwt $.Values.s3.accessKey $.Values.s3.secretKey $.Values.backend.mail.brevoApiKey $.Values.backend.google.clientSecret | sha256sum }}
     spec:
+      {{- include "lumios.podServiceAccount" (include "lumios.fullname" $) | nindent 6 }}
       {{- with (default $.Values.priorityClassName $worker.priorityClassName) }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -82,6 +89,8 @@ spec:
           ports:
             - name: probe
               containerPort: 8081
+            - name: metrics
+              containerPort: {{ $.Values.metrics.port }}
           # Until the schema exists (first install: the migrate Job is still
           # running) the worker waits, not ready but alive: /live does not look
           # at the schema, so a missing schema never restarts the pod and the
@@ -123,4 +132,29 @@ spec:
           emptyDir:
             sizeLimit: {{ required (printf "workers.%s.tmpSizeLimit is required" $name) $worker.tmpSizeLimit | quote }}
 {{- end }}
+{{- end }}
+{{- $anyWorker := false }}
+{{- range $name, $worker := .Values.workers }}
+{{- if $worker.enabled }}{{ $anyWorker = true }}{{ end }}
+{{- end }}
+{{- if $anyWorker }}
+---
+# Prometheus /metrics of every worker pod. Headless: a ServiceMonitor scrapes each
+# pod, the queue gauges come from the default worker only. No Ingress routes it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "lumios.fullname" . }}-workers-metrics
+  labels:
+    {{- include "lumios.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workers-metrics
+spec:
+  clusterIP: None
+  selector:
+    {{- include "lumios.selectorLabels" . | nindent 4 }}
+    lumios.at/metrics: worker
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
 {{- end }}

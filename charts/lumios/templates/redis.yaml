@@ -49,6 +49,7 @@ spec:
         {{- include "lumios.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: redis
     spec:
+      {{- include "lumios.podServiceAccount" (include "lumios.fullname" .) | nindent 6 }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}

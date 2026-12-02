@@ -286,6 +286,7 @@
     "requestFailed": "Anfrage fehlgeschlagen ({{status}})",
     "maxLength": "Maximal {{max}} Zeichen erlaubt",
     "missingCredential": "Google-Anmeldung fehlgeschlagen: keine Anmeldedaten erhalten",
+    "invalidSignInRequest": "Google-Anmeldung fehlgeschlagen: ungültige Anfrage, bitte versuchen Sie es erneut",
     "googleVerifyFailed": "Das Google-Token konnte nicht geprüft werden. Bitte versuchen Sie es später erneut.",
     "emailPasswordRequired": "E-Mail und Passwort sind erforderlich",
     "emailRequired": "E-Mail ist erforderlich",

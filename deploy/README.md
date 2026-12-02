@@ -57,6 +57,7 @@ keeps running the previous release.
 | `purge-deleted-accounts`, `purge-audit-logs`, `purge-notifications` | one CronJob each | The backend image, daily at 02:00 UTC. Replaces the Cloud Run cleanup job. |
 | `apply_agb_acceptance` | periodic task on the `default` worker, no CronJob | Daily at 03:00 UTC (`worker.py`, logic in `services/agb.py`): applies AGB notices whose effective date has passed. Manual run: `flask apply-agb-acceptance`. Keep `worker-default` enabled. |
 | `backup-database`, `backup-photos` | one CronJob each, **off in staging** | The `backup` image (`backup/`): a daily `pg_dump` and a mirror of the object storage, both shipped to GCS and reported to healthchecks.io. See "Backup and disaster recovery". |
+| ServiceAccount `lumios`, `lumios-migrate` | ServiceAccount; `lumios-migrate` is a `pre-upgrade` hook (weight -10, before the hook Job) | Every pod runs as `lumios` (the `pre-upgrade` migrate hook as `lumios-migrate`, which must exist before the hook runs), with `automountServiceAccountToken: false` on the account and the pod: no pod gets a Kubernetes API token. The chart has no Role or RoleBinding. |
 | Ingress | one per host, plus Traefik Middlewares | cert-manager issues one certificate per host. |
 | PodDisruptionBudget, spread | one PDB per Deployment with more than one replica | `highAvailability` in `charts/lumios/values.yaml`: a Deployment with `replicas` > 1 (backend, frontend, landingpage in production; any scaled worker) gets `topologySpreadConstraints` on `kubernetes.io/hostname` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, `matchLabelKeys: [pod-template-hash]`, so a rollout spreads the new ReplicaSet on its own and a small cluster still schedules every pod) and a `policy/v1` PodDisruptionBudget with `maxUnavailable: 1`, so a node drain evicts its replicas one after the other. `unhealthyPodEvictionPolicy: AlwaysAllow` lets a drain evict pods that are not Ready (e.g. all backend pods while Postgres is down), so the PDB never blocks a drain while the app is already down. Single-replica Deployments, Postgres and Redis get neither. |
 
@@ -96,6 +97,30 @@ overrides only what Talos needs: `ingress.className: traefik-public`,
 included, comes from `prod/`, so `release.yml` reaches production. The
 namespace `lumios` and the GitRepository `lumios` belong to
 `lumios-staging-talos`, so `staging-talos/` is bootstrapped first.
+
+### The bucket
+
+Create the bucket, its access key and pick its location before the first
+deploy. The backend never creates a bucket: at startup `entrypoint.py` runs
+`flask check-storage`, a `HeadBucket` on `s3.bucket`, and the container exits
+before Gunicorn starts when the bucket is missing or the endpoint or key cannot
+reach it. Each attempt gives up after 10 seconds (connect and read). A 4xx
+answer (missing bucket, wrong key, wrong region) and a configuration error
+such as missing credentials fail at once; connection errors, timeouts,
+5xx and throttling (including 429) are retried, six attempts five seconds apart, so the
+check ends within about two and a half minutes, inside the startup probe
+(300 s). The log line names the bucket and the endpoint, never the keys. Such a pod never becomes ready, so a
+rollout with a wrong bucket name, endpoint, region or key leaves the old pods
+serving and Flux rolls the release back. `STORAGE_STARTUP_CHECK=false` skips
+the check (local use only). With `DEBUG=true` the check also sets the dev CORS
+rule on the bucket that the browser's presigned video PUT needs, so skipping it
+locally skips that rule too.
+
+Set `s3.region` (rendered as `S3_REGION` for the backend, workers and
+CronJobs) to the bucket's location: requests are signed for that region, and
+Hetzner Object Storage expects `nbg1`, `fsn1` or `hel1`, not the chart default
+`auto`. All environments use `nbg1`, set in `prod/helmrelease.yaml` and
+`staging/helmrelease.yaml`.
 
 ### The credentials Secret
 
@@ -196,7 +221,8 @@ runs at a negative priority so the kubelet evicts it before production, and is
 sized small. It runs the same images as production; the frontend's Google
 client id, landing-page links and app URL are set per environment at runtime
 (`/config.js`, written from the container's environment). It uses the bucket
-`lumios-staging`, with a key that cannot reach the production bucket.
+`lumios-staging` (location `nbg1`), with a key that cannot reach the
+production bucket.
 
 ## Staging (Talos, private)
 

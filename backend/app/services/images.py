@@ -16,6 +16,7 @@ from models import db, Image, AuditLogType
 from services.audit import write_audit_log
 from services import storage
 from services.covers import enqueue_library_cover
+from services.metrics import record_upload
 from services.redis_client import cache_delete, cache_delete_pattern
 
 # Type-only imports to avoid circular dependency at runtime
@@ -559,7 +560,6 @@ def process_and_store_image(
     preview_path = f"{base_path}/previews/{s3_key}"
     thumb_path = f"{base_path}/thumbs/{s3_key}"
 
-    storage.ensure_bucket()
     storage.upload_fileobj(io.BytesIO(file_data), original_path, content_type)
     storage.upload_fileobj(preview_buf, preview_path, "image/jpeg")
     storage.upload_fileobj(thumb_buf, thumb_path, "image/jpeg")
@@ -589,4 +589,5 @@ def process_and_store_image(
     invalidate_watermark_previews(library.id)
     cache_delete(f"user:storage:{owner.id}")
     enqueue_library_cover(library.id)
+    record_upload("image", "customer" if is_external else "photographer", len(file_data))
     return image

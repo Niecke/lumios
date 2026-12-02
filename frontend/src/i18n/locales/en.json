@@ -286,6 +286,7 @@
     "requestFailed": "Request failed ({{status}})",
     "maxLength": "Must be {{max}} characters or fewer",
     "missingCredential": "Google sign-in failed: no credential received",
+    "invalidSignInRequest": "Google sign-in failed: invalid request, please try again",
     "googleVerifyFailed": "Could not verify Google token. Please try again later.",
     "emailPasswordRequired": "Email and password are required",
     "emailRequired": "Email is required",
