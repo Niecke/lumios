@@ -246,7 +246,8 @@ jobs:
           # Hop count (see ingress.yaml): the SPA's /api/ on the frontend host goes
           # straight to the backend Service, never through the frontend's nginx,
           # so Traefik is the only proxy appending to X-Forwarded-For on both
-          # hosts and TRUSTED_PROXY_COUNT=1 holds. Rendered in every environment,
+          # hosts and TRUSTED_PROXY_COUNT=1 holds (while Cloudflare does not
+          # proxy, see #492). Rendered in every environment,
           # with or without basic auth.
           for env in default staging prod-talos staging-talos; do
             [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .spec.rules[0].http.paths[] | select(.path == "/api/") | .backend.service.name' "$RUNNER_TEMP/$env.yaml")" = lumios-backend ]

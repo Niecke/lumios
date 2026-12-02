@@ -134,10 +134,16 @@ def test_spoofed_leading_forwarded_for_does_not_change_client_ip(app):
         assert login_protection.get_client_ip() == "198.51.100.9"
 
 
-
 @pytest.mark.parametrize(
     "forwarded",
-    ["not-an-ip", "1.2.3.4, " + "x" * 100, "198.51.100.9:443", "unknown"],
+    [
+        "not-an-ip",
+        "1.2.3.4, " + "x" * 100,
+        "198.51.100.9:443",
+        "unknown",
+        "fe80::1%" + "x" * 100,
+        "fe80::1%1",
+    ],
 )
 def test_non_ip_forwarded_entry_falls_back_to_remote_addr(app, forwarded):
     with app.test_request_context(
@@ -153,6 +159,7 @@ def test_ipv6_forwarded_entry_is_accepted(app):
         "/", headers={"X-Forwarded-For": "1.2.3.4, 2001:db8::1"}
     ):
         assert login_protection.get_client_ip() == "2001:db8::1"
+
 
 def test_in_memory_prunes_expired_entries_of_other_ips(no_redis):
     login_protection._in_memory_failures["198.51.100.1"] = (1, 0.0)

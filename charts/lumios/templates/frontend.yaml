@@ -76,12 +76,12 @@ spec:
               value: {{ printf "https://%s" .Values.ingress.hosts.landingpage | quote }}
             - name: APP_URL
               value: {{ printf "https://%s" .Values.ingress.hosts.frontend | quote }}
-            # The /api/ location proxies to the backend over the cluster
-            # network, not back out through Traefik.
+            # Local development and the pentest stack only: in the cluster
+            # /api/ on the frontend host has its own Ingress straight to the
+            # backend (see ingress.yaml), so this nginx proxy gets no API traffic.
             - name: BACKEND_URL
               value: {{ printf "http://%s-backend:8080" (include "lumios.fullname" .) | quote }}
-            # What the backend sees as the request host. Talisman and the share
-            # links are built from the public name.
+            # Host header of the nginx /api/ proxy (local path only, see above).
             - name: BACKEND_HOST
               value: {{ .Values.ingress.hosts.backend | quote }}
             # Allowed in the CSP's img-src and connect-src: the browser loads

@@ -71,7 +71,10 @@ nginx. Two reasons:
   hop in X-Forwarded-For. Through nginx the SPA's requests would carry two
   (Traefik, then nginx), and every SPA user would share the Traefik pod's
   address for the rate limits, login lockout, audit log and view dedupe. Both
-  hosts must have the same number of appending hops: Traefik and nothing else.
+  hosts must have the same number of appending hops: Traefik and nothing else,
+  as long as Cloudflare does not proxy (see #492). Turning the Cloudflare proxy
+  on adds a hop and must change TRUSTED_PROXY_COUNT (or switch to
+  CF-Connecting-IP) at the same time.
   Do not raise TRUSTED_PROXY_COUNT instead, the backend host has one hop only
   and its clients could then pick their own IP.
 - The SPA sends its JWT as `Authorization: Bearer`, which basic auth would

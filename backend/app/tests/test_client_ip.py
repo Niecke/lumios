@@ -75,6 +75,7 @@ def test_failed_login_with_oversized_forwarded_for_is_audited(client, regular_us
     assert resp.status_code == 401
     assert _audit_ips() == ["192.0.2.7"]
 
+
 def test_audit_log_outside_request_context_stores_empty_ip(app):
     write_audit_log(AuditLogType.login_failed)
     db.session.commit()

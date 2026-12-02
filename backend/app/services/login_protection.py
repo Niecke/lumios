@@ -35,7 +35,9 @@ def get_client_ip() -> str:
     positions from the right is trustworthy. An entry that is not an IP address
     (a client reaching the backend without the proxy can send anything) is
     ignored in favour of the peer address: it would otherwise be a free-form
-    limiter key and could overflow ``audit_logs.ip_address``.
+    limiter key and could overflow ``audit_logs.ip_address``. An IPv6 address
+    with a zone ID (``fe80::1%eth0``) is ignored too: the zone ID is free text
+    of any length and would give a fresh key per request.
     """
     entries = [
         e.strip()
@@ -45,9 +47,11 @@ def get_client_ip() -> str:
     if len(entries) >= TRUSTED_PROXY_COUNT:
         candidate = entries[-TRUSTED_PROXY_COUNT]
         try:
-            return str(ipaddress.ip_address(candidate))
+            addr = ipaddress.ip_address(candidate)
         except ValueError:
-            pass
+            addr = None
+        if addr is not None and not getattr(addr, "scope_id", None):
+            return str(addr)
     return request.remote_addr or ""
 
 
