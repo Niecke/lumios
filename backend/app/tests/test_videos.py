@@ -647,8 +647,14 @@ class TestStaleUploadCutoff:
         now = datetime(2026, 1, 1, 13, 0, tzinfo=timezone(timedelta(hours=1)))
         assert stale_upload_cutoff(now) == datetime(2026, 1, 1, 11, 0)
 
-    def test_init_uses_the_same_ttl(self):
-        assert videos_service.VIDEO_UPLOAD_URL_TTL_SECONDS == 3600
+    def test_init_uses_the_same_ttl(self, owner, library, storage):
+        init_video_upload(library, owner, "clip.mp4", "video/mp4", 1000)
+
+        storage.create_presigned_put_url.assert_called_once()
+        assert (
+            storage.create_presigned_put_url.call_args.kwargs["expires_in"]
+            == videos_service.VIDEO_UPLOAD_URL_TTL_SECONDS
+        )
 
 
 class TestExpireUnfinalizedUploads:
@@ -721,3 +727,45 @@ class TestExpireUnfinalizedUploads:
         later = datetime.now(timezone.utc) + timedelta(hours=2)
         assert expire_unfinalized_uploads(now=later) == 1
         assert video.uuid not in _uuids()
+
+    def test_works_in_batches(self, library, storage, monkeypatch):
+        monkeypatch.setattr(videos_service, "EXPIRE_BATCH_SIZE", 2)
+        for _ in range(5):
+            _aged_video(library, timedelta(hours=2))
+
+        assert expire_unfinalized_uploads() == 5
+        assert _uuids() == set()
+
+    def test_failed_object_delete_does_not_stop_later_batches(
+        self, owner, library, storage, monkeypatch
+    ):
+        monkeypatch.setattr(videos_service, "EXPIRE_BATCH_SIZE", 1)
+        broken = _aged_video(library, timedelta(hours=2))
+        _aged_video(library, timedelta(hours=2))
+        broken_key = f"photos/{owner.id}/{library.id}/originals/{broken.uuid}.mp4"
+
+        def delete(key):
+            if key == broken_key:
+                raise RuntimeError("s3 down")
+
+        storage.delete_object.side_effect = delete
+
+        assert expire_unfinalized_uploads() == 1
+        assert _uuids() == {broken.uuid}
+
+    def test_skips_a_row_locked_by_a_finalize(self, library, storage):
+        """A finalize holds the row lock: the job leaves the row and its object alone."""
+        locked = _aged_video(library, timedelta(hours=2))
+        other = _aged_video(library, timedelta(hours=2))
+
+        with db.engine.connect() as conn:
+            with conn.begin():
+                conn.execute(
+                    select(Video.id).where(Video.id == locked.id).with_for_update()
+                )
+                assert expire_unfinalized_uploads() == 1
+
+        assert _uuids() == {locked.uuid}
+        keys = {c.args[0] for c in storage.delete_object.call_args_list}
+        assert all(locked.uuid not in key for key in keys)
+        assert any(other.uuid in key for key in keys)
