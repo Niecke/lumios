@@ -53,7 +53,7 @@ UPLOADS = Counter(
 )
 UPLOAD_BYTES = Counter(
     "lumios_upload_bytes",
-    "Bytes of stored image uploads and finalized video uploads",
+    "Bytes of stored image uploads and finalized video uploads (videos: size declared at init)",
     ["kind", "source"],
 )
 SHARE_LINK_VIEWS = Counter(
@@ -137,7 +137,8 @@ class QueueCollector:
     """Job counts, oldest queued age and alive pods per queue, read from the database.
 
     The result is cached for ``QUEUE_METRICS_CACHE_SECONDS``, so frequent scrapes
-    do not load the database. On a database error nothing is yielded.
+    do not load the database. On a database error nothing is yielded, and the
+    failure is cached for the same time.
     """
 
     def __init__(self, app_factory=_default_app, cache_seconds: float = QUEUE_METRICS_CACHE_SECONDS):
@@ -146,6 +147,7 @@ class QueueCollector:
         self._lock = threading.Lock()
         self._cached: dict | None = None
         self._cached_at = 0.0
+        self._failing = False
 
     def _read(self) -> dict:
         from models import db
@@ -160,14 +162,21 @@ class QueueCollector:
     def _data(self) -> dict | None:
         with self._lock:
             now = time.monotonic()
-            if self._cached is None or now - self._cached_at >= self._cache_seconds:
-                try:
-                    self._cached = self._read()
-                except Exception:
+            if self._cached_at and now - self._cached_at < self._cache_seconds:
+                return self._cached
+            try:
+                self._cached = self._read()
+                self._failing = False
+            except Exception:
+                # A failure is cached as well, so a missing schema (first install) is not
+                # queried and logged on every scrape; the traceback only once per outage.
+                if self._failing:
+                    logger.warning("Could not read the queue metrics (still failing)")
+                else:
                     logger.warning("Could not read the queue metrics", exc_info=True)
-                    self._cached = None
-                    return None
-                self._cached_at = now
+                self._failing = True
+                self._cached = None
+            self._cached_at = now
             return self._cached
 
     def describe(self):

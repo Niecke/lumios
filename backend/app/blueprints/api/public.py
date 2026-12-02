@@ -230,17 +230,20 @@ def get_public_library(library_uuid: str):
 
     if page == 1:
         _record_library_view(library)
-        record_share_link_view()
 
     cache_key = f"public:library:{library_uuid}:p{page}:s{page_size}"
     cached = cache_get(cache_key)
     if cached is not None:
         db.session.commit()
+        if page == 1:
+            record_share_link_view()
         return jsonify(cached)
 
     media_dicts, total = _public_media_page(library, page, page_size)
 
     db.session.commit()
+    if page == 1:
+        record_share_link_view()
 
     result = {
         "library": {

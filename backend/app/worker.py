@@ -93,15 +93,19 @@ HEARTBEAT_INTERVAL_SECONDS = 10
 HEARTBEAT_PRUNE_SECONDS = 24 * 3600
 
 _flask_app = None
+# The metrics server thread (QueueCollector) and the main thread may both ask for the app
+_flask_app_lock = threading.Lock()
 
 
 def get_flask_app():
     """The Flask app jobs run in (database session, config); built once per process."""
     global _flask_app
     if _flask_app is None:
-        from main import create_app
+        with _flask_app_lock:
+            if _flask_app is None:
+                from main import create_app
 
-        _flask_app = create_app()
+                _flask_app = create_app()
     return _flask_app
 
 

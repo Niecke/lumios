@@ -138,7 +138,8 @@ def finalize_video_upload(video: "Video") -> None:
             lock=f"video-{video.uuid}", queueing_lock=f"video-{video.uuid}"
         ).defer(video_uuid=video.uuid)
     except AlreadyEnqueued:
-        pass
+        # A concurrent finalize already queued the job and counted the upload.
+        return
     except Exception:
         # No job exists: go back to uploading so the client can call finalize again.
         db.session.rollback()

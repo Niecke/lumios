@@ -487,12 +487,12 @@ The job is enqueued by `enqueue_library_cover()` (best effort, never fails the r
 Prometheus metrics (`services/metrics.py`, `prometheus_client`) are served on `METRICS_PORT` (9090), never on 8080: the Flask app has no `/metrics` route. The backend runs Gunicorn with `-c /app/gunicorn_conf.py`; its `when_ready` hook serves the counters of all workers, summed from `PROMETHEUS_MULTIPROC_DIR`, from the master, `child_exit` marks a dead worker. Only Counters are used in the request path (Info and Enum do not work in multiprocess mode). Every worker pod serves its own registry (`entrypoint.py worker`). The chart exposes the port as `metrics` on the backend Service and on the headless `<release>-workers-metrics` Service (selects the pod label `lumios.at/metrics: worker`).
 
 - `lumios_logins_total{result=success|failure|locked}`: password and Google logins (API and template routes); `locked` = refused while the client IP is blocked. `lumios_login_lockouts_total`: IPs that reached `FAILED_LOGIN_MAX_ATTEMPTS`
-- `lumios_uploads_total{kind=image|video,source=photographer|customer}` and `lumios_upload_bytes_total{kind,source}`: stored image uploads, finalized video uploads
+- `lumios_uploads_total{kind=image|video,source=photographer|customer}` and `lumios_upload_bytes_total{kind,source}`: stored image uploads, finalized video uploads (video bytes are the size declared at init; a concurrent second finalize is not counted)
 - `lumios_share_link_views_total`: first page of `GET /api/v1/public/libraries/<uuid>`
 - `lumios_job_failures_total{queue,task}` (every worker pod): job runs that raised (not stalled recoveries)
 - `worker-default` pod only, read from the database at most every 15 s (`QueueCollector`, `services/workers.py::queue_metrics`): `lumios_jobs{queue,state}`, `lumios_job_oldest_queued_age_seconds{queue}` (0 when nothing waits), `lumios_worker_pods_alive{queue}`
 
-No label carries personal data (IP, email, library uuid, user id). Add a counter in `services/metrics.py` with a never-raising `record_*` helper and call it after the commit.
+No label carries personal data (IP, email, library uuid, user id). Add a counter in `services/metrics.py` with a never-raising `record_*` helper and call it once the action succeeded (after the commit where the action writes to the database).
 
 ### Backups on the admin pages
 

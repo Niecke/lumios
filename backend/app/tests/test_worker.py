@@ -1092,3 +1092,33 @@ class TestApplyAgbAcceptanceTask:
         self._run()
         assert user.agb_version == "manual"
         assert row.applied_at == applied_at
+
+
+def test_get_flask_app_is_built_once_across_threads(monkeypatch):
+    """The metrics server thread and the main thread must not both build the app."""
+    monkeypatch.setattr(worker, "_flask_app", None)
+    calls = []
+    started = threading.Barrier(2)
+
+    def slow_create_app():
+        calls.append(1)
+        threading.Event().wait(0.1)
+        return object()
+
+    import main
+
+    monkeypatch.setattr(main, "create_app", slow_create_app)
+    results = []
+
+    def run():
+        started.wait()
+        results.append(worker.get_flask_app())
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(calls) == 1
+    assert results[0] is results[1]

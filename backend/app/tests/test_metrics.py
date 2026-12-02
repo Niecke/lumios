@@ -250,11 +250,60 @@ class TestUploads:
         assert _value("lumios_uploads_total", kind="video", source="photographer") == before
 
 
+    def test_concurrent_second_finalize_is_not_counted(self, library):
+        from procrastinate.exceptions import AlreadyEnqueued
+
+        video = Video(
+            uuid="44444444-4444-4444-4444-444444444444",
+            library_id=library.id,
+            s3_key="v.mp4",
+            original_filename="v.mp4",
+            content_type="video/mp4",
+            size=4096,
+            processing_status=VideoProcessingStatus.uploading,
+        )
+        db.session.add(video)
+        db.session.commit()
+        labels = {"kind": "video", "source": "photographer"}
+        uploads = _value("lumios_uploads_total", **labels)
+        size = _value("lumios_upload_bytes_total", **labels)
+
+        with (
+            patch("services.videos.storage") as st,
+            patch("worker.process_video_task.configure") as configure,
+        ):
+            st.object_exists.return_value = True
+            configure.return_value.defer.side_effect = AlreadyEnqueued("queued")
+            finalize_video_upload(video)
+
+        assert _value("lumios_uploads_total", **labels) == uploads
+        assert _value("lumios_upload_bytes_total", **labels) == size
+
+
 class TestShareLinkViews:
     def test_view_is_counted(self, client, library):
         before = _value("lumios_share_link_views_total")
         assert client.get(f"/api/v1/public/libraries/{library.uuid}").status_code == 200
         assert _value("lumios_share_link_views_total") == before + 1
+
+    def test_cached_view_is_counted(self, client, library):
+        cached = {"library": {"uuid": library.uuid}, "media": []}
+        before = _value("lumios_share_link_views_total")
+        with patch("blueprints.api.public.cache_get", return_value=cached):
+            assert client.get(f"/api/v1/public/libraries/{library.uuid}").status_code == 200
+        assert _value("lumios_share_link_views_total") == before + 1
+
+    def test_failed_commit_is_not_counted(self, client, library):
+        before = _value("lumios_share_link_views_total")
+        with patch("blueprints.api.public.db.session.commit", side_effect=RuntimeError("db down")):
+            with pytest.raises(RuntimeError):
+                client.get(f"/api/v1/public/libraries/{library.uuid}")
+        assert _value("lumios_share_link_views_total") == before
+
+    def test_second_page_is_not_counted(self, client, library):
+        before = _value("lumios_share_link_views_total")
+        assert client.get(f"/api/v1/public/libraries/{library.uuid}?page=2").status_code == 200
+        assert _value("lumios_share_link_views_total") == before
 
     def test_unknown_library_is_not_counted(self, client):
         before = _value("lumios_share_link_views_total")
@@ -340,6 +389,29 @@ class TestQueueCollector:
         collector = metrics.QueueCollector(app_factory=lambda: app)
         with patch("services.workers.queue_metrics", side_effect=RuntimeError("db down")):
             assert list(collector.collect()) == []
+
+    def test_failure_is_cached_and_traceback_logged_once(self, app):
+        collector = metrics.QueueCollector(app_factory=lambda: app)
+        with (
+            patch("services.workers.queue_metrics", side_effect=RuntimeError("db down")) as qm,
+            patch.object(metrics, "logger") as log,
+        ):
+            assert list(collector.collect()) == []
+            # Within the cache window the failure is not retried
+            assert list(collector.collect()) == []
+            assert qm.call_count == 1
+            collector._cached_at -= metrics.QUEUE_METRICS_CACHE_SECONDS
+            assert list(collector.collect()) == []
+            assert qm.call_count == 2
+        assert log.warning.call_count == 2
+        assert log.warning.call_args_list[0].kwargs.get("exc_info") is True
+        assert "exc_info" not in log.warning.call_args_list[1].kwargs
+
+        # Recovers on the next read after the window
+        collector._cached_at -= metrics.QUEUE_METRICS_CACHE_SECONDS
+        registry = _collect(collector)
+        assert registry.get_sample_value("lumios_jobs", {"queue": "default", "state": "todo"}) == 0
+        assert collector._failing is False
 
     def test_labels_carry_no_personal_data(self, app):
         _insert_job("default", "todo")
