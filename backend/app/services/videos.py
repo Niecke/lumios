@@ -91,7 +91,9 @@ def init_video_upload(
     original_path = f"photos/{owner.id}/{library.id}/originals/{s3_key}"
 
     storage.ensure_bucket()
-    upload_url = storage.create_presigned_put_url(original_path, content_type, expires_in=3600)
+    upload_url = storage.create_presigned_put_url(
+        original_path, content_type, size, expires_in=3600
+    )
 
     video = Video(
         uuid=video_uuid,
@@ -124,8 +126,9 @@ def _too_large_message() -> str:
 def finalize_video_upload(video: "Video") -> None:
     """Verify the uploaded object and its real size, then enqueue processing.
 
-    The size sent to init is only declared by the client and the presigned PUT
-    URL does not bind it, so the real size is read from storage here. An object
+    The presigned PUT URL signs the declared Content-Length, but the size is
+    still read from storage here so the check does not depend on the storage
+    provider enforcing that header. An object
     larger than declared or than MAX_VIDEO_FILE_SIZE is deleted and the video row
     soft-deleted (so the still valid PUT URL cannot be reused for this row).
     """

@@ -156,11 +156,22 @@ def get_presigned_download_url(key: str, filename: str, expires_in: int = 3600) 
     return url
 
 
-def create_presigned_put_url(key: str, content_type: str, expires_in: int = 3600) -> str:
-    """Generate a presigned PUT URL for direct browser-to-storage upload."""
+def create_presigned_put_url(
+    key: str, content_type: str, content_length: int, expires_in: int = 3600
+) -> str:
+    """Generate a presigned PUT URL for direct browser-to-storage upload.
+
+    Content-Length is part of the signature, so storage refuses a body of any
+    other size: a re-used URL can only write an object of the declared size.
+    """
     return _public_client.generate_presigned_url(
         "put_object",
-        Params={"Bucket": S3_BUCKET, "Key": key, "ContentType": content_type},
+        Params={
+            "Bucket": S3_BUCKET,
+            "Key": key,
+            "ContentType": content_type,
+            "ContentLength": content_length,
+        },
         ExpiresIn=expires_in,
         HttpMethod="PUT",
     )

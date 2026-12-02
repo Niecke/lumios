@@ -82,6 +82,9 @@ export function getApiErrorMessage(error: unknown, t: TFunction): string {
   const failed = message.match(/^(Request|Upload) failed \((\d+)\)$/);
   if (failed) return t("errors.requestFailed", { status: failed[2] });
 
+  const tooLarge = message.match(/^File too large \(max (\d+) MB\)$/);
+  if (tooLarge) return t("errors.fileTooLarge", { max: Number(tooLarge[1]) });
+
   const maxLength = message.match(/(?:name|body|subject) must be (\d+) characters or fewer/i);
   if (maxLength) return t("errors.maxLength", { max: Number(maxLength[1]) });
 

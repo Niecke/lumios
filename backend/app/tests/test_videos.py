@@ -154,6 +154,7 @@ class TestInitVideoUpload:
         storage.create_presigned_put_url.assert_called_once_with(
             f"photos/{owner.id}/{library.id}/originals/{video.uuid}.mp4",
             "video/mp4",
+            10,
             expires_in=3600,
         )
 
