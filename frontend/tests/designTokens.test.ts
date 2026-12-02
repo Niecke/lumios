@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8").replace(
   /\/\*[\s\S]*?\*\//g,
@@ -42,9 +43,10 @@ function contrast(a: string, b: string): number {
 }
 
 const pairs: [string, string, string][] = [
-  ["--clr-surface", "--clr-primary", "white text on filled primary / primary text on surface"],
+  ["--clr-on-primary", "--clr-primary", "text on filled primary"],
+  ["--clr-surface", "--clr-primary", "primary text on surface"],
+  ["--clr-on-primary", "--clr-primary-dark", "text on primary hover"],
   ["--clr-surface", "--clr-danger", "white text on danger"],
-  ["--clr-surface", "--clr-primary-dark", "white text on primary hover"],
   ["--clr-background", "--clr-primary", "primary text on background"],
   ["--clr-surface", "--clr-on-surface-var", "secondary text on surface"],
   ["--clr-background", "--clr-on-surface-var", "secondary text on background"],
@@ -76,6 +78,12 @@ test("contrast >= 4.5: warning-on-dark text on lightbox backdrop", () => {
   assert.ok(ratio >= 4.5, `--clr-warning-on-dark / lightbox is ${ratio.toFixed(2)}:1`);
 });
 
+// The quota bar at 75-99 % must not look like the normal primary fill.
+test("warning fill is distinguishable from the primary fill", () => {
+  const ratio = contrast(token("--clr-warning-fill"), token("--clr-primary"));
+  assert.ok(ratio >= 1.5, `--clr-warning-fill / --clr-primary is ${ratio.toFixed(2)}:1`);
+});
+
 test("no class selector has lost its block name", () => {
   const broken = css.match(/(^|[\s,}])\.-[\w-]*/gm) ?? [];
   assert.deepEqual(broken, [], "selector starting with `.-` (block name lost)");
@@ -92,7 +100,7 @@ function sourceFiles(dir: string): string[] {
 test("every var(--clr-*) used in src is defined in :root", () => {
   const defined = new Set([...root.matchAll(/(--clr-[\w-]+)\s*:/g)].map((m) => m[1]));
   const missing = new Set<string>();
-  for (const file of sourceFiles(new URL("../src", import.meta.url).pathname)) {
+  for (const file of sourceFiles(fileURLToPath(new URL("../src", import.meta.url)))) {
     for (const m of readFileSync(file, "utf8").matchAll(/var\(\s*(--clr-[\w-]+)/g)) {
       if (!defined.has(m[1])) missing.add(`${m[1]} (${file})`);
     }

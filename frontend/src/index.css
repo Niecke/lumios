@@ -34,6 +34,7 @@
   --clr-danger: #dc2626;
   --clr-danger-bg: #fef2f2;
   --clr-warning: #b45309;
+  --clr-warning-fill: #f59e0b;
   --clr-warning-on-dark: #fbbf24;
 
   /* Spacing */
@@ -344,7 +345,7 @@ body {
 
 .btn-contained {
   background: var(--clr-primary);
-  color: #fff;
+  color: var(--clr-on-primary);
 }
 
 .btn-contained:hover:not(:disabled) {
@@ -578,7 +579,7 @@ body {
 .skeleton {
   background: linear-gradient(90deg,
       var(--clr-outline) 25%,
-      #ebebeb 50%,
+      var(--clr-surface-var) 50%,
       var(--clr-outline) 75%);
   background-size: 200% 100%;
   animation: shimmer 1.4s infinite;
@@ -607,7 +608,7 @@ body {
 
 .skeleton-card {
   height: 280px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
 }
 
 /* ── Dialog / Modal ────────────────────────────────── */
@@ -918,7 +919,7 @@ body {
 }
 
 .progress-fill--warning {
-  background: var(--clr-warning);
+  background: var(--clr-warning-fill);
 }
 
 .progress-fill--full {
@@ -1749,7 +1750,7 @@ body {
   border: none;
   border-radius: var(--radius-xl);
   background: var(--clr-primary);
-  color: #fff;
+  color: var(--clr-on-primary);
   font-family: inherit;
   font-size: 0.875rem;
   font-weight: 500;
@@ -1771,7 +1772,7 @@ body {
   height: 56px;
   border-radius: 50%;
   background: var(--clr-primary);
-  color: #fff;
+  color: var(--clr-on-primary);
   border: none;
   cursor: pointer;
   box-shadow: var(--dp4);
