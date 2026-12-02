@@ -3,11 +3,15 @@ import inspect
 import json
 import multiprocessing
 import os
+import shutil
 import subprocess
 import sys
 import time
 
 PYTHON = sys.executable
+
+# Gunicorn workers write their Prometheus counters here; the master sums them.
+DEFAULT_PROMETHEUS_MULTIPROC_DIR = "/dev/shm/prometheus"
 
 
 def _log(msg: str, level: str = "info") -> None:
@@ -90,12 +94,34 @@ def _import_worker():
     return worker
 
 
+def _import_metrics():
+    from services import metrics
+
+    return metrics
+
+
+def prepare_multiproc_dir() -> str:
+    """Set PROMETHEUS_MULTIPROC_DIR (default /dev/shm/prometheus) and empty it.
+
+    Files left by an earlier run would be summed into the new counters.
+    """
+    path = os.environ.get("PROMETHEUS_MULTIPROC_DIR") or DEFAULT_PROMETHEUS_MULTIPROC_DIR
+    os.environ["PROMETHEUS_MULTIPROC_DIR"] = path
+    shutil.rmtree(path, ignore_errors=True)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def run_worker(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="entrypoint.py worker")
     parser.add_argument("--queue", required=True)
     parser.add_argument("--concurrency", type=int, default=1)
     args = parser.parse_args(argv)
 
+    # A worker pod is one process: its metrics use the default registry, not the
+    # multiprocess files of the Gunicorn backend. Must happen before prometheus_client
+    # is imported.
+    os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
     worker = _import_worker()
     if args.queue not in worker.QUEUES:
         _log(f"Unknown queue {args.queue!r}, expected one of {worker.QUEUES}", level="error")
@@ -105,6 +131,11 @@ def run_worker(argv: list[str]) -> int:
     # while the pod waits for the database and the schema.
     state = worker.ProbeState()
     probe_server = worker.start_probe_server(state, worker.WORKER_PROBE_PORT)
+    metrics = _import_metrics()
+    if args.queue == "default":
+        # Queue gauges come from one pipeline only, so there are no duplicate series.
+        metrics.REGISTRY.register(metrics.QueueCollector())
+    metrics_server = metrics.start_metrics_server(metrics.METRICS_PORT)
     wait_for_db()
     worker.wait_for_schema(state)
     monitor_stop, monitor = worker.start_schema_monitor(state)
@@ -118,6 +149,7 @@ def run_worker(argv: list[str]) -> int:
         monitor_stop.set()
         monitor.join(timeout=5)
         probe_server.shutdown()
+        metrics_server.shutdown()
         worker.close_worker_app()
     return 0
 
@@ -144,6 +176,7 @@ def main() -> None:
         subprocess.run([PYTHON, "-m", "flask", "seed-test-data"], check=True)
         _log("Test data seeded.")
 
+    prepare_multiproc_dir()
     _log("Starting Gunicorn...")
     workers = os.environ.get(
         "GUNICORN_WORKERS", str(2 * multiprocessing.cpu_count() + 1)
@@ -152,6 +185,8 @@ def main() -> None:
         PYTHON,
         "-m",
         "gunicorn",
+        "-c",
+        "/app/gunicorn_conf.py",
         "--bind",
         "0.0.0.0:8080",
         "--workers",
