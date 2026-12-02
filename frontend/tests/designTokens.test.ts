@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 
 const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8").replace(
   /\/\*[\s\S]*?\*\//g,
@@ -41,11 +42,10 @@ function contrast(a: string, b: string): number {
 }
 
 const pairs: [string, string, string][] = [
-  ["--clr-surface", "--clr-primary", "white text on filled primary"],
+  ["--clr-surface", "--clr-primary", "white text on filled primary / primary text on surface"],
   ["--clr-surface", "--clr-danger", "white text on danger"],
   ["--clr-surface", "--clr-primary-dark", "white text on primary hover"],
   ["--clr-background", "--clr-primary", "primary text on background"],
-  ["--clr-surface", "--clr-primary", "primary text on surface"],
   ["--clr-surface", "--clr-on-surface-var", "secondary text on surface"],
   ["--clr-background", "--clr-on-surface-var", "secondary text on background"],
   ["--clr-surface", "--clr-warning", "warning text on surface"],
@@ -79,4 +79,23 @@ test("contrast >= 4.5: warning-on-dark text on lightbox backdrop", () => {
 test("no class selector has lost its block name", () => {
   const broken = css.match(/(^|[\s,}])\.-[\w-]*/gm) ?? [];
   assert.deepEqual(broken, [], "selector starting with `.-` (block name lost)");
+});
+
+function sourceFiles(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) return sourceFiles(path);
+    return /\.(tsx?|css)$/.test(name) ? [path] : [];
+  });
+}
+
+test("every var(--clr-*) used in src is defined in :root", () => {
+  const defined = new Set([...root.matchAll(/(--clr-[\w-]+)\s*:/g)].map((m) => m[1]));
+  const missing = new Set<string>();
+  for (const file of sourceFiles(new URL("../src", import.meta.url).pathname)) {
+    for (const m of readFileSync(file, "utf8").matchAll(/var\(\s*(--clr-[\w-]+)/g)) {
+      if (!defined.has(m[1])) missing.add(`${m[1]} (${file})`);
+    }
+  }
+  assert.deepEqual([...missing], [], "colour tokens used but not defined in :root");
 });

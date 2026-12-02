@@ -18,10 +18,12 @@
   --clr-primary-light: #fed7aa;
   --clr-primary-100: #ffedd5;
   --clr-primary-50: #fff7ed;
+  --clr-on-primary: #ffffff;
 
   /* Neutral */
   --clr-surface: #ffffff;
   --clr-background: #fafaf9;
+  --clr-surface-var: #f5f5f4;
   --clr-outline: #e7e5e4;
   --clr-on-surface: #1c1917;
   --clr-on-surface-var: #57534e;
@@ -75,8 +77,7 @@
 }
 
 body {
-  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-  line-height: var(--lh-normal);
+  font-family: 'Roboto', system-ui, -apple-system, 'Segoe UI', sans-serif;
   background: var(--clr-background);
   color: var(--clr-on-surface);
   min-height: 100vh;
@@ -1076,7 +1077,7 @@ body {
   position: relative;
   border-radius: var(--radius-md);
   overflow: hidden;
-  background: var(--clr-outline);
+  background-color: var(--clr-outline);
   aspect-ratio: 1;
   display: flex;
   flex-direction: column;
