@@ -275,6 +275,18 @@ jobs:
             assert_no_sa_token "$env"
           done
 
+          # Hop count: the SPA's /api/ on the frontend host goes through the
+          # frontend's nginx (it buffers uploads and downloads for the sync
+          # Gunicorn workers), which must pass X-Forwarded-For on unchanged, so
+          # Traefik is the only appending hop on both hosts and
+          # TRUSTED_PROXY_COUNT=1 holds (while Cloudflare does not proxy, see #492).
+          # No Ingress sends the frontend host straight to the backend.
+          for env in default staging prod-talos staging-talos; do
+            [ "$(yq -N 'select(.kind == "Deployment" and .metadata.name == "lumios-frontend") | .spec.template.spec.containers[0].env[] | select(.name == "BACKEND_FORWARDED_FOR") | .value' "$RUNNER_TEMP/$env.yaml")" = '$http_x_forwarded_for' ]
+            frontend_host="$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend") | .spec.rules[0].host' "$RUNNER_TEMP/$env.yaml")"
+            [ "$(yq -N "select(.kind == \"Ingress\") | .spec.rules[] | select(.host == \"$frontend_host\") | .http.paths[].backend.service.name" "$RUNNER_TEMP/$env.yaml" | sort -u)" = lumios-frontend ]
+          done
+
           # The postgres_exporter role Job (see postgres-exporter-role-job.yaml):
           # off by default, one hook Job when the Secret name is set.
           exporter_jobs() {

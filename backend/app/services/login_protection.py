@@ -7,6 +7,7 @@ expires after ``FAILED_LOGIN_BLOCK_MINUTES``. Without Redis (or when Redis
 errors) an in-process tracker is used instead.
 """
 
+import ipaddress
 import threading
 import time
 
@@ -32,7 +33,12 @@ def get_client_ip() -> str:
 
     Each proxy appends the peer address to the right of ``X-Forwarded-For``, so
     the leading entries are client-controlled. Only the entry ``TRUSTED_PROXY_COUNT``
-    positions from the right is trustworthy.
+    positions from the right is trustworthy. An entry that is not an IP address
+    (a client reaching the backend without the proxy can send anything) is
+    ignored in favour of the peer address: it would otherwise be a free-form
+    limiter key and could overflow ``audit_logs.ip_address``. An IPv6 address
+    with a zone ID (``fe80::1%eth0``) is ignored too: the zone ID is free text
+    of any length and would give a fresh key per request.
     """
     entries = [
         e.strip()
@@ -40,7 +46,13 @@ def get_client_ip() -> str:
         if e.strip()
     ]
     if len(entries) >= TRUSTED_PROXY_COUNT:
-        return entries[-TRUSTED_PROXY_COUNT]
+        candidate = entries[-TRUSTED_PROXY_COUNT]
+        try:
+            addr = ipaddress.ip_address(candidate)
+        except ValueError:
+            addr = None
+        if addr is not None and not getattr(addr, "scope_id", None):
+            return str(addr)
     return request.remote_addr or ""
 
 

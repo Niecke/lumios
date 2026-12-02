@@ -227,7 +227,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `MAX_USERS` | `100` | Max registered users: active users plus pending users whose activation token is still valid (72 h; a pending row without token timestamp counts too) |
 | `FAILED_LOGIN_MAX_ATTEMPTS` | `5` | Failed password logins per client IP before it is blocked |
 | `FAILED_LOGIN_BLOCK_MINUTES` | `15` | How long a client IP stays blocked (Redis TTL; in-memory fallback without Redis) |
-| `TRUSTED_PROXY_COUNT` | `1` | Proxies appending to `X-Forwarded-For`; the client IP is that many entries from the right (login lockout) |
+| `TRUSTED_PROXY_COUNT` | `1` | Proxies appending to `X-Forwarded-For`; the client IP is that many entries from the right (`services/login_protection.py::get_client_ip`: login lockout, rate limiter, audit log IP, gallery view dedupe) |
 | `CURRENT_AGB_VERSION` | `1.0` | Current Terms of Service version |
 | `LANDINGPAGE_URL` | `https://lumios.at` | Landing page origin (CORS allowlist) |
 | `MAX_CONTENT_LENGTH` | `20MB` | Max upload size |
@@ -692,6 +692,7 @@ tests/
 ├── test_api_watermark.py
 ├── test_auth.py
 ├── test_auth_google.py
+├── test_client_ip.py         # get_client_ip at the limiter, audit log and gallery view dedupe
 ├── test_commands.py
 ├── test_covers.py            # services/covers.py: layout, previews only, empty/deleted, failures, cover_url
 ├── test_photos.py            # services/images.py photo pipeline: process_photo, idempotency, logo, watermark runs and fan-out
@@ -785,7 +786,7 @@ Every pod of the chart runs as the ServiceAccount `<fullname>` (the `pre-upgrade
 
 ```
 lumios.at                 → landingpage Service
-app.lumios.at             → frontend Service (/api/ → backend Service)
+app.lumios.at             → frontend Service (/api/ → backend Service via the frontend nginx, which passes X-Forwarded-For on unchanged)
 api.lumios.at             → backend Service
 (staging: lumios-staging, lumios-app-staging, lumios-api-staging on .niecke-it.de)
 lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumios.at
