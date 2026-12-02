@@ -134,7 +134,7 @@ body {
   text-decoration: none;
 }
 
-.-bar__brand:hover {
+.app-bar__brand:hover {
   color: var(--clr-primary);
 }
 

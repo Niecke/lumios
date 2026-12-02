@@ -2,8 +2,25 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
-const root = css.slice(css.indexOf(":root {"), css.indexOf("}", css.indexOf(":root {")));
+const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8").replace(
+  /\/\*[\s\S]*?\*\//g,
+  "",
+);
+
+// Body of the block opened by `selector {`, matching nested braces.
+function block(selector: string): string {
+  const start = css.indexOf(`${selector} {`);
+  assert.ok(start >= 0, `${selector} block missing`);
+  const open = css.indexOf("{", start);
+  let depth = 0;
+  for (let i = open; i < css.length; i++) {
+    if (css[i] === "{") depth++;
+    else if (css[i] === "}" && --depth === 0) return css.slice(open + 1, i);
+  }
+  assert.fail(`${selector} block not closed`);
+}
+
+const root = block(":root");
 
 function token(name: string): string {
   const m = root.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})\\s*;`));
@@ -28,6 +45,7 @@ const pairs: [string, string, string][] = [
   ["--clr-surface", "--clr-danger", "white text on danger"],
   ["--clr-surface", "--clr-primary-dark", "white text on primary hover"],
   ["--clr-background", "--clr-primary", "primary text on background"],
+  ["--clr-surface", "--clr-primary", "primary text on surface"],
   ["--clr-surface", "--clr-on-surface-var", "secondary text on surface"],
   ["--clr-background", "--clr-on-surface-var", "secondary text on background"],
   ["--clr-surface", "--clr-warning", "warning text on surface"],
@@ -39,3 +57,26 @@ for (const [a, b, label] of pairs) {
     assert.ok(ratio >= 4.5, `${a} / ${b} is ${ratio.toFixed(2)}:1`);
   });
 }
+
+// The lightbox backdrop is translucent; blend it over white, its lightest possible underlay.
+function lightboxBackdrop(): string {
+  const m = block(".lightbox").match(/background:\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)/);
+  assert.ok(m, ".lightbox background rgba missing");
+  const alpha = Number(m[4]);
+  return (
+    "#" +
+    [m[1], m[2], m[3]]
+      .map((c) => Math.round(Number(c) * alpha + 255 * (1 - alpha)).toString(16).padStart(2, "0"))
+      .join("")
+  );
+}
+
+test("contrast >= 4.5: warning-on-dark text on lightbox backdrop", () => {
+  const ratio = contrast(token("--clr-warning-on-dark"), lightboxBackdrop());
+  assert.ok(ratio >= 4.5, `--clr-warning-on-dark / lightbox is ${ratio.toFixed(2)}:1`);
+});
+
+test("no class selector has lost its block name", () => {
+  const broken = css.match(/(^|[\s,}])\.-[\w-]*/gm) ?? [];
+  assert.deepEqual(broken, [], "selector starting with `.-` (block name lost)");
+});

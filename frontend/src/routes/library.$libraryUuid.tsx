@@ -297,7 +297,7 @@ function PublicLightbox({
         {isVideo ? (
           <>
             {image.hevc_warning && (
-              <p style={{ color: "var(--clr-warning)", marginBottom: "0.5rem", fontSize: "0.85rem" }}>
+              <p style={{ color: "var(--clr-warning-on-dark)", marginBottom: "0.5rem", fontSize: "0.85rem" }}>
                 ⚠ {t("library.hevcPublic")}
               </p>
             )}
