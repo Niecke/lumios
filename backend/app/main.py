@@ -242,6 +242,7 @@ def create_app(test_config=None):
         seed_test_data,
         create_admin_user,
         set_admin_password,
+        check_storage,
     )
 
     app.cli.add_command(purge_deleted_accounts)
@@ -251,6 +252,7 @@ def create_app(test_config=None):
     app.cli.add_command(seed_test_data)
     app.cli.add_command(create_admin_user)
     app.cli.add_command(set_admin_password)
+    app.cli.add_command(check_storage)
 
     from blueprints.api import api
     from blueprints.api.auth import auth_api

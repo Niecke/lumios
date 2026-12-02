@@ -141,6 +141,13 @@ jobs:
             [ "$(yq -N 'select(.kind == "Secret" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook"]' "$f")" = pre-upgrade ]
             [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .spec.template.spec.containers[0].command[2]' "$f")" = migrate ]
             [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .spec.template.spec.containers[0].envFrom[0].secretRef.name' "$f")" = lumios-migrate ]
+            # The hook has its own hook ServiceAccount, created ahead of it (see
+            # migrate-job.yaml): the shared one does not exist yet on the first
+            # upgrade that adds it.
+            [ "$(yq -N 'select(.kind == "ServiceAccount" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook"]' "$f")" = pre-upgrade ]
+            [ "$(yq -N 'select(.kind == "ServiceAccount" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook-weight"]' "$f")" = -10 ]
+            [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook-weight"]' "$f")" = -5 ]
+            [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .spec.template.spec.serviceAccountName' "$f")" = lumios-migrate ]
             install_jobs=$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .metadata.name' "$f" | wc -l)
             if [ "$2" = install ]; then
               # First install: a regular Job (no hook) that runs while Helm waits.
@@ -148,6 +155,7 @@ jobs:
               [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .metadata.annotations["helm.sh/hook"] // "none"' "$f")" = none ]
               [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .spec.template.spec.containers[0].command[2]' "$f")" = migrate ]
               [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .spec.template.spec.containers[0].envFrom[0].secretRef.name' "$f")" = lumios-backend ]
+              [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .spec.template.spec.serviceAccountName' "$f")" = lumios ]
             else
               [ "$install_jobs" -eq 0 ]
             fi
@@ -170,6 +178,29 @@ jobs:
           }
           assert_migration_and_probes default install
           assert_migration_and_probes upgrade upgrade
+
+          # No pod gets a Kubernetes API token or runs as the namespace's
+          # default ServiceAccount, and the chart grants no RBAC. $1 is the render.
+          assert_no_sa_token() {
+            local f="$RUNNER_TEMP/$1.yaml" kinds_spec kinds spec
+            # Every pod template: Deployments, StatefulSets and Jobs carry it
+            # under .spec.template, CronJobs one level deeper.
+            for kinds_spec in \
+              '.kind == "Deployment" or .kind == "StatefulSet" or .kind == "Job"|.spec.template.spec' \
+              '.kind == "CronJob"|.spec.jobTemplate.spec.template.spec'; do
+              kinds=${kinds_spec%%|*}
+              spec=${kinds_spec#*|}
+              [ "$(yq -N "select($kinds) | (select($spec.automountServiceAccountToken != false)) | .metadata.name" "$f" | wc -l)" -eq 0 ]
+              [ "$(yq -N "select($kinds) | (select(($spec.serviceAccountName // \"default\") == \"default\")) | .metadata.name" "$f" | wc -l)" -eq 0 ]
+            done
+            # A broken selector must not pass by matching nothing.
+            [ "$(yq -N 'select(.kind == "Deployment" or .kind == "StatefulSet" or .kind == "Job" or .kind == "CronJob") | .metadata.name' "$f" | wc -l)" -gt 0 ]
+            [ "$(yq -N 'select(.kind == "ServiceAccount") | .metadata.name' "$f" | wc -l)" -gt 0 ]
+            [ "$(yq -N 'select(.kind == "ServiceAccount" and .automountServiceAccountToken != false) | .metadata.name' "$f" | wc -l)" -eq 0 ]
+            [ "$(yq -N 'select(.kind == "Role" or .kind == "RoleBinding" or .kind == "ClusterRole" or .kind == "ClusterRoleBinding") | .metadata.name' "$f" | wc -l)" -eq 0 ]
+          }
+          assert_no_sa_token default
+          assert_no_sa_token upgrade
           # No storage class by default: the PVC takes the cluster's default
           # StorageClass. An empty storageClassName would disable provisioning.
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName // "none"' "$RUNNER_TEMP/default.yaml")" = none ]
@@ -241,6 +272,7 @@ jobs:
           done
           for env in staging prod-talos staging-talos; do
             assert_migration_and_probes "$env" install
+            assert_no_sa_token "$env"
           done
 
           # Hop count (see ingress.yaml): the SPA's /api/ on the frontend host goes
@@ -252,6 +284,10 @@ jobs:
           for env in default staging prod-talos staging-talos; do
             [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .spec.rules[0].http.paths[] | select(.path == "/api/") | .backend.service.name' "$RUNNER_TEMP/$env.yaml")" = lumios-backend ]
             [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]' "$RUNNER_TEMP/$env.yaml" | grep -c basic-auth || true)" -eq 0 ]
+            # It reuses the frontend Ingress's TLS Secret: no issuer, no second Certificate.
+            # (The issuer checks below skip it by name.)
+            [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/$env.yaml")" = null ]
+            [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .spec.tls[0].secretName' "$RUNNER_TEMP/$env.yaml")" = "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend") | .spec.tls[0].secretName' "$RUNNER_TEMP/$env.yaml")" ]
           done
 
           # The postgres_exporter role Job (see postgres-exporter-role-job.yaml):
@@ -267,6 +303,8 @@ jobs:
           for env in exporter exporter-upgrade staging staging-talos prod-talos; do
             [ "$(exporter_jobs "$env")" -eq 1 ]
           done
+          assert_no_sa_token exporter
+          assert_no_sa_token exporter-upgrade
           exporter_job() {
             yq -N "select(.kind == \"Job\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"postgres-exporter-role\") | $2" "$RUNNER_TEMP/$1.yaml"
           }
@@ -292,7 +330,7 @@ jobs:
           # bucket, only the issuer, storage class and size differ. No Basic
           # Auth there (private load balancer); the plain staging/ values keep it.
           # -N: yq prints a `---` line between the results of different documents.
-          [ "$(yq -N 'select(.kind == "Ingress") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/staging-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
+          [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name != "lumios-frontend-api") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/staging-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
           [ "$(yq -N 'select(.kind == "Ingress") | .spec.rules[].host' "$RUNNER_TEMP/staging-talos.yaml" | sort -u | tr '\n' ' ')" = "lumios-api-staging.niecke-it.de lumios-app-staging.niecke-it.de lumios-staging.niecke-it.de " ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$RUNNER_TEMP/staging-talos.yaml")" = hcloud-volumes ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.resources.requests.storage' "$RUNNER_TEMP/staging-talos.yaml")" = 10Gi ]
@@ -301,7 +339,7 @@ jobs:
 
           # Production on Talos: the public Traefik, the DNS-01 issuer and the
           # Hetzner volumes on the production hosts.
-          [ "$(yq -N 'select(.kind == "Ingress") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
+          [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name != "lumios-frontend-api") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
           [ "$(yq -N 'select(.kind == "Ingress") | .spec.ingressClassName' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = traefik-public ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$RUNNER_TEMP/prod-talos.yaml")" = hcloud-volumes ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.resources.requests.storage' "$RUNNER_TEMP/prod-talos.yaml")" = 10Gi ]
@@ -318,6 +356,12 @@ jobs:
           [ "$(video_env staging backend VIDEO_UPLOADS_ENABLED)" = true ]
           [ "$(video_env prod-talos backend VIDEO_UPLOADS_ENABLED)" = true ]
           [ "$(video_env staging-talos backend S3_BUCKET)" = lumios-staging ]
+          # Signing region: the chart default, and Hetzner's nbg1 for production
+          # and staging, on the backend and the workers alike.
+          [ "$(video_env default backend S3_REGION)" = auto ]
+          [ "$(video_env prod-talos backend S3_REGION)" = nbg1 ]
+          [ "$(video_env prod-talos worker-video S3_REGION)" = nbg1 ]
+          [ "$(video_env staging-talos backend S3_REGION)" = nbg1 ]
           [ "$(video_env staging-talos backend PUBLIC_BASE_URL)" = https://lumios-api-staging.niecke-it.de ]
           [ "$(grep -c 'kind: CronJob' "$RUNNER_TEMP/prod-talos.yaml")" -eq 5 ]
 

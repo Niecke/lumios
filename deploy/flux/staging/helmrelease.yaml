@@ -53,6 +53,8 @@ spec:
     # also delete them.
     s3:
       bucket: lumios-staging
+      # The bucket lumios-staging is in nbg1; requests must be signed for it.
+      region: nbg1
     cleanup:
       enabled: false
     # Disposable data: nothing of it goes to the backup buckets.
@@ -82,7 +84,7 @@ spec:
       image:
         # Managed by .github/workflows/promote.yml — do not edit by hand.
         # Placeholder until the first promotion after this lands.
-        tag: sha-ebde380
+        tag: sha-6c36f14
       resources:
         requests:
           cpu: 50m
@@ -108,7 +110,7 @@ spec:
             memory: 384Mi
     frontend:
       image:
-        tag: sha-ebde380
+        tag: sha-6c36f14
       resources:
         requests:
           cpu: 5m
@@ -117,7 +119,7 @@ spec:
           memory: 64Mi
     landingpage:
       image:
-        tag: sha-ebde380
+        tag: sha-6c36f14
       resources:
         requests:
           cpu: 5m

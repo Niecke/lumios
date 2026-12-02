@@ -6,7 +6,7 @@ worker --queue <name>), so heavy work cannot starve light work:
 
     default  short jobs (mail, ...)
     video    ffmpeg probing and thumbnail extraction, one job at a time
-    photo    quick image jobs: library covers (thumbnails/previews follow)
+    photo    image jobs: library covers, GDPR exports (thumbnails/previews follow)
 """
 
 import asyncio
@@ -19,6 +19,7 @@ import time
 
 from datetime import datetime, timedelta, timezone
 
+from services.metrics import init_job_failure_series, record_job_failure
 from services.schema import schema_status
 from services.worker_probe import ProbeState, start_probe_server  # noqa: F401  (entrypoint.py uses worker.start_probe_server)
 from procrastinate import App, PsycopgConnector, RetryStrategy
@@ -49,6 +50,41 @@ VIDEO_RETRY = RetryStrategy(max_attempts=VIDEO_MAX_RUNS - 1, wait=5, exponential
 # Total runs of a library cover job, the first one included
 COVER_MAX_RUNS = 3
 COVER_RETRY = RetryStrategy(max_attempts=COVER_MAX_RUNS - 1, wait=5, exponential_wait=2)
+
+class WorkerStalled(RuntimeError):
+    """A job's worker died mid-run (passed to the retry policy by recover_stalled_jobs)."""
+
+
+# Total runs of a GDPR export job, the first one included
+GDPR_EXPORT_MAX_RUNS = 3
+# Total runs while the earlier ones were only cut off by a dead worker: a large
+# export outlasts the pod's grace period, so every worker rollout kills it, and
+# that must not use up the runs meant for real errors. Still bounded, so an
+# export that OOMs the pod every time ends failed.
+GDPR_EXPORT_MAX_STALLED_RUNS = 8
+
+
+class GdprExportRetryStrategy(RetryStrategy):
+    """Backoff for GDPR exports, except when the user is gone for good."""
+
+    def get_retry_decision(self, *, exception, job):
+        from services.gdpr_export import GdprExportUserMissing
+
+        if isinstance(exception, GdprExportUserMissing):
+            return None
+        if isinstance(exception, WorkerStalled):
+            return _GDPR_EXPORT_STALLED_RETRY.get_retry_decision(exception=exception, job=job)
+        return super().get_retry_decision(exception=exception, job=job)
+
+
+_GDPR_EXPORT_STALLED_RETRY = RetryStrategy(
+    max_attempts=GDPR_EXPORT_MAX_STALLED_RUNS - 1, wait=5, exponential_wait=2
+)
+
+
+GDPR_EXPORT_RETRY = GdprExportRetryStrategy(
+    max_attempts=GDPR_EXPORT_MAX_RUNS - 1, wait=5, exponential_wait=2
+)
 
 # Total runs of a mail job, the first one included
 MAIL_MAX_RUNS = 3
@@ -92,15 +128,19 @@ HEARTBEAT_INTERVAL_SECONDS = 10
 HEARTBEAT_PRUNE_SECONDS = 24 * 3600
 
 _flask_app = None
+# The metrics server thread (QueueCollector) and the main thread may both ask for the app
+_flask_app_lock = threading.Lock()
 
 
 def get_flask_app():
     """The Flask app jobs run in (database session, config); built once per process."""
     global _flask_app
     if _flask_app is None:
-        from main import create_app
+        with _flask_app_lock:
+            if _flask_app is None:
+                from main import create_app
 
-        _flask_app = create_app()
+                _flask_app = create_app()
     return _flask_app
 
 
@@ -256,6 +296,7 @@ def process_video_task(context, video_uuid: str) -> None:
             record_job_error(
                 context.job.id, QUEUE_VIDEO, "process_video", summarize_error(exc)
             )
+            record_job_failure(QUEUE_VIDEO, "process_video")
             if context.job.attempts >= VIDEO_MAX_RUNS - 1:
                 video = db.session.execute(
                     select(Video).where(Video.uuid == video_uuid)
@@ -293,9 +334,45 @@ def generate_library_cover_task(context, library_id: int) -> None:
             record_job_error(
                 context.job.id, QUEUE_PHOTO, "generate_library_cover", summarize_error(exc)
             )
+            record_job_failure(QUEUE_PHOTO, "generate_library_cover")
             logger.error(
                 "Cover job for library %s failed in run %d: %s",
                 library_id,
+                context.job.attempts + 1,
+                type(exc).__name__,
+            )
+            raise
+        finally:
+            db.session.remove()
+
+
+@worker_app.task(
+    queue=QUEUE_PHOTO,
+    name="gdpr_export",
+    retry=GDPR_EXPORT_RETRY,
+    pass_context=True,
+)
+def gdpr_export_task(context, user_id: int, admin_id: int, key_prefix: str) -> None:
+    """Stream the GDPR export ZIPs of a user to ``<key_prefix>-partNN.zip``.
+
+    Errors propagate so Procrastinate retries with backoff; a retry overwrites
+    the same keys, and the audit row is only written after a successful upload.
+    """
+    from models import db
+    from services.gdpr_export import run_gdpr_export
+
+    with get_flask_app().app_context():
+        try:
+            run_gdpr_export(user_id, admin_id, key_prefix)
+            clear_job_error(context.job.id)
+        except Exception as exc:
+            db.session.rollback()
+            record_job_error(
+                context.job.id, QUEUE_PHOTO, "gdpr_export", summarize_error(exc)
+            )
+            logger.error(
+                "GDPR export job for user %s failed in run %d: %s",
+                user_id,
                 context.job.attempts + 1,
                 type(exc).__name__,
             )
@@ -317,6 +394,7 @@ def _run_mail_job(context, task_name: str, fn, **kwargs) -> None:
             record_job_error(
                 context.job.id, QUEUE_DEFAULT, task_name, summarize_error(exc)
             )
+            record_job_failure(QUEUE_DEFAULT, task_name)
             logger.error(
                 "Mail job %s (%s) failed in run %d: %s",
                 context.job.id,
@@ -329,7 +407,22 @@ def _run_mail_job(context, task_name: str, fn, **kwargs) -> None:
             db.session.remove()
 
 
+# Tasks whose raised runs count in lumios_job_failures_total, per queue; the mail
+# tasks are added by _mail_task. init_failure_metrics() creates their series at 0.
+FAILURE_COUNTED_TASKS: dict[str, list[str]] = {
+    QUEUE_DEFAULT: [],
+    QUEUE_VIDEO: ["process_video"],
+    QUEUE_PHOTO: ["generate_library_cover"],
+}
+
+
+def init_failure_metrics(queue: str) -> None:
+    """Create this pod's lumios_job_failures_total series at 0 (called by entrypoint.py)."""
+    init_job_failure_series(queue, FAILURE_COUNTED_TASKS.get(queue, ()))
+
+
 def _mail_task(name: str):
+    FAILURE_COUNTED_TASKS[QUEUE_DEFAULT].append(name)
     return worker_app.task(
         queue=QUEUE_DEFAULT, name=name, retry=MAIL_RETRY, pass_context=True
     )
@@ -499,7 +592,7 @@ async def recover_stalled_jobs_now() -> int:
     for job in await manager.get_stalled_jobs():
         strategy = worker_app.tasks[job.task_name].retry_strategy
         decision = (
-            strategy.get_retry_decision(exception=RuntimeError("worker died"), job=job)
+            strategy.get_retry_decision(exception=WorkerStalled("worker died"), job=job)
             if strategy
             else None
         )
@@ -617,6 +710,27 @@ def _apply_agb_acceptance_sync() -> int:
 )
 async def apply_agb_acceptance_task(timestamp: int) -> None:
     await asyncio.to_thread(_apply_agb_acceptance_sync)
+
+
+def _expire_unfinalized_videos_sync() -> int:
+    from models import db
+    from services.videos import expire_unfinalized_uploads
+
+    with get_flask_app().app_context():
+        try:
+            return expire_unfinalized_uploads()
+        finally:
+            db.session.remove()
+
+
+@worker_app.periodic(cron="*/15 * * * *")
+@worker_app.task(
+    queue=QUEUE_DEFAULT,
+    name="expire_unfinalized_videos",
+    queueing_lock="expire_unfinalized_videos",
+)
+async def expire_unfinalized_videos_task(timestamp: int) -> None:
+    await asyncio.to_thread(_expire_unfinalized_videos_sync)
 
 
 def check_schema_once(state: ProbeState):

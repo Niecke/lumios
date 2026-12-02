@@ -4,7 +4,7 @@ import asyncio
 import io
 import threading
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from PIL import Image as PilImage
@@ -51,7 +51,7 @@ def video():
 @pytest.fixture
 def storage():
     with patch("services.videos.storage") as st:
-        st.object_exists.return_value = True
+        st.get_object_size.return_value = 1000
         st.iter_object_chunks.return_value = iter([b"fake video bytes"])
         yield st
 
@@ -140,7 +140,7 @@ class TestEnqueue:
         assert len(_jobs()) == 1
 
     def test_finalize_missing_object_enqueues_nothing(self, video, storage):
-        storage.object_exists.return_value = False
+        storage.get_object_size.return_value = None
         with pytest.raises(ValueError):
             finalize_video_upload(video)
 
@@ -578,6 +578,20 @@ class TestWorkerDashboardSupport:
         db.session.expire_all()
         assert db.session.get(WorkerJobError, 7) is None
 
+    def test_failed_run_counts_a_job_failure(self, video, storage, probe):
+        from prometheus_client import REGISTRY
+
+        labels = {"queue": "video", "task": "process_video"}
+        before = REGISTRY.get_sample_value("lumios_job_failures_total", labels) or 0
+        job = type("J", (), {"id": 8, "attempts": 0})()
+        context = type("C", (), {"job": job})()
+        storage.iter_object_chunks.side_effect = OSError("down")
+
+        with pytest.raises(OSError):
+            worker.process_video_task.func(context, VIDEO_UUID)
+
+        assert REGISTRY.get_sample_value("lumios_job_failures_total", labels) == before + 1
+
     def test_process_video_reports_steps_and_clears_them(self, video, storage, probe):
         from services import videos as video_service
 
@@ -632,7 +646,12 @@ class TestWorkerDashboardSupport:
         assert hosts == {"new-pod"}
 
 
-_PERIODIC_TASKS = ("recover_stalled_jobs", "clean_old_jobs", "apply_agb_acceptance")
+_PERIODIC_TASKS = (
+    "recover_stalled_jobs",
+    "clean_old_jobs",
+    "apply_agb_acceptance",
+    "expire_unfinalized_videos",
+)
 
 
 def _mail_jobs():
@@ -1023,6 +1042,110 @@ class TestCloseWorkerApp:
 
 
 # ---------------------------------------------------------------------------
+# GDPR export job
+# ---------------------------------------------------------------------------
+
+
+def _gdpr_jobs():
+    return [j for j in _jobs() if j["task_name"] == "gdpr_export"]
+
+
+@pytest.fixture
+def export_user(app):
+    user = User(email="export@test.com", active=True)
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+class TestGdprExportJob:
+    def test_enqueue_defers_one_job_on_photo_queue(self, export_user):
+        from services.gdpr_export import enqueue_gdpr_export
+
+        status, key = enqueue_gdpr_export(export_user.id, 42)
+        assert status == "queued"
+        assert enqueue_gdpr_export(export_user.id, 42) == ("already_queued", None)
+
+        (job,) = _gdpr_jobs()
+        assert job["queue_name"] == "photo"
+        assert job["status"] == "todo"
+        assert job["lock"] == job["queueing_lock"] == f"gdpr-export-{export_user.id}"
+        assert job["args"] == {"user_id": export_user.id, "admin_id": 42, "key_prefix": key}
+
+    def test_job_runs_and_succeeds_without_error_row(self, export_user):
+        from models import WorkerJobError
+        from services.gdpr_export import enqueue_gdpr_export
+
+        _, key = enqueue_gdpr_export(export_user.id, 42)
+        with patch("services.gdpr_export.run_gdpr_export") as run:
+            _run_worker("photo")
+
+        run.assert_called_once_with(export_user.id, 42, key)
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "succeeded"
+        assert db.session.execute(select(WorkerJobError)).first() is None
+
+    def test_failure_records_error_and_is_retried_then_failed(self, export_user):
+        from models import WorkerJobError
+        from services.gdpr_export import enqueue_gdpr_export
+
+        enqueue_gdpr_export(export_user.id, 42)
+        with patch(
+            "services.gdpr_export.run_gdpr_export", side_effect=OSError("upload broke")
+        ) as run:
+            _run_worker("photo")
+            (job,) = _gdpr_jobs()
+            assert job["status"] == "todo"
+            assert job["attempts"] == 1
+            row = db.session.get(WorkerJobError, job["id"])
+            assert row.queue_name == "photo" and row.task_name == "gdpr_export"
+            assert row.error_message == "OSError: upload broke"
+
+            for _ in range(worker.GDPR_EXPORT_MAX_RUNS - 1):
+                _make_due()
+                _run_worker("photo")
+
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "failed"
+        assert job["attempts"] == worker.GDPR_EXPORT_MAX_RUNS
+        assert run.call_count == worker.GDPR_EXPORT_MAX_RUNS
+        db.session.expire_all()
+        assert db.session.get(WorkerJobError, job["id"]) is not None
+
+    def test_missing_user_fails_at_once_with_error_row(self, export_user):
+        from models import WorkerJobError
+        from services.gdpr_export import enqueue_gdpr_export
+
+        enqueue_gdpr_export(export_user.id, 42)
+        db.session.delete(export_user)
+        db.session.commit()
+        with patch("services.gdpr_export.storage") as st:
+            _run_worker("photo")
+
+        st.upload_stream.assert_not_called()
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "failed"
+        assert job["attempts"] == 1
+        row = db.session.get(WorkerJobError, job["id"])
+        assert row.error_message.startswith("GdprExportUserMissing")
+
+    def test_failed_job_shows_user_id_as_target(self):
+        from services.workers import _target
+
+        assert _target({"user_id": 5, "admin_id": 1, "key_prefix": "gdpr-exports/5/x"}) == "5"
+
+    def test_stalled_runs_have_a_higher_limit_than_errors(self):
+        strategy = worker.GDPR_EXPORT_RETRY
+        last_error_try = MagicMock(attempts=worker.GDPR_EXPORT_MAX_RUNS - 1)
+        last_stall_try = MagicMock(attempts=worker.GDPR_EXPORT_MAX_STALLED_RUNS - 1)
+        stalled = worker.WorkerStalled("worker died")
+
+        assert strategy.get_retry_decision(exception=OSError("x"), job=last_error_try) is None
+        assert strategy.get_retry_decision(exception=stalled, job=last_error_try) is not None
+        assert strategy.get_retry_decision(exception=stalled, job=last_stall_try) is None
+
+
+# ---------------------------------------------------------------------------
 # apply_agb_acceptance: daily periodic task on the default queue
 # ---------------------------------------------------------------------------
 
@@ -1078,3 +1201,89 @@ class TestApplyAgbAcceptanceTask:
         self._run()
         assert user.agb_version == "manual"
         assert row.applied_at == applied_at
+
+
+# ---------------------------------------------------------------------------
+# expire_unfinalized_videos: periodic cleanup of never-finalized video uploads
+# ---------------------------------------------------------------------------
+
+
+class TestExpireUnfinalizedVideosTask:
+    def test_registered_every_15_minutes_on_default_queue(self):
+        task = worker.worker_app.tasks["expire_unfinalized_videos"]
+        assert task.queue == worker.QUEUE_DEFAULT
+        assert task.queueing_lock == "expire_unfinalized_videos"
+        periodic = [p for p in worker.worker_app.periodic_registry.periodic_tasks.values()]
+        crons = [p.cron for p in periodic if p.task.name == "expire_unfinalized_videos"]
+        assert crons == ["*/15 * * * *"]
+
+    def test_run_deletes_stale_uploading_row(self, app):
+        user = User(email="expire@test.com", active=True)
+        db.session.add(user)
+        db.session.commit()
+        lib = Library(user_id=user.id, name="Expire")
+        db.session.add(lib)
+        db.session.commit()
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        stale = Video(
+            uuid="22222222-2222-2222-2222-222222222222",
+            library_id=lib.id,
+            s3_key="22222222-2222-2222-2222-222222222222.mp4",
+            original_filename="a.mp4",
+            content_type="video/mp4",
+            size=10,
+            processing_status=VideoProcessingStatus.uploading,
+            created_at=old,
+        )
+        kept = Video(
+            uuid="33333333-3333-3333-3333-333333333333",
+            library_id=lib.id,
+            s3_key="33333333-3333-3333-3333-333333333333.mp4",
+            original_filename="b.mp4",
+            content_type="video/mp4",
+            size=10,
+            processing_status=VideoProcessingStatus.ready,
+            created_at=old,
+        )
+        db.session.add_all([stale, kept])
+        db.session.commit()
+
+        with patch("services.videos.storage") as st:
+            asyncio.run(worker.expire_unfinalized_videos_task(0))
+
+        st.delete_object.assert_called_once_with(
+            f"photos/{user.id}/{lib.id}/originals/22222222-2222-2222-2222-222222222222.mp4"
+        )
+        db.session.expire_all()
+        uuids = {v.uuid for v in db.session.execute(select(Video)).scalars()}
+        assert uuids == {"33333333-3333-3333-3333-333333333333"}
+
+
+def test_get_flask_app_is_built_once_across_threads(monkeypatch):
+    """The metrics server thread and the main thread must not both build the app."""
+    monkeypatch.setattr(worker, "_flask_app", None)
+    calls = []
+    started = threading.Barrier(2)
+
+    def slow_create_app():
+        calls.append(1)
+        threading.Event().wait(0.1)
+        return object()
+
+    import main
+
+    monkeypatch.setattr(main, "create_app", slow_create_app)
+    results = []
+
+    def run():
+        started.wait()
+        results.append(worker.get_flask_app())
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(calls) == 1
+    assert results[0] is results[1]

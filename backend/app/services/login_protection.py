@@ -18,6 +18,7 @@ from config import (
     FAILED_LOGIN_MAX_ATTEMPTS,
     TRUSTED_PROXY_COUNT,
 )
+from services.metrics import record_login_lockout
 from services.redis_client import get_redis
 
 _KEY_PREFIX = "failed_logins:ip:"
@@ -105,6 +106,7 @@ def record_login_failure(ip: str | None = None) -> int:
             r.expire(_key(ip), window, nx=True)
             if count == FAILED_LOGIN_MAX_ATTEMPTS:
                 r.expire(_key(ip), window)
+                record_login_lockout()
             return count
         except Exception:
             pass
@@ -120,6 +122,8 @@ def record_login_failure(ip: str | None = None) -> int:
         else:
             expires = previous[1]
         _in_memory_failures[ip] = (count, expires)
+    if count == FAILED_LOGIN_MAX_ATTEMPTS:
+        record_login_lockout()
     return count
 
 

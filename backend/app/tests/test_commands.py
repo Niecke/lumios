@@ -8,17 +8,30 @@ Covers the purge-deleted-accounts command (purge-notifications further below):
 - all associated DB rows are removed (libraries, images, notifications, tickets)
 - Object storage delete_object is called for each image variant
 - Object storage failures do not abort DB deletion
+- videos, feedback, watermarks and GDPR exports are removed too
+- each account is committed separately; one failing account does not block the others
 """
 
 import pytest
 from datetime import datetime, timezone, timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+from botocore.exceptions import (
+    ClientError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    ParamValidationError,
+    ReadTimeoutError,
+)
 
 from models import (
     db,
     User,
     Library,
     Image,
+    Video,
+    Feedback,
     Notification,
     NotificationType,
     SupportTicket,
@@ -31,6 +44,9 @@ from models import (
     JobRun,
 )
 from sqlalchemy import select
+
+import commands as commands_module
+from services import storage as storage_module
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +89,63 @@ def _make_image(library: Library) -> Image:
     db.session.add(img)
     db.session.commit()
     return img
+
+
+def _make_video(library: Library) -> Video:
+    video = Video(
+        library_id=library.id,
+        s3_key="vid123.mp4",
+        original_filename="clip.mp4",
+        content_type="video/mp4",
+        size=2048,
+    )
+    db.session.add(video)
+    db.session.commit()
+    return video
+
+
+def _make_feedback(user: User) -> Feedback:
+    fb = Feedback(user_id=user.id, rating=4, body="Nice")
+    db.session.add(fb)
+    db.session.commit()
+    return fb
+
+
+@pytest.fixture(autouse=True)
+def _no_s3_prefix_delete():
+    """No test in this module talks to S3 through delete_prefix."""
+    with patch("services.storage.delete_prefix", return_value=0) as mock:
+        yield mock
+
+
+@pytest.fixture(autouse=True)
+def _no_s3_multipart_abort():
+    """No test in this module talks to S3 through abort_multipart_uploads."""
+    with patch("services.storage.abort_multipart_uploads", return_value=0) as mock:
+        yield mock
+
+
+def _add_gdpr_export_job(user_id: int, status: str = "todo") -> None:
+    from sqlalchemy import text
+
+    job_id = db.session.execute(
+        text(
+            "INSERT INTO procrastinate_jobs (queue_name, task_name, lock, args) "
+            "VALUES ('photo', 'gdpr_export', :lock, '{}'::jsonb) RETURNING id"
+        ),
+        {"lock": f"gdpr-export-{user_id}"},
+    ).scalar_one()
+    if status != "todo":
+        db.session.execute(
+            text("UPDATE procrastinate_jobs SET status = 'doing' WHERE id = :id"),
+            {"id": job_id},
+        )
+    if status in ("failed", "succeeded"):
+        db.session.execute(
+            text("UPDATE procrastinate_jobs SET status = :s WHERE id = :id"),
+            {"s": status, "id": job_id},
+        )
+    db.session.commit()
 
 
 def _run_command(app):
@@ -131,6 +204,99 @@ class TestRetentionBoundary:
 
         assert result.exit_code == 0
         mock_del.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Expired pending accounts
+# ---------------------------------------------------------------------------
+
+
+def _pending_user(
+    email: str, created_hours_ago: float | None, is_system: bool = False
+) -> User:
+    user = User(
+        email=email,
+        active=False,
+        activation_pending=True,
+        activation_token=f"token-{email}",
+        activation_token_created_at=(
+            None
+            if created_hours_ago is None
+            else datetime.now(timezone.utc) - timedelta(hours=created_hours_ago)
+        ),
+        is_system=is_system,
+    )
+    user.set_password("TestPass123!")
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+def _last_job_run() -> JobRun:
+    return db.session.execute(
+        select(JobRun)
+        .where(JobRun.job_name == "purge-deleted-accounts")
+        .order_by(JobRun.id.desc())
+    ).scalars().first()
+
+
+class TestExpiredPendingAccounts:
+    def test_purges_expired_pending_user_and_roles(self, app):
+        role = Role(name="photographer", description="Photographer")
+        db.session.add(role)
+        db.session.commit()
+        user = _pending_user("expired@test.com", created_hours_ago=73)
+        user.roles = [role]
+        db.session.commit()
+        user_id = user.id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        assert db.session.get(User, user_id) is None
+        assert (
+            db.session.execute(
+                select(roles_users).where(roles_users.c.user_id == user_id)
+            ).first()
+            is None
+        )
+        assert _last_job_run().records_affected == 1
+
+    def test_keeps_fresh_legacy_active_and_system_users(self, app):
+        kept = [
+            _pending_user("fresh@test.com", created_hours_ago=71).id,
+            _pending_user("legacy@test.com", created_hours_ago=None).id,
+            _pending_user("system@test.com", created_hours_ago=500, is_system=True).id,
+            _active_user("active@test.com").id,
+        ]
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        for user_id in kept:
+            assert db.session.get(User, user_id) is not None
+        run = _last_job_run()
+        assert run.status == "success"
+        assert run.records_affected == 0
+
+    def test_counts_soft_deleted_and_expired_pending_once(self, app):
+        deleted = _soft_deleted_user("gone@test.com", deleted_days_ago=40)
+        expired = _pending_user("expired@test.com", created_hours_ago=100)
+        # Soft-deleted and expired pending at once: purged once, counted once
+        both = _pending_user("both@test.com", created_hours_ago=100)
+        both.deleted_at = datetime.now(timezone.utc) - timedelta(days=40)
+        db.session.commit()
+        ids = [deleted.id, expired.id, both.id]
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        for user_id in ids:
+            assert db.session.get(User, user_id) is None
+        assert _last_job_run().records_affected == 3
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +449,239 @@ class TestGcsDeletion:
             app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
 
         mock_del.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Videos, feedback, watermarks, GDPR exports
+# ---------------------------------------------------------------------------
+
+
+class TestPurgeOtherUserData:
+    def test_deletes_video_rows_and_objects(self, app):
+        user = _soft_deleted_user("video@test.com", deleted_days_ago=31)
+        lib = _make_library(user)
+        video = _make_video(lib)
+        user_id, lib_id, video_id = user.id, lib.id, video.id
+        keys = {video.storage_path("originals"), video.storage_path("thumbs")}
+
+        with patch("services.storage.delete_object") as mock_del:
+            result = app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(Video, video_id) is None
+        assert db.session.get(Library, lib_id) is None
+        assert db.session.get(User, user_id) is None
+        assert keys <= {c.args[0] for c in mock_del.call_args_list}
+        assert f"photos/{user_id}/{lib_id}/thumbs/vid123.jpg" in keys
+
+    def test_video_delete_failure_does_not_abort_purge(self, app):
+        user = _soft_deleted_user("videofail@test.com", deleted_days_ago=31)
+        lib = _make_library(user)
+        video = _make_video(lib)
+        user_id, video_id = user.id, video.id
+
+        with patch("services.storage.delete_object", side_effect=Exception("S3 error")):
+            result = app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(Video, video_id) is None
+        assert db.session.get(User, user_id) is None
+
+    def test_deletes_feedback(self, app):
+        user = _soft_deleted_user("feedback@test.com", deleted_days_ago=31)
+        fb = _make_feedback(user)
+        user_id, fb_id = user.id, fb.id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(Feedback, fb_id) is None
+        assert db.session.get(User, user_id) is None
+
+    def test_keeps_feedback_of_active_user(self, app):
+        _soft_deleted_user("gone@test.com", deleted_days_ago=31)
+        active = _active_user("stays@test.com")
+        fb_id = _make_feedback(active).id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(Feedback, fb_id) is not None
+
+    def test_deletes_watermark(self, app):
+        user = _soft_deleted_user("wm@test.com", deleted_days_ago=31)
+        lib = _make_library(user)
+        lib.watermark_gcs_key = "watermarks/1/2/watermark-x.png"
+        db.session.commit()
+
+        with patch("services.storage.delete_object") as mock_del:
+            result = app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
+
+        assert result.exit_code == 0, result.output
+        assert "watermarks/1/2/watermark-x.png" in {
+            c.args[0] for c in mock_del.call_args_list
+        }
+
+    def test_deletes_gdpr_exports(self, app, _no_s3_prefix_delete):
+        user = _soft_deleted_user("export@test.com", deleted_days_ago=31)
+        user_id = user.id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert [c.args[0] for c in _no_s3_prefix_delete.call_args_list] == [
+            f"gdpr-exports/{user_id}/",
+            f"photos/{user_id}/",
+            f"watermarks/{user_id}/",
+        ]
+
+    def test_aborts_unfinished_gdpr_export_uploads(
+        self, app, _no_s3_multipart_abort
+    ):
+        user = _soft_deleted_user("multipart@test.com", deleted_days_ago=31)
+        user_id = user.id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        _no_s3_multipart_abort.assert_called_once_with(f"gdpr-exports/{user_id}/")
+
+    def test_multipart_abort_failure_does_not_abort_purge(
+        self, app, _no_s3_multipart_abort, _no_s3_prefix_delete
+    ):
+        user = _soft_deleted_user("abortfail@test.com", deleted_days_ago=31)
+        user_id = user.id
+        _no_s3_multipart_abort.side_effect = Exception("S3 error")
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(User, user_id) is None
+        assert f"gdpr-exports/{user_id}/" in {
+            c.args[0] for c in _no_s3_prefix_delete.call_args_list
+        }
+
+    def test_gdpr_export_delete_failure_does_not_abort_purge(
+        self, app, _no_s3_prefix_delete
+    ):
+        user = _soft_deleted_user("exportfail@test.com", deleted_days_ago=31)
+        user_id = user.id
+        _no_s3_prefix_delete.side_effect = Exception("S3 error")
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(User, user_id) is None
+
+
+# ---------------------------------------------------------------------------
+# Per-user commit
+# ---------------------------------------------------------------------------
+
+
+class TestPerUserCommit:
+    def test_failing_account_does_not_block_others(self, app):
+        import commands
+
+        first = _soft_deleted_user("first@test.com", deleted_days_ago=40)
+        _make_feedback(first)
+        second = _soft_deleted_user("second@test.com", deleted_days_ago=35)
+        first_id, second_id = first.id, second.id
+        real_purge = commands._purge_user
+
+        def purge(user):
+            if user.id == first_id:
+                # Partial work before the failure must be rolled back.
+                db.session.execute(
+                    commands.delete(Feedback).where(Feedback.user_id == user.id)
+                )
+                raise RuntimeError("boom")
+            real_purge(user)
+
+        with (
+            patch("commands._purge_user", side_effect=purge),
+            patch("commands.sentry_sdk") as sentry,
+        ):
+            result = _run_command(app)
+
+        assert result.exit_code == 1
+        db.session.expire_all()
+        assert db.session.get(User, first_id) is not None
+        assert db.session.execute(
+            select(Feedback).where(Feedback.user_id == first_id)
+        ).first() is not None
+        assert db.session.get(User, second_id) is None
+
+        run = db.session.execute(
+            select(JobRun).where(JobRun.job_name == "purge-deleted-accounts")
+        ).scalar_one()
+        assert run.status == "error"
+        assert run.records_affected == 1
+        assert run.error_message == "1 account(s) failed: boom"
+        sentry.capture_exception.assert_called_once()
+        sentry.flush.assert_called_once_with(timeout=2.0)
+
+    @pytest.mark.parametrize("status", ["todo", "doing"])
+    def test_skips_account_with_pending_gdpr_export(
+        self, app, status, _no_s3_prefix_delete
+    ):
+        busy = _soft_deleted_user("busy@test.com", deleted_days_ago=31)
+        other = _soft_deleted_user("other@test.com", deleted_days_ago=31)
+        busy_id, other_id = busy.id, other.id
+        _add_gdpr_export_job(busy_id, status)
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        db.session.expire_all()
+        assert db.session.get(User, busy_id) is not None
+        assert db.session.get(User, other_id) is None
+        assert f"gdpr-exports/{busy_id}/" not in {
+            c.args[0] for c in _no_s3_prefix_delete.call_args_list
+        }
+        run = db.session.execute(
+            select(JobRun).where(JobRun.job_name == "purge-deleted-accounts")
+        ).scalar_one()
+        assert run.status == "success"
+        assert run.records_affected == 1
+
+    @pytest.mark.parametrize("status", ["succeeded", "failed"])
+    def test_finished_gdpr_export_does_not_block_purge(self, app, status):
+        user = _soft_deleted_user("done@test.com", deleted_days_ago=31)
+        user_id = user.id
+        _add_gdpr_export_job(user_id, status)
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(User, user_id) is None
+
+    def test_job_run_write_failure_exits_1_and_reports(self, app):
+        _soft_deleted_user("bookkeeping@test.com", deleted_days_ago=31)
+        boom = RuntimeError("db gone")
+
+        with (
+            patch("commands._record_purge_result", side_effect=boom),
+            patch("commands.sentry_sdk") as sentry,
+        ):
+            result = _run_command(app)
+
+        assert result.exit_code == 1
+        sentry.capture_exception.assert_called_once_with(boom)
+        sentry.flush.assert_called_once_with(timeout=2.0)
+
+    def test_success_records_job_run_with_count(self, app):
+        _soft_deleted_user("a@test.com", deleted_days_ago=31)
+        _soft_deleted_user("b@test.com", deleted_days_ago=31)
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        run = db.session.execute(
+            select(JobRun).where(JobRun.job_name == "purge-deleted-accounts")
+        ).scalar_one()
+        assert run.status == "success"
+        assert run.records_affected == 2
 
 
 # ---------------------------------------------------------------------------
@@ -701,3 +1100,159 @@ class TestSeedTestData:
             for u in db.session.execute(select(User).where(User.is_system.is_(False))).scalars()
         }
         assert emails == {"photographer@test.com", "admin@test.com"}
+
+
+# ---------------------------------------------------------------------------
+# check-storage
+# ---------------------------------------------------------------------------
+
+def _missing_bucket():
+    # A real HeadBucket 404 has no body: botocore reports the status as code.
+    return ClientError(
+        {
+            "Error": {"Code": "404", "Message": "Not Found"},
+            "ResponseMetadata": {"HTTPStatusCode": 404},
+        },
+        "HeadBucket",
+    )
+
+
+def _unavailable():
+    return ClientError(
+        {
+            "Error": {"Code": "503", "Message": "secret-ish detail"},
+            "ResponseMetadata": {"HTTPStatusCode": 503},
+        },
+        "HeadBucket",
+    )
+
+
+@pytest.fixture
+def storage_client(app, monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(storage_module, "_client", client)
+    monkeypatch.setattr(storage_module, "_check_client", client)
+    monkeypatch.setattr(storage_module, "DEBUG", False)
+    monkeypatch.setattr(commands_module.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(commands_module, "S3_ENDPOINT_URL", "https://nbg1.example-objectstorage.com")
+    monkeypatch.setattr(commands_module, "S3_BUCKET", "lumios-prod")
+    monkeypatch.setattr(storage_module, "S3_BUCKET", "lumios-prod")
+    return client
+
+
+def _check_storage(app):
+    return app.test_cli_runner().invoke(args=["check-storage"])
+
+
+class TestCheckStorage:
+    def test_exits_zero_when_bucket_exists(self, app, storage_client):
+        result = _check_storage(app)
+
+        assert result.exit_code == 0, result.output
+        storage_client.head_bucket.assert_called_once_with(Bucket="lumios-prod")
+        storage_client.create_bucket.assert_not_called()
+
+    def test_missing_bucket_exits_one_at_once_naming_bucket_and_endpoint(
+        self, app, storage_client
+    ):
+        storage_client.head_bucket.side_effect = _missing_bucket()
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        storage_client.head_bucket.assert_called_once()
+        storage_client.create_bucket.assert_not_called()
+        assert "lumios-prod" in result.output
+        assert "https://nbg1.example-objectstorage.com" in result.output
+        assert "(404)" in result.output
+
+    @pytest.mark.parametrize("code,status", [("403", 403), ("AccessDenied", 403), ("400", 400)])
+    def test_client_errors_are_not_retried(self, app, storage_client, code, status):
+        storage_client.head_bucket.side_effect = ClientError(
+            {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
+            "HeadBucket",
+        )
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        storage_client.head_bucket.assert_called_once()
+
+    def test_server_errors_exit_one_after_retries_without_message(
+        self, app, storage_client
+    ):
+        storage_client.head_bucket.side_effect = _unavailable()
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        assert storage_client.head_bucket.call_count == commands_module.STORAGE_CHECK_ATTEMPTS
+        assert "lumios-prod" in result.output
+        assert "(503)" in result.output
+        assert "secret-ish detail" not in result.output
+
+    @pytest.mark.parametrize(
+        "code,status",
+        [("SlowDown", 503), ("429", 429), ("TooManyRequests", 429)],
+    )
+    def test_throttling_is_retried(self, app, storage_client, code, status):
+        storage_client.head_bucket.side_effect = [
+            ClientError(
+                {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
+                "HeadBucket",
+            ),
+            {},
+        ]
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 0, result.output
+        assert storage_client.head_bucket.call_count == 2
+
+    def test_unreachable_endpoint_fails_with_error_class(self, app, storage_client):
+        storage_client.head_bucket.side_effect = EndpointConnectionError(
+            endpoint_url="https://nbg1.example-objectstorage.com"
+        )
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        assert storage_client.head_bucket.call_count == commands_module.STORAGE_CHECK_ATTEMPTS
+        assert "EndpointConnectionError" in result.output
+
+    @pytest.mark.parametrize(
+        "exc",
+        [NoCredentialsError(), ParamValidationError(report="Invalid bucket name")],
+    )
+    def test_configuration_errors_are_not_retried(self, app, storage_client, exc):
+        storage_client.head_bucket.side_effect = exc
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        storage_client.head_bucket.assert_called_once()
+        assert "retrying" not in result.output
+        assert type(exc).__name__ in result.output
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            ConnectTimeoutError(endpoint_url="https://nbg1.example-objectstorage.com"),
+            ReadTimeoutError(endpoint_url="https://nbg1.example-objectstorage.com"),
+        ],
+    )
+    def test_timeouts_are_retried(self, app, storage_client, exc):
+        storage_client.head_bucket.side_effect = [exc, {}]
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 0, result.output
+        assert storage_client.head_bucket.call_count == 2
+
+    def test_recovers_when_bucket_answers_on_retry(self, app, storage_client):
+        storage_client.head_bucket.side_effect = [_unavailable(), {}]
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 0, result.output
+        assert storage_client.head_bucket.call_count == 2
