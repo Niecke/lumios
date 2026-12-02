@@ -166,13 +166,13 @@ def create_presigned_put_url(key: str, content_type: str, expires_in: int = 3600
     )
 
 
-def object_exists(key: str) -> bool:
-    """Return True if the object exists in the bucket."""
+def get_object_size(key: str) -> int | None:
+    """Return the stored size of an object in bytes, or None if it does not exist."""
     try:
-        _client.head_object(Bucket=S3_BUCKET, Key=key)
-        return True
+        response = _client.head_object(Bucket=S3_BUCKET, Key=key)
     except ClientError:
-        return False
+        return None
+    return int(response["ContentLength"])
 
 
 def delete_object(key: str) -> None:

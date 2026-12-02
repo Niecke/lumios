@@ -82,7 +82,7 @@ def video(library):
 @pytest.fixture
 def storage():
     with patch("services.videos.storage") as st:
-        st.object_exists.return_value = True
+        st.get_object_size.return_value = 1000  # the declared size of _make_video
         st.create_presigned_put_url.return_value = "http://example.com/put"
         st.iter_object_chunks.side_effect = lambda key: iter([b"fake ", b"video"])
         yield st
@@ -202,13 +202,83 @@ class TestInitVideoUpload:
 
 class TestFinalizeVideoUpload:
     def test_missing_object_raises_and_keeps_status(self, video, storage):
-        storage.object_exists.return_value = False
+        storage.get_object_size.return_value = None
 
         with pytest.raises(ValueError, match="not found in storage"):
             finalize_video_upload(video)
 
-        storage.object_exists.assert_called_once_with(video.storage_path("originals"))
+        storage.get_object_size.assert_called_once_with(video.storage_path("originals"))
+        storage.delete_object.assert_not_called()
         assert video.processing_status == VideoProcessingStatus.uploading
+        assert video.deleted_at is None
+
+    def test_object_larger_than_declared_is_deleted_and_rejected(self, video, storage):
+        import worker
+
+        storage.get_object_size.return_value = 1001
+        task = MagicMock()
+        with patch.object(worker, "open_for_defer"), patch.object(
+            worker, "process_video_task", task
+        ):
+            with pytest.raises(ValueError, match="does not match the declared size"):
+                finalize_video_upload(video)
+
+        storage.delete_object.assert_called_once_with(video.storage_path("originals"))
+        task.configure.assert_not_called()
+        reloaded = _reload()
+        assert reloaded.deleted_at is not None
+        assert reloaded.processing_status == VideoProcessingStatus.uploading
+        assert reloaded.size == 1000
+
+    def test_object_over_the_maximum_is_deleted_and_rejected(self, library, storage):
+        import worker
+
+        video = _make_video(library)
+        # Declared size is larger still, so only the maximum can reject the object.
+        video.size = 10 * 1024 * 1024
+        db.session.commit()
+        storage.get_object_size.return_value = 5 * 1024 * 1024 + 1
+        task = MagicMock()
+        with patch("services.videos.MAX_VIDEO_FILE_SIZE", 5 * 1024 * 1024), patch.object(
+            worker, "open_for_defer"
+        ), patch.object(worker, "process_video_task", task):
+            with pytest.raises(ValueError, match=r"File too large \(max 5 MB\)"):
+                finalize_video_upload(video)
+
+        storage.delete_object.assert_called_once_with(video.storage_path("originals"))
+        task.configure.assert_not_called()
+        assert _reload().deleted_at is not None
+
+    def test_failed_delete_still_rejects_and_soft_deletes(self, video, storage):
+        storage.get_object_size.return_value = 2000
+        storage.delete_object.side_effect = RuntimeError("s3 down")
+
+        with pytest.raises(ValueError, match="does not match the declared size"):
+            finalize_video_upload(video)
+
+        assert _reload().deleted_at is not None
+
+    def test_rejection_invalidates_storage_cache(self, video, storage):
+        storage.get_object_size.return_value = 2000
+        with patch("services.videos.cache_delete") as deleted:
+            with pytest.raises(ValueError):
+                finalize_video_upload(video)
+
+        deleted.assert_called_once_with(f"user:storage:{video.library.user_id}")
+
+    def test_smaller_real_size_is_stored(self, video, storage):
+        import worker
+
+        storage.get_object_size.return_value = 400
+        with patch.object(worker, "open_for_defer"), patch.object(
+            worker, "process_video_task", MagicMock()
+        ):
+            finalize_video_upload(video)
+
+        reloaded = _reload()
+        assert reloaded.size == 400
+        assert reloaded.processing_status == VideoProcessingStatus.processing
+        assert reloaded.deleted_at is None
 
     def test_success_sets_processing_and_defers_with_locks(self, video, storage):
         import worker
@@ -344,6 +414,39 @@ class TestProcessVideo:
         assert seen["content"] == b"fake video"
         assert seen["suffix"] == ".mp4"
         assert not os.path.exists(seen["path"])
+
+    def test_download_stops_past_the_recorded_size(self, video, storage):
+        # The object was replaced after finalize (the PUT URL is still valid).
+        storage.iter_object_chunks.side_effect = lambda key: iter([b"x" * 600, b"x" * 600])
+        created = []
+        real_mkstemp = videos_service.tempfile.mkstemp
+
+        def mkstemp(*args, **kwargs):
+            fd, path = real_mkstemp(*args, **kwargs)
+            created.append(path)
+            return fd, path
+
+        with patch("services.videos.tempfile.mkstemp", side_effect=mkstemp), patch(
+            "services.videos._extract_video_info"
+        ) as probe:
+            with pytest.raises(ValueError, match="larger than its recorded size"):
+                process_video(VIDEO_UUID)
+
+        probe.assert_not_called()
+        storage.upload_fileobj.assert_not_called()
+        assert len(created) == 1
+        assert not os.path.exists(created[0])
+        assert _reload().processing_status == VideoProcessingStatus.uploading
+
+    def test_download_is_capped_by_the_maximum(self, video, storage):
+        storage.iter_object_chunks.side_effect = lambda key: iter([b"x" * 600])
+        with patch("services.videos.MAX_VIDEO_FILE_SIZE", 500), patch(
+            "services.videos._extract_video_info"
+        ) as probe:
+            with pytest.raises(ValueError, match="larger than its recorded size"):
+                process_video(VIDEO_UUID)
+
+        probe.assert_not_called()
 
     def test_thumbnail_is_scaled_rgb_jpeg_at_thumb_key(self, video, storage):
         uploads = []

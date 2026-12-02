@@ -117,3 +117,18 @@ def test_get_presigned_download_url_formats_disposition(app, monkeypatch):
     assert storage.get_presigned_download_url("k", 'a "b".jpg') == "https://signed"
     params = public.generate_presigned_url.call_args.kwargs["Params"]
     assert params["ResponseContentDisposition"] == storage.format_content_disposition('a "b".jpg')
+
+
+def test_get_object_size_returns_content_length(fake_client):
+    fake_client.head_object.return_value = {"ContentLength": 12345}
+
+    assert storage.get_object_size("photos/1/2/originals/v.mp4") == 12345
+    fake_client.head_object.assert_called_once_with(
+        Bucket=storage.S3_BUCKET, Key="photos/1/2/originals/v.mp4"
+    )
+
+
+def test_get_object_size_returns_none_for_missing_object(fake_client):
+    fake_client.head_object.side_effect = _not_found()
+
+    assert storage.get_object_size("photos/1/2/originals/v.mp4") is None

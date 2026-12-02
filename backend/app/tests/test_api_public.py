@@ -966,7 +966,7 @@ class TestPublicVideoFinalize:
     @pytest.fixture(autouse=True)
     def storage(self):
         with _patch("services.videos.storage") as st:
-            st.object_exists.return_value = True
+            st.get_object_size.return_value = 1000
             self.storage = st
             yield
 
@@ -1025,12 +1025,30 @@ class TestPublicVideoFinalize:
 
     def test_missing_object_returns_422(self, client, upload_library):
         _add_video(upload_library)
-        self.storage.object_exists.return_value = False
+        self.storage.get_object_size.return_value = None
         assert self._post(client, upload_library.uuid).status_code == 422
+
+    def test_object_larger_than_declared_returns_422_and_drops_video(
+        self, client, upload_library
+    ):
+        _add_video(upload_library)
+        self.storage.get_object_size.return_value = 5000
+
+        res = self._post(client, upload_library.uuid)
+
+        assert res.status_code == 422
+        assert res.get_json() == {"error": "Uploaded file does not match the declared size"}
+        video = db.session.execute(select(Video)).scalar_one()
+        self.storage.delete_object.assert_called_once_with(
+            video.storage_path("originals")
+        )
+        assert video.deleted_at is not None
+        # The row is gone for the customer, so the PUT URL cannot be finalized again.
+        assert self._post(client, upload_library.uuid).status_code == 404
 
     def test_unexpected_error_returns_502(self, client, upload_library):
         _add_video(upload_library)
-        self.storage.object_exists.side_effect = RuntimeError("s3 down")
+        self.storage.get_object_size.side_effect = RuntimeError("s3 down")
         assert self._post(client, upload_library.uuid).status_code == 502
 
     def test_success_enqueues_processing(self, client, upload_library):
