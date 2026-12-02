@@ -55,6 +55,7 @@ keeps running the previous release.
 | `postgres` | StatefulSet + Service `:5432` | One replica, PVC on the environment's StorageClass (`hcloud-volumes` on Talos). |
 | `redis` | Deployment + Service `:6379` | Sessions and rate limits. No persistence. |
 | `purge-deleted-accounts`, `purge-audit-logs`, `purge-notifications` | one CronJob each | The backend image, daily at 02:00 UTC. Replaces the Cloud Run cleanup job. |
+| `apply_agb_acceptance` | periodic task on the `default` worker, no CronJob | Daily at 03:00 UTC (`worker.py`, logic in `services/agb.py`): applies AGB notices whose effective date has passed. Manual run: `flask apply-agb-acceptance`. Keep `worker-default` enabled. |
 | `backup-database`, `backup-photos` | one CronJob each, **off in staging** | The `backup` image (`backup/`): a daily `pg_dump` and a mirror of the object storage, both shipped to GCS and reported to healthchecks.io. See "Backup and disaster recovery". |
 | Ingress | one per host, plus Traefik Middlewares | cert-manager issues one certificate per host. |
 | PodDisruptionBudget, spread | one PDB per Deployment with more than one replica | `highAvailability` in `charts/lumios/values.yaml`: a Deployment with `replicas` > 1 (backend, frontend, landingpage in production; any scaled worker) gets `topologySpreadConstraints` on `kubernetes.io/hostname` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, `matchLabelKeys: [pod-template-hash]`, so a rollout spreads the new ReplicaSet on its own and a small cluster still schedules every pod) and a `policy/v1` PodDisruptionBudget with `maxUnavailable: 1`, so a node drain evicts its replicas one after the other. `unhealthyPodEvictionPolicy: AlwaysAllow` lets a drain evict pods that are not Ready (e.g. all backend pods while Postgres is down), so the PDB never blocks a drain while the app is already down. Single-replica Deployments, Postgres and Redis get neither. |
@@ -466,7 +467,9 @@ cluster, and the SDK is the same, so moving to GlitchTip later is a DSN
 change. Privacy measures (all in code, applied before an event leaves the
 process):
 
-- `send_default_pii` is off: no user, cookie or IP collection by the SDK.
+- The SDK's `data_collection` is set restrictively (`DATA_COLLECTION` in
+  `sentry.py`): no user info, request bodies, frame locals or Sentry Logs, and
+  cookies, headers and query parameters that carry network identity are filtered.
 - `Authorization`, `Cookie`, `X-Forwarded-For` and `X-Real-IP` headers and the
   cookies are redacted; request bodies are dropped entirely, so no passwords
   and no image or video content.
@@ -478,9 +481,10 @@ process):
 - Logged errors are not forwarded automatically (they stay breadcrumbs); only
   explicit reports and unhandled exceptions are events.
 
-Remaining personal data is limited to stack traces and request paths. Before
-go-live, conclude the Sentry data processing agreement (EU data residency) and
-list Sentry as a processor in the privacy policy, as for Brevo and Cloudflare.
+Remaining personal data is limited to stack traces and request paths. Sentry is listed as a processor in the section "Fehlerüberwachung (Sentry)"
+of `landingpage/src/datenschutz.html` and in `avv.html`; the Sentry data
+processing agreement (EU data residency) has to be concluded before that text
+goes live.
 
 ### Running a maintenance command now
 
@@ -603,8 +607,8 @@ decided in the infrastructure repository. Set the mode in `backup.photos.mode`.
 **Deleted photos stay in the backup.** A photo that is deleted, or purged with
 its account by `purge-deleted-accounts`, remains in `deleted/<date>/` for up to
 the retention period (30 days in `backup-dir` mode) and in database archives for
-14 days; in `copy` mode it is never removed. The privacy policy (issue 517)
-has to say so.
+14 days; in `copy` mode it is never removed. The privacy policy says so (section
+"Datenspeicherung und Löschung").
 
 #### Running a backup now
 
@@ -619,7 +623,7 @@ archive name and size (`rclone lsl`) at the end of the log.
 
 #### Restoring the database
 
-The restore was tried against a throwaway PostgreSQL 18: dump, archive upload,
+The restore was tried against a throwaway PostgreSQL 19: dump, archive upload,
 download, `brotli -d`, restore into a database that still held stale data, then
 a check of the `alembic_version` and row counts. Repeat it from time to time.
 
@@ -636,7 +640,7 @@ a check of the `alembic_version` and row counts. Repeat it from time to time.
    brotli -d dump.sql.br                   # -> dump.sql
    ```
 
-2. Get a running, empty or stale Postgres 18: on a rebuilt cluster wait for
+2. Get a running, empty or stale Postgres 19: on a rebuilt cluster wait for
    `lumios-postgres-0` to be ready (see "Rebuilding the cluster"); on
    the existing one, stop the writers first so nothing is written during the
    restore:
@@ -664,7 +668,7 @@ a check of the `alembic_version` and row counts. Repeat it from time to time.
    ```bash
    kubectl -n lumios exec lumios-postgres-0 -- psql -U lumios -d lumios \
      -c 'SELECT version_num FROM alembic_version' \
-     -c 'SELECT count(*) FROM users' -c 'SELECT count(*) FROM libraries'
+     -c 'SELECT count(*) FROM "user"' -c 'SELECT count(*) FROM library'
    ```
 
 5. Scale the backend and workers back up (Flux does it on its next reconcile, or
@@ -673,6 +677,142 @@ a check of the `alembic_version` and row counts. Repeat it from time to time.
 An archive from before a migration restores an older schema than the running
 release expects; the next release's migrate Job upgrades it, or run
 `entrypoint.py migrate` by hand.
+
+#### Upgrading PostgreSQL to a new major version
+
+A new major version cannot start on the old data directory: the pod crash-loops.
+The upgrade is a dump and restore onto a fresh volume. Merging a change of the
+`postgres.image` pin to `main` deploys staging at once, so run steps 1 to 3 on
+staging **before** that merge, and on production before the release PR is
+merged. Use `<ns>` = `lumios-staging` first, then `lumios`; `<hr>` is the
+HelmRelease name (`lumios`).
+
+1. Dump with the old server still running. On production take the backup the
+   CronJob makes (see "Running a backup now") and fetch it as in
+   "Restoring the database". Staging has no backup CronJob
+   (`backup.enabled: false`); dump by hand with the same flags as
+   `backup/backup.sh`:
+
+   ```bash
+   kubectl -n <ns> exec lumios-postgres-0 -- \
+     pg_dump -U lumios -d lumios --format=plain --no-owner --no-privileges > dump-old.sql
+   kubectl -n <ns> exec lumios-postgres-0 -- psql -U lumios -d lumios \
+     -c 'SELECT version_num FROM alembic_version' \
+     -c 'SELECT count(*) FROM "user"' -c 'SELECT count(*) FROM library' \
+     -c 'SELECT count(*) FROM image' -c 'SELECT count(*) FROM video'
+   ```
+
+   The tables are named after the model classes (`user`, `library`, `image`,
+   `video`); `user` is a reserved word in PostgreSQL and must stay quoted.
+   Note the numbers. Keep `dump-old.sql` (and the archive) until the upgrade is
+   verified: it is the rollback.
+
+2. Stop every writer (step 3 then takes the whole release down):
+
+   ```bash
+   kubectl -n <ns> scale deploy/lumios-backend deploy/lumios-worker-default \
+     deploy/lumios-worker-video deploy/lumios-worker-photo --replicas=0
+   ```
+
+3. Uninstall the release and delete the database volume. Resuming an existing
+   release would run a Helm *upgrade*, whose `pre-upgrade` migrate hook runs
+   before the StatefulSet is recreated and waits for a database that does not
+   exist, so the upgrade fails. A fresh *install* applies the regular
+   `migrate-install` Job together with PostgreSQL. Deleting the HelmRelease
+   uninstalls the release (the app is down from here on: the Ingress and
+   Service go with it, so requests get 404 or 503 until step 4 recreates
+   them); the claim is not owned by Helm (it comes from the `data`
+   volumeClaimTemplate), so delete it too and check with
+   `kubectl -n <ns> get pvc`. `<ks>` is the Kustomization that owns the
+   HelmRelease: `lumios-staging-talos` or `lumios-prod-talos` (namespace
+   `lumios`). Suspend it first, otherwise it recreates the HelmRelease at
+   once:
+
+   ```bash
+   flux suspend ks <ks> -n lumios
+   kubectl -n <ns> delete hr <hr>
+   kubectl -n <ns> wait --for=delete sts/lumios-postgres --timeout=5m
+   kubectl -n <ns> delete pvc data-lumios-postgres-0
+   ```
+
+4. Roll out the new image, then recreate the HelmRelease. Keep the
+   Kustomization suspended until Flux has fetched the new revision: resumed
+   earlier, it installs the old revision with the old image pin. Both
+   Kustomizations (staging and production) read the GitRepository `lumios`
+   (namespace `lumios`, polled every minute; the source-controller keeps
+   polling it while a Kustomization is suspended). Production also takes its
+   chart from the OCIRepository `lumios-chart`, whose tag the release's
+   Deploy commit updates. That object is applied by `lumios-prod-talos`
+   itself, so while it is suspended the new tag never reaches the cluster:
+   apply it by hand from the Deploy commit. In this order:
+
+   1. Leave `<ks>` suspended.
+   2. Staging: merge the change to `main`. Production: merge the release PR.
+   3. Wait until the build is green: on staging `promote.yml`, which pushes a
+      `Deploy <sha> to staging` commit; on production `release.yml`, which
+      pushes `Deploy <version> to production`. That Deploy commit is the
+      revision Flux must deploy. On staging `promote.yml` pushes no Deploy
+      commit when no application code changed (a change of only the
+      `postgres.image` pin in `charts/`; its summary says "Nothing to
+      promote"): then the merge commit itself is the revision, because
+      staging reads the chart and the HelmRelease from git.
+   4. Fetch the new revision and check it:
+
+      ```bash
+      flux reconcile source git lumios -n lumios
+      flux get sources git -A    # revision: the Deploy commit (staging without
+                                 # one: the merge commit) or a later one on main
+      # production only: the suspended lumios-prod-talos owns the
+      # OCIRepository, so apply its new tag from the Deploy commit by hand
+      git fetch origin main
+      git show <Deploy commit>:deploy/flux/prod/ocirepository.yaml | kubectl apply -f -
+      flux reconcile source oci lumios-chart -n lumios
+      flux get sources oci -A    # revision must be the released tag
+      ```
+
+   5. Only then resume and reconcile:
+
+      ```bash
+      flux resume ks <ks> -n lumios
+      flux reconcile ks <ks> -n lumios --with-source
+      ```
+
+   This is a first install: the new pod starts on an empty volume and the
+   `migrate-install` Job creates the schema; the `post-install` hook creates
+   the `postgres_exporter` role. Wait until the release is `Ready`
+   (`flux get hr <hr> -n <ns>`) and `lumios-postgres-0` is Ready. If the
+   HelmRelease is left in a failed state, run
+   `flux reconcile hr <hr> -n <ns> --force`. This flow was run on staging on
+   2026-12-02; the production-only OCIRepository step has not been run yet.
+
+5. Only when the migrate Job has finished and `lumios-postgres-0` is Ready,
+   scale the writers to 0 again (the install started them) and restore as in
+   step 3 of "Restoring the database", with `-n <ns>` instead of `-n lumios`
+   and the dump from step 1 (`dump-old.sql` on staging, `dump.sql` from the
+   archive on production). The schema the
+   migrate Job created is dropped first, so it does not matter that it exists.
+   Keep the writers at 0 until the restore is done.
+
+6. Verify: run the query of step 1 again and compare the numbers and
+   `alembic_version`. The `postgres_exporter` role is not in the dump; check it
+   exists, and if not run `flux reconcile hr <hr> -n <ns> --force`:
+
+   ```bash
+   kubectl -n <ns> exec lumios-postgres-0 -- psql -U lumios -d lumios \
+     -c "SELECT 1 FROM pg_roles WHERE rolname='postgres_exporter'"
+   ```
+
+7. Scale backend and workers back up (Flux on its next reconcile, or
+   `kubectl scale ... --replicas=<n>`). On production run the backup CronJob
+   once against the new server and check `pg_up` in Prometheus.
+
+**Rollback.** Revert the image pin to the old major version and repeat steps
+2 to 5 with the dump from step 1: the new data directory cannot be read by the old
+server either.
+
+**Local development.** The compose volume holds the old data directory, which
+the new image cannot use. Either wipe it (`podman-compose down -v`, then `up`),
+or `pg_dump` before the upgrade and restore into the fresh database after.
 
 #### Restoring photos
 
