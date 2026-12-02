@@ -279,12 +279,16 @@ export const authApi = {
     return authApi.meAfterLogin();
   },
 
-  // Change password for the authenticated local account.
-  changePassword: (currentPassword: string, newPassword: string) =>
-    apiFetch<{ ok: boolean }>("/api/v1/auth/change_password", {
+  // Change password for the authenticated local account. The change revokes
+  // every earlier token, so the fresh one from the response replaces ours.
+  changePassword: async (currentPassword: string, newPassword: string) => {
+    const data = await apiFetch<{ ok: boolean; token?: string }>("/api/v1/auth/change_password", {
       method: "POST",
       body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
-    }),
+    });
+    if (data.token) tokenStore.set(data.token);
+    return data;
+  },
 
   // Deactivate the authenticated account. Sets deleted_at; data is purged after 30 days.
   deactivateAccount: () =>

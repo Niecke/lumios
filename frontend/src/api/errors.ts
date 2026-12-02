@@ -50,6 +50,7 @@ const EXACT: Record<string, string> = {
   "rating is required": "errors.ratingRequired",
   "Account deactivated": "errors.accountDeactivated",
   "Token expired": "errors.sessionExpired",
+  "Session expired": "errors.sessionExpired",
 };
 
 const CODES: Record<string, string> = {
