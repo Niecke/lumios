@@ -701,31 +701,47 @@ HelmRelease name (`lumios`).
    Note the numbers. Keep `dump-old.sql` (and the archive) until the upgrade is
    verified: it is the rollback.
 
-2. Stop Flux from scaling things back up, then stop every writer:
+2. Stop every writer (step 3 then takes the whole release down):
 
    ```bash
-   flux suspend hr <hr> -n <ns>
    kubectl -n <ns> scale deploy/lumios-backend deploy/lumios-worker-default \
      deploy/lumios-worker-video deploy/lumios-worker-photo --replicas=0
    ```
 
-3. Delete the StatefulSet and its volume (the claim is `data-lumios-postgres-0`,
-   from the `data` volumeClaimTemplate; check with `kubectl -n <ns> get pvc`):
+3. Uninstall the release and delete the database volume. Resuming an existing
+   release would run a Helm *upgrade*, whose `pre-upgrade` migrate hook runs
+   before the StatefulSet is recreated and waits for a database that does not
+   exist, so the upgrade fails. A fresh *install* applies the regular
+   `migrate-install` Job together with PostgreSQL. Deleting the HelmRelease
+   uninstalls the release (the app is down from here on); the claim is not
+   owned by Helm (it comes from the `data` volumeClaimTemplate), so delete it
+   too and check with `kubectl -n <ns> get pvc`. `<ks>` is the Kustomization
+   that owns the HelmRelease: `lumios-staging-talos` or `lumios-prod-talos`
+   (namespace `lumios`). Suspend it first, otherwise it recreates the
+   HelmRelease at once:
 
    ```bash
-   kubectl -n <ns> delete sts lumios-postgres
+   flux suspend ks <ks> -n lumios
+   kubectl -n <ns> delete hr <hr>
+   kubectl -n <ns> wait --for=delete sts/lumios-postgres --timeout=5m
    kubectl -n <ns> delete pvc data-lumios-postgres-0
    ```
 
-4. Roll out the new image (merge the change, or deploy the release) and resume
-   Flux: `flux resume hr <hr> -n <ns>`. The new pod starts on an empty volume
-   and the migrate Job creates the schema. The `post-upgrade` hook creates the
-   `postgres_exporter` role.
+4. Roll out the new image (merge the change, or deploy the release), then
+   recreate the HelmRelease: `flux resume ks <ks> -n lumios` and
+   `flux reconcile ks <ks> -n lumios --with-source`. This is a first install:
+   the new pod starts on an empty volume and the `migrate-install` Job creates
+   the schema; the `post-install` hook creates the `postgres_exporter` role.
+   Wait until the release is `Ready` (`flux get hr <hr> -n <ns>`) and
+   `lumios-postgres-0` is Ready. If the HelmRelease is left in a failed state,
+   run `flux reconcile hr <hr> -n <ns> --force`. I have not run this flow:
+   try it on staging first.
 
-5. Restore as in step 3 of "Restoring the database", with `dump-old.sql`. The
-   schema the migrate Job created is dropped first, so it does not matter that
-   it exists. Keep the writers at 0 until this is done (Flux may scale them up
-   after the resume; scale them down again if so).
+5. Only when the migrate Job has finished and `lumios-postgres-0` is Ready,
+   scale the writers to 0 again (the install started them) and restore as in
+   step 3 of "Restoring the database", with `dump-old.sql`. The schema the
+   migrate Job created is dropped first, so it does not matter that it exists.
+   Keep the writers at 0 until the restore is done.
 
 6. Verify: run the query of step 1 again and compare the numbers and
    `alembic_version`. The `postgres_exporter` role is not in the dump; check it
