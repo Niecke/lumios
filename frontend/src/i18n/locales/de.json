@@ -276,6 +276,7 @@
     "invalidActivationToken": "Ungültiger Aktivierungslink",
     "noFile": "Keine Datei ausgewählt",
     "fileTypeMismatch": "Der Dateiinhalt passt nicht zum angegebenen Dateityp",
+    "fileSizeMismatch": "Die hochgeladene Datei entspricht nicht der angegebenen Größe",
     "ticketSubmitFailed": "Das Ticket konnte nicht gesendet werden. Bitte versuchen Sie es später erneut.",
     "feedbackSubmitFailed": "Das Feedback konnte nicht gesendet werden. Bitte versuchen Sie es später erneut.",
     "videoTimeout": "Zeitüberschreitung bei der Videoverarbeitung",

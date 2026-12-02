@@ -35,6 +35,7 @@ const EXACT: Record<string, string> = {
   "No file selected": "errors.noFile",
   "No file provided": "errors.noFile",
   "File content does not match its declared type": "errors.fileTypeMismatch",
+  "Uploaded file does not match the declared size": "errors.fileSizeMismatch",
   "File is not a valid PNG image": "errors.watermarkMustBePng",
   "Unable to submit ticket. Please try again later.": "errors.ticketSubmitFailed",
   "Unable to submit feedback. Please try again later.": "errors.feedbackSubmitFailed",
