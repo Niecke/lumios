@@ -53,6 +53,7 @@ lumios/
 │   │   │   ├── audit.py      # Audit log creation helpers
 │   │   │   ├── auth.py       # Auth service logic
 │   │   │   ├── covers.py     # Library cover: enqueue, generate from previews, presigned cover_url
+│   │   │   ├── gdpr_export.py # GDPR export job: collect the account data, stream the ZIP to gdpr-exports/
 │   │   │   ├── images.py     # Pillow processing: watermarked preview + thumbnail
 │   │   │   ├── mail.py       # Brevo email sending
 │   │   │   ├── mail_texts.py # Per-language text catalogue of the user-facing mails (de/en)
@@ -242,6 +243,7 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `OTEL_SERVICE_NAME` | `lumios-backend` | Service name reported to tracing |
 | `OTEL_SERVICE_VERSION` | `$GIT_HASH` | Service version reported to tracing |
 | `VIDEO_JOB_TIMEOUT_SECONDS` | `600` | Upper bound for one ffmpeg call of a video job; a hung process is killed and the job retried |
+| `GDPR_EXPORT_ARCHIVE_MAX_GIB` | `50` | GDPR exports are split into ZIP files of at most about this size (1–70; one file can go past it by one photo or video) (Helm: `backend.gdprExportArchiveMaxGib`) |
 | `NOTIFICATION_RETENTION_DAYS` | `90` | Notifications seen (`seen_at`) longer ago than this are deleted by the daily `flask purge-notifications` CronJob; unseen ones are kept (Helm: `backend.notificationRetentionDays`) |
 | `WORKER_JOB_RETENTION_DAYS` | `30` | Finished Procrastinate jobs (`succeeded`, `failed`, `cancelled`, `aborted`) and their events are deleted by the daily `clean_old_jobs` task once the job finished this many days ago (Helm: `backend.jobRetentionDays`) |
 | `METRICS_PORT` | `9090` | Port of the Prometheus `/metrics` server of the backend (Gunicorn master) and of every worker pod; never routed by an Ingress (Helm: `metrics.port`) |
@@ -454,7 +456,7 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 |---|---|---|---|
 | `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only) |
 | `video` | `worker-video` | 1 | `process_video`: ffmpeg probe + thumbnail |
-| `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); image thumbnails/previews will follow (#521) |
+| `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); `gdpr_export` (`services/gdpr_export.py`: JSON files + photo and video objects read with `iter_object_chunks`, ZIP from `stream_zip`, split into ZIPs `gdpr-exports/<id>/<ts>-partNN.zip` of at most about `GDPR_EXPORT_ARCHIVE_MAX_GIB` (50) GiB each (the split happens between two files; the JSON files are always in `part01`), each uploaded with `storage.upload_stream` in fixed 8 MiB parts, so memory stays at one part (10,000 parts = 78 GiB per ZIP); duplicate member names get a ` (n)` counter that never collides with a real name, across all parts); the read transaction ends before the upload; member names are sanitised basenames; only a missing object (`NoSuchKey`/404) is skipped with a warning, any other read error fails the run; unfinished multipart uploads of the export's parts (a run killed hard) are aborted before the upload, and parts of an earlier failed run that this run did not rewrite are deleted after it, and the parts this run stored are deleted when a later part fails; each photo or video gets one member name shared by all its variants; the next object is opened only once its ZIP is known to take it; the audit log line names every part; 3 runs (8 when the earlier runs were only cut off by a dead worker, `WorkerStalled`, e.g. a rollout), a user that no longer exists fails the job at once (`GdprExportUserMissing`, not retried), `lock`/`queueing_lock` `gdpr-export-<user_id>`; audit `gdpr_export` written only by the job, after a successful upload (no IP; the route writes none); pod grace period 120 s, too short for a large export, which then restarts from `part01`); image thumbnails/previews will follow (#521) |
 
 - **Code:** `app/worker.py` holds the `procrastinate.App` (`worker_app`), the queue names and the tasks. A task runs inside the Flask app context (`get_flask_app()`). Enqueue from a request with `process_video_task.configure(...).defer(...)` after `open_for_defer()`; import `worker` lazily inside the function, `worker.py` imports the services.
 - **Retries:** `process_video` runs at most `VIDEO_MAX_RUNS` (3) times with backoff (7 s, then 11 s). Errors are not swallowed in the service: the exception reaches the worker, which retries. After the last run the job stays in status `failed` (the dead letter, never deleted) and the video is marked `failed`.
@@ -614,7 +616,7 @@ GET/POST /admin/set_password/<id>
 POST /admin/user_delete/<id>
 POST /admin/user_activate/<id>                      # Activate a pending user (clears token, audit user_activated)
 POST /admin/user_resend_activation/<id>             # Fresh 72 h token + mail for a pending user (audit activation_token_resent)
-POST /admin/user_gdpr_export/<user_id>
+POST /admin/user_gdpr_export/<user_id>              # Queues a `gdpr_export` job (ZIPs streamed to `gdpr-exports/<id>/<ts>-partNN.zip`); the job writes the `gdpr_export` audit row after the upload
 GET  /admin/support
 GET  /admin/support/<ticket_id>
 POST /admin/support/<ticket_id>/comment
@@ -678,6 +680,7 @@ tests/
 ├── test_covers.py            # services/covers.py: layout, previews only, empty/deleted, failures, cover_url
 ├── test_entrypoint.py
 ├── test_feedback.py
+├── test_gdpr_export.py       # services/gdpr_export.py: archive content, skipped objects, audit log, enqueue, bounded memory
 ├── test_health.py
 ├── test_login_protection.py
 ├── test_mail.py
@@ -794,7 +797,7 @@ lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumio
 
 ## What NOT to do
 
-- Do not add Celery or a second queue system — background jobs run on the Procrastinate workers; image thumbnail generation stays inline with Pillow (the `photo` pipeline only runs library covers so far)
+- Do not add Celery or a second queue system — background jobs run on the Procrastinate workers; image thumbnail generation stays inline with Pillow (the `photo` pipeline only runs library covers and GDPR exports so far)
 - Do not use Cloud SQL or Memorystore — Postgres and Redis run in the Talos cluster
 - Do not add a cloud load balancer — Traefik is the ingress, cert-manager handles certificates, Cloudflare may proxy in front
 - Do not serve original photos to customers — only preview and thumbnail URLs

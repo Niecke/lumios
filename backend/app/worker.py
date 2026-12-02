@@ -6,7 +6,7 @@ worker --queue <name>), so heavy work cannot starve light work:
 
     default  short jobs (mail, ...)
     video    ffmpeg probing and thumbnail extraction, one job at a time
-    photo    quick image jobs: library covers (thumbnails/previews follow)
+    photo    image jobs: library covers, GDPR exports (thumbnails/previews follow)
 """
 
 import asyncio
@@ -50,6 +50,41 @@ VIDEO_RETRY = RetryStrategy(max_attempts=VIDEO_MAX_RUNS - 1, wait=5, exponential
 # Total runs of a library cover job, the first one included
 COVER_MAX_RUNS = 3
 COVER_RETRY = RetryStrategy(max_attempts=COVER_MAX_RUNS - 1, wait=5, exponential_wait=2)
+
+class WorkerStalled(RuntimeError):
+    """A job's worker died mid-run (passed to the retry policy by recover_stalled_jobs)."""
+
+
+# Total runs of a GDPR export job, the first one included
+GDPR_EXPORT_MAX_RUNS = 3
+# Total runs while the earlier ones were only cut off by a dead worker: a large
+# export outlasts the pod's grace period, so every worker rollout kills it, and
+# that must not use up the runs meant for real errors. Still bounded, so an
+# export that OOMs the pod every time ends failed.
+GDPR_EXPORT_MAX_STALLED_RUNS = 8
+
+
+class GdprExportRetryStrategy(RetryStrategy):
+    """Backoff for GDPR exports, except when the user is gone for good."""
+
+    def get_retry_decision(self, *, exception, job):
+        from services.gdpr_export import GdprExportUserMissing
+
+        if isinstance(exception, GdprExportUserMissing):
+            return None
+        if isinstance(exception, WorkerStalled):
+            return _GDPR_EXPORT_STALLED_RETRY.get_retry_decision(exception=exception, job=job)
+        return super().get_retry_decision(exception=exception, job=job)
+
+
+_GDPR_EXPORT_STALLED_RETRY = RetryStrategy(
+    max_attempts=GDPR_EXPORT_MAX_STALLED_RUNS - 1, wait=5, exponential_wait=2
+)
+
+
+GDPR_EXPORT_RETRY = GdprExportRetryStrategy(
+    max_attempts=GDPR_EXPORT_MAX_RUNS - 1, wait=5, exponential_wait=2
+)
 
 # Total runs of a mail job, the first one included
 MAIL_MAX_RUNS = 3
@@ -311,6 +346,41 @@ def generate_library_cover_task(context, library_id: int) -> None:
             db.session.remove()
 
 
+@worker_app.task(
+    queue=QUEUE_PHOTO,
+    name="gdpr_export",
+    retry=GDPR_EXPORT_RETRY,
+    pass_context=True,
+)
+def gdpr_export_task(context, user_id: int, admin_id: int, key_prefix: str) -> None:
+    """Stream the GDPR export ZIPs of a user to ``<key_prefix>-partNN.zip``.
+
+    Errors propagate so Procrastinate retries with backoff; a retry overwrites
+    the same keys, and the audit row is only written after a successful upload.
+    """
+    from models import db
+    from services.gdpr_export import run_gdpr_export
+
+    with get_flask_app().app_context():
+        try:
+            run_gdpr_export(user_id, admin_id, key_prefix)
+            clear_job_error(context.job.id)
+        except Exception as exc:
+            db.session.rollback()
+            record_job_error(
+                context.job.id, QUEUE_PHOTO, "gdpr_export", summarize_error(exc)
+            )
+            logger.error(
+                "GDPR export job for user %s failed in run %d: %s",
+                user_id,
+                context.job.attempts + 1,
+                type(exc).__name__,
+            )
+            raise
+        finally:
+            db.session.remove()
+
+
 def _run_mail_job(context, task_name: str, fn, **kwargs) -> None:
     """Run one mail job in an app context; errors propagate so the job is retried."""
     from models import db
@@ -522,7 +592,7 @@ async def recover_stalled_jobs_now() -> int:
     for job in await manager.get_stalled_jobs():
         strategy = worker_app.tasks[job.task_name].retry_strategy
         decision = (
-            strategy.get_retry_decision(exception=RuntimeError("worker died"), job=job)
+            strategy.get_retry_decision(exception=WorkerStalled("worker died"), job=job)
             if strategy
             else None
         )
