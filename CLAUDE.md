@@ -547,7 +547,7 @@ GET  /api/v1/auth/me                                # Current user info (incl. `
 PATCH /api/v1/auth/me                               # Update own preferences {language: 'de' | 'en'}; returns the same resource as GET
 POST /api/v1/auth/login                             # JWT login (email/password)
 POST /api/v1/auth/google/verify                     # Verify Google ID token
-POST /api/v1/auth/google/callback                   # Google OAuth code exchange
+POST /api/v1/auth/google/callback                   # GIS redirect callback (form POST); requires the g_csrf_token cookie + form field pair (double submit)
 POST /api/v1/auth/exchange                          # Exchange session for JWT
 POST /api/v1/auth/register                          # Register new account
 POST /api/v1/auth/google/register                   # Register via Google
