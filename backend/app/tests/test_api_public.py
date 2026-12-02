@@ -1418,6 +1418,9 @@ class TestPublicLibraryLazyLoading:
 
 OWNER_STATES = {
     "deleted": {"active": False, "deleted_at": _datetime(2024, 1, 1)},
+    # admin user_edit can tick "active" again without clearing deleted_at,
+    # so the deletion check must block a share link on its own
+    "deleted_active": {"active": True, "deleted_at": _datetime(2024, 1, 1)},
     "inactive": {"active": False, "deleted_at": None},
 }
 
