@@ -436,7 +436,7 @@ class TestUploadValidImages:
         assert data["original_url"] is not None
         assert data["preview_url"] is not None
         assert data["thumb_url"] is not None
-        mock_storage.ensure_bucket.assert_called_once()
+        mock_storage.check_bucket.assert_not_called()
         # Three uploads: original + preview + thumbnail
         assert mock_storage.upload_fileobj.call_count == 3
         calls = mock_storage.upload_fileobj.call_args_list
@@ -464,7 +464,7 @@ class TestUploadValidImages:
         assert data["original_url"] is not None
         assert data["preview_url"] is not None
         assert data["thumb_url"] is not None
-        mock_storage.ensure_bucket.assert_called_once()
+        mock_storage.check_bucket.assert_not_called()
         assert mock_storage.upload_fileobj.call_count == 3
         calls = mock_storage.upload_fileobj.call_args_list
         original_key = calls[0][0][1]

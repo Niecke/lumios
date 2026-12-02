@@ -28,6 +28,7 @@ from services.zip_stream import stream_zip
 from services.mail import notify_gallery_finished, add_to_brevo_waitlist
 from config import MAX_USERS, BREVO_WAITLIST_LIST_ID, VIDEO_UPLOADS_ENABLED
 from services.covers import cover_url
+from services.metrics import record_share_link_view
 from services.redis_client import get_redis, cache_get, cache_set, cache_delete_pattern
 from services.images import validate_upload, process_and_store_image
 from services.videos import (
@@ -44,6 +45,26 @@ import hashlib
 public_api = Blueprint("public_api", __name__, url_prefix="/public")
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _get_public_library(library_uuid: str) -> Library | None:
+    """Library behind a share link, or None (the caller answers 404).
+
+    A share link works only while the library is neither deleted nor private
+    and its owner's account is active and not deleted (same rule as
+    ``User.is_authenticated``). Every case gives the same 404 as an unknown
+    UUID, so the reason is not revealed."""
+    return db.session.execute(
+        select(Library)
+        .join(User, Library.user_id == User.id)
+        .where(
+            Library.uuid == library_uuid,
+            Library.deleted_at.is_(None),
+            Library.is_private.is_(False),
+            User.active.is_(True),
+            User.deleted_at.is_(None),
+        )
+    ).scalar_one_or_none()
 
 
 def _record_library_view(library: Library) -> None:
@@ -211,15 +232,8 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
 @public_api.route("/libraries/<library_uuid>", methods=["GET"])
 @limiter.limit("30 per minute")
 def get_public_library(library_uuid: str):
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
 
     page = max(1, request.args.get("page", 1, type=int))
@@ -235,11 +249,15 @@ def get_public_library(library_uuid: str):
     cached = cache_get(cache_key)
     if cached is not None:
         db.session.commit()
+        if page == 1:
+            record_share_link_view()
         return jsonify(cached)
 
     media_dicts, total = _public_media_page(library, page, page_size)
 
     db.session.commit()
+    if page == 1:
+        record_share_link_view()
 
     result = {
         "library": {
@@ -277,15 +295,8 @@ def update_customer_state(library_uuid: str, image_uuid: str):
         allowed = [s.value for s in CustomerState]
         return jsonify({"error": f"Invalid state. Allowed: {allowed}"}), 400
 
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
 
     image = db.session.execute(
@@ -317,15 +328,8 @@ def update_video_customer_state(library_uuid: str, video_uuid: str):
         allowed = [s.value for s in CustomerState]
         return jsonify({"error": f"Invalid state. Allowed: {allowed}"}), 400
 
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
 
     video = db.session.execute(
@@ -347,15 +351,8 @@ def update_video_customer_state(library_uuid: str, video_uuid: str):
 @public_api.route("/libraries/<library_uuid>/finish", methods=["POST"])
 @limiter.limit("5 per minute")
 def finish_library(library_uuid: str):
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
 
     if library.finished_at is not None:
@@ -430,15 +427,8 @@ def finish_library(library_uuid: str):
 )
 @limiter.limit("30 per minute")
 def download_image(library_uuid: str, image_uuid: str):
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
 
     if not library.download_enabled:
@@ -474,15 +464,8 @@ def download_image(library_uuid: str, image_uuid: str):
 )
 @limiter.limit("30 per minute")
 def download_video(library_uuid: str, video_uuid: str):
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
 
     if not library.download_enabled:
@@ -517,15 +500,8 @@ def download_video(library_uuid: str, video_uuid: str):
 @limiter.limit("3 per minute")
 def download_library_zip(library_uuid: str):
     """Stream a ZIP of all images and videos in the library."""
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
     if not library.download_enabled:
         return jsonify({"error": "Downloads are not enabled for this library"}), 403
@@ -597,15 +573,8 @@ def download_library_zip(library_uuid: str):
 @public_api.route("/libraries/<library_uuid>/images", methods=["POST"])
 @limiter.limit("10 per minute")
 def public_upload_image(library_uuid: str):
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
     if not library.public_upload_enabled:
         return (
@@ -662,15 +631,8 @@ def public_init_video_upload(library_uuid: str):
     if not VIDEO_UPLOADS_ENABLED:
         return jsonify({"error": "Video uploads are not enabled"}), 501
 
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
     if not library.public_upload_enabled:
         return (
@@ -720,15 +682,8 @@ def public_finalize_video_upload(library_uuid: str, video_uuid: str):
     if not VIDEO_UPLOADS_ENABLED:
         return jsonify({"error": "Video uploads are not enabled"}), 501
 
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
     if not library.public_upload_enabled:
         return (
@@ -779,15 +734,8 @@ def public_get_video_status(library_uuid: str, video_uuid: str):
     if not VIDEO_UPLOADS_ENABLED:
         return jsonify({"error": "Video uploads are not enabled"}), 501
 
-    library = db.session.execute(
-        select(Library).where(
-            Library.uuid == library_uuid,
-            Library.deleted_at.is_(None),
-        )
-    ).scalar_one_or_none()
+    library = _get_public_library(library_uuid)
     if library is None:
-        return jsonify({"error": "Library not found"}), 404
-    if library.is_private:
         return jsonify({"error": "Library not found"}), 404
 
     video = db.session.execute(

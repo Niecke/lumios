@@ -82,6 +82,8 @@ they are not repeated here.
   value: {{ default .Values.s3.endpointUrl .Values.s3.publicEndpointUrl | quote }}
 - name: S3_BUCKET
   value: {{ .Values.s3.bucket | quote }}
+- name: S3_REGION
+  value: {{ .Values.s3.region | default "auto" | quote }}
 {{- if .Values.backup.enabled }}
 - name: BACKUP_GCS_ENDPOINT
   value: {{ .Values.backup.gcs.endpoint | quote }}
@@ -94,6 +96,8 @@ they are not repeated here.
   value: {{ .Values.backup.photos.gcs.bucket | quote }}
 {{- end }}
 {{- end }}
+- name: METRICS_PORT
+  value: {{ .Values.metrics.port | quote }}
 - name: MAIL_SENDER_EMAIL
   value: {{ .Values.backend.mail.senderEmail | quote }}
 - name: MAIL_SENDER_NAME
@@ -122,6 +126,8 @@ they are not repeated here.
   value: {{ .Values.backend.jobRetentionDays | quote }}
 - name: NOTIFICATION_RETENTION_DAYS
   value: {{ .Values.backend.notificationRetentionDays | quote }}
+- name: GDPR_EXPORT_ARCHIVE_MAX_GIB
+  value: {{ .Values.backend.gdprExportArchiveMaxGib | quote }}
 - name: GUNICORN_WORKERS
   value: {{ .Values.backend.gunicornWorkers | quote }}
 - name: VIDEO_UPLOADS_ENABLED

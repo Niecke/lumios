@@ -77,7 +77,12 @@ s3:
   endpointUrl: ""
   # Reachable from the browser, for presigned URLs. Defaults to endpointUrl.
   publicEndpointUrl: ""
+  # Must exist before the first deploy: the backend never creates it and
+  # refuses to start (HeadBucket check) when it is missing or not reachable.
   bucket: lumios
+  # Signing region passed to boto3 as S3_REGION. Hetzner: nbg1, fsn1 or hel1
+  # (the location of the bucket); "auto" suits Versity Gateway and R2.
+  region: auto
   accessKey: ""
   secretKey: ""
 
@@ -106,6 +111,8 @@ backend:
   jobRetentionDays: 30
   # Days after being seen that a notification is deleted by the purge-notifications CronJob.
   notificationRetentionDays: 90
+  # GDPR exports are split into ZIP files of at most about this many GiB (1-70).
+  gdprExportArchiveMaxGib: 50
   # entrypoint.py defaults to 2 * cpus + 1, which is far more than a shared
   # 2-vCPU node has memory for.
   gunicornWorkers: 2
@@ -173,7 +180,8 @@ landingpage:
 # its own queue, concurrency and limits, so heavy work cannot starve light work.
 #   default  short jobs; the stalled-job recovery runs here, keep it enabled
 #   video    ffmpeg thumbnail extraction, one job at a time
-#   photo    library covers for the library list (image previews follow in #521)
+#   photo    library covers for the library list and GDPR exports (image
+#            previews follow in #521)
 # priorityClassName falls back to the chart-wide one.
 # ---------------------------------------------------------------------------
 workers:
@@ -208,7 +216,10 @@ workers:
     enabled: true
     replicas: 1
     concurrency: 2
-    terminationGracePeriodSeconds: 30
+    # Room for a short job (library cover, small GDPR export) to finish on a
+    # rollout. A large GDPR export takes far longer: it is killed and retried
+    # from part01; such stall retries have their own, higher run limit.
+    terminationGracePeriodSeconds: 120
     priorityClassName: ""
     resources:
       requests:
@@ -255,6 +266,15 @@ migration:
       memory: 128Mi
     limits:
       memory: 256Mi
+
+# ---------------------------------------------------------------------------
+# Metrics — Prometheus /metrics of the backend (Gunicorn master) and of every
+# worker pod, on this port. The backend Service and the headless
+# <release>-workers-metrics Service expose it as port `metrics`; no Ingress
+# routes it.
+# ---------------------------------------------------------------------------
+metrics:
+  port: 9090
 
 # ---------------------------------------------------------------------------
 # Monitoring — the read-only PostgreSQL role the cluster's postgres_exporter
