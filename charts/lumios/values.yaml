@@ -180,8 +180,9 @@ landingpage:
 # its own queue, concurrency and limits, so heavy work cannot starve light work.
 #   default  short jobs; the stalled-job recovery runs here, keep it enabled
 #   video    ffmpeg thumbnail extraction, one job at a time
-#   photo    library covers for the library list and GDPR exports (image
-#            previews follow in #521)
+#   photo    photo thumbnails + watermarked previews (process_photo), watermark
+#            runs over a library (apply_library_watermark) and library covers
+#   export   GDPR exports (gdpr_export), one job at a time, for up to hours
 # priorityClassName falls back to the chart-wide one.
 # ---------------------------------------------------------------------------
 workers:
@@ -220,10 +221,15 @@ workers:
   photo:
     enabled: true
     replicas: 1
-    concurrency: 2
-    # Room for a short job (library cover, small GDPR export) to finish on a
-    # rollout. A large GDPR export takes far longer: it is killed and retried
-    # from part01; such stall retries have their own, higher run limit.
+    # Measured (#521) per process_photo job, on top of the ~175 MiB worker
+    # baseline: the worst case is the upload limit (89.5 MP, e.g. 9000x9940)
+    # with a file of 10 MB or more (the downscaled preview path): ~930 MiB,
+    # rotated or not, text and logo watermark alike, so ~1.1 GiB peak RSS.
+    # A smaller file of the same size needs ~350 MiB (~680 MiB when rotated);
+    # a 50 MP camera JPEG ~520 MiB. One job at a time; raise concurrency only
+    # together with the memory limit (limit >= concurrency x 930Mi + 175Mi + headroom).
+    concurrency: 1
+    # Room for a photo or library cover job to finish on a rollout.
     terminationGracePeriodSeconds: 120
     priorityClassName: ""
     # /tmp emptyDir; exceeding it evicts the pod.
@@ -231,9 +237,31 @@ workers:
     resources:
       requests:
         cpu: 50m
-        memory: 128Mi
+        memory: 1152Mi
       limits:
+        memory: 1536Mi
+  export:
+    # GDPR exports (gdpr_export), on their own queue: one export can stream
+    # for hours, and on the photo worker it would hold back every upload.
+    # Memory is the worker baseline (~175 MiB) plus one 8 MiB upload part and
+    # the ZIP stream's small buffers, so the limit stays small.
+    enabled: true
+    replicas: 1
+    concurrency: 1
+    # Room for a small export to finish on a rollout. A large one takes far
+    # longer: it is killed and retried from part01; such stall retries have
+    # their own, higher run limit.
+    terminationGracePeriodSeconds: 120
+    priorityClassName: ""
+    # /tmp emptyDir; the export streams through memory, not /tmp.
+    # Exceeding it evicts the pod.
+    tmpSizeLimit: 64Mi
+    resources:
+      requests:
+        cpu: 25m
         memory: 256Mi
+      limits:
+        memory: 384Mi
 
 # ---------------------------------------------------------------------------
 # Ingress — Traefik, with cert-manager issuing one certificate per host.

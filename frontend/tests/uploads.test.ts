@@ -418,3 +418,101 @@ test("onFileDone is not called for failed files", async () => {
   await tick();
   assert.equal(done.length, 0);
 });
+
+const processingPhoto = (name: string): Image => ({ ...mkImage(name), processing_status: "processing" });
+
+test("a processing photo stays in the widget until its preview is ready, without blocking the queue", async () => {
+  const waits: Record<string, ReturnType<typeof deferred<Image>>> = {};
+  const { store, calls, items } = setup({
+    uploadImage: async (_id, f) => {
+      calls.push(f.name);
+      return processingPhoto(f.name);
+    },
+    awaitPhotoPreview: (_id, image) => (waits[image.uuid] = deferred<Image>()).promise,
+  });
+  store.addFiles(1, "L", [img("a.jpg"), img("b.jpg")]);
+  await tick();
+  await tick();
+
+  // the second upload ran while the first one waited for its preview
+  assert.deepEqual(calls, ["a.jpg", "b.jpg"]);
+  assert.deepEqual(statuses(store.getSnapshot()), ["processing", "processing"]);
+  assert.equal(items.length, 0); // nothing in the grid yet: no pending tile flashes up
+
+  waits["a.jpg"].resolve({ ...mkImage("a.jpg"), processing_status: "ready", thumb_url: "t" });
+  await tick();
+  assert.deepEqual(statuses(store.getSnapshot()), ["done", "processing"]);
+  assert.deepEqual(items.map((i) => [i?.uuid, i?.processing_status]), [["a.jpg", "ready"]]);
+
+  // grace period over, still processing: the grid gets the processing tile
+  waits["b.jpg"].resolve(processingPhoto("b.jpg"));
+  await tick();
+  assert.deepEqual(statuses(store.getSnapshot()), ["done", "done"]);
+  assert.equal(items[1]?.processing_status, "processing");
+});
+
+test("a failing preview wait still finishes the photo with its upload state", async () => {
+  const { store, items } = setup({
+    uploadImage: async (_id, f) => processingPhoto(f.name),
+    awaitPhotoPreview: async () => {
+      throw new Error("offline");
+    },
+  });
+  store.addFiles(1, "L", [img("a.jpg")]);
+  await tick();
+  await tick();
+  assert.deepEqual(statuses(store.getSnapshot()), ["done"]);
+  assert.equal(items[0]?.processing_status, "processing");
+});
+
+test("auto-hide waits for photos still in their grace period", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const wait = deferred<Image>();
+    const { store } = setup({
+      uploadImage: async (_id, f) => processingPhoto(f.name),
+      awaitPhotoPreview: () => wait.promise,
+    });
+    store.addFiles(1, "L", [img("a.jpg")]);
+    await tick();
+    mock.timers.tick(AUTO_HIDE_MS * 2);
+    assert.equal(store.getSnapshot().length, 1);
+
+    wait.resolve(mkImage("a.jpg"));
+    await tick();
+    mock.timers.tick(AUTO_HIDE_MS);
+    assert.equal(store.getSnapshot().length, 0);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a ready photo is not waited for", async () => {
+  let waited = 0;
+  const { store } = setup({
+    uploadImage: async (_id, f) => ({ ...mkImage(f.name), processing_status: "ready" }),
+    awaitPhotoPreview: async (_id, image) => {
+      waited++;
+      return image;
+    },
+  });
+  store.addFiles(1, "L", [img("a.jpg")]);
+  await tick();
+  assert.equal(waited, 0);
+  assert.deepEqual(statuses(store.getSnapshot()), ["done"]);
+});
+
+test("reset drops a photo that is still waiting for its preview", async () => {
+  const wait = deferred<Image>();
+  const { store, items } = setup({
+    uploadImage: async (_id, f) => processingPhoto(f.name),
+    awaitPhotoPreview: () => wait.promise,
+  });
+  store.addFiles(1, "L", [img("a.jpg")]);
+  await tick();
+  store.reset();
+  wait.resolve(mkImage("a.jpg"));
+  await tick();
+  assert.equal(store.getSnapshot().length, 0);
+  assert.equal(items.length, 0);
+});

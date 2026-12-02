@@ -4,7 +4,16 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select, text
 
-from models import AuditLogType, Video, VideoProcessingStatus, WorkerHeartbeat, WorkerJobError, db
+from models import (
+    AuditLogType,
+    Image,
+    ImageProcessingStatus,
+    Video,
+    VideoProcessingStatus,
+    WorkerHeartbeat,
+    WorkerJobError,
+    db,
+)
 from services.audit import write_audit_log
 from services.videos import get_video_step
 
@@ -13,7 +22,7 @@ HEARTBEAT_ALIVE_SECONDS = 30
 QUEUE_STALE_SECONDS = 600
 
 # Pipelines whose workers must run even when nothing is queued
-REQUIRED_QUEUES = ("default", "video", "photo")
+REQUIRED_QUEUES = ("default", "video", "photo", "export")
 
 # Finished jobs carry recipient addresses in their arguments: the list and the pruning job
 # must agree on the retention
@@ -34,9 +43,9 @@ def _known_tasks() -> list[str]:
 
 
 def _target(args: dict | None) -> str | None:
-    """What a job works on (video, library, user, ticket or recipient), never the rest of its payload."""
+    """What a job works on (video, image, library, user, ticket or recipient), never the rest of its payload."""
     args = args or {}
-    for key in ("video_uuid", "library_id", "user_id", "ticket_id", "user_email", "photographer_email", "email"):
+    for key in ("video_uuid", "image_id", "library_id", "user_id", "ticket_id", "user_email", "photographer_email", "email"):
         if args.get(key):
             return str(args[key])
     return None
@@ -328,16 +337,55 @@ def retry_failed_job(job_id: int, admin_user_id: int) -> bool:
 
     from worker import open_for_defer, worker_app
 
-    open_for_defer()
-    worker_app.job_manager.retry_job_by_id(job_id, retry_at=datetime.now(timezone.utc))
-
+    # Switch the target back to processing and commit *before* the job is
+    # queued again: the worker may finish it (and commit ready) before this
+    # request ends, and a later commit of processing would overwrite that.
     target = _target(job["args"])
+    args = job["args"] or {}
+    reset = None  # (row, previous status) to restore if the retry fails
+    uncounted_run = None  # (library_id, run_id) whose failure count was taken back
     if job["task_name"] == "process_video" and target:
         video = db.session.execute(
             select(Video).where(Video.uuid == target)
         ).scalar_one_or_none()
         if video is not None:
+            reset = (video, video.processing_status)
             video.processing_status = VideoProcessingStatus.processing
+    elif job["task_name"] == "process_photo" and target and not args.get("run_id"):
+        image = db.session.get(Image, int(target))
+        if image is not None and image.processing_status == ImageProcessingStatus.failed:
+            reset = (image, image.processing_status)
+            image.processing_status = ImageProcessingStatus.processing
+    db.session.commit()
+    if job["task_name"] == "process_photo" and args.get("run_id"):
+        # The failure was counted when the job gave up; the retried job counts
+        # again at its new final outcome (also committed before the retry).
+        from services.images import uncount_watermark_run_failure
+
+        run_library_id = args.get("library_id")
+        if run_library_id is None and target:
+            image = db.session.get(Image, int(target))
+            run_library_id = image.library_id if image is not None else None
+        if run_library_id is not None and uncount_watermark_run_failure(
+            run_library_id, args["run_id"]
+        ):
+            uncounted_run = (run_library_id, args["run_id"])
+
+    try:
+        open_for_defer()
+        worker_app.job_manager.retry_job_by_id(job_id, retry_at=datetime.now(timezone.utc))
+    except Exception:
+        db.session.rollback()
+        if reset is not None:
+            row, previous = reset
+            row.processing_status = previous
+            db.session.commit()
+        if uncounted_run is not None:
+            from services.images import record_watermark_run_result
+
+            record_watermark_run_result(*uncounted_run, ok=False)
+        raise
+
     db.session.execute(delete(WorkerJobError).where(WorkerJobError.job_id == job_id))
     write_audit_log(
         AuditLogType.worker_job_retried,

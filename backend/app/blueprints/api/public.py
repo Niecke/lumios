@@ -11,6 +11,7 @@ from models import (
     db,
     Library,
     Image,
+    ImageProcessingStatus,
     Video,
     VideoProcessingStatus,
     CustomerState,
@@ -97,6 +98,9 @@ def _record_library_view(library: Library) -> None:
         db.session.add(notification)
 
 
+# Customers only see photos whose watermarked preview exists
+_PHOTO_READY = Image.processing_status == ImageProcessingStatus.ready
+
 PUBLIC_PAGE_SIZE_DEFAULT = 20
 PUBLIC_PAGE_SIZE_MAX = 50
 
@@ -108,7 +112,7 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
     img_count = (
         db.session.scalar(
             select(func.count(Image.id)).where(
-                Image.library_id == library.id, Image.deleted_at.is_(None)
+                Image.library_id == library.id, Image.deleted_at.is_(None), _PHOTO_READY
             )
         )
         or 0
@@ -127,7 +131,7 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
         Image.id.label("id"),
         literal("photo").label("media_type"),
         Image.created_at.label("created_at"),
-    ).where(Image.library_id == library.id, Image.deleted_at.is_(None))
+    ).where(Image.library_id == library.id, Image.deleted_at.is_(None), _PHOTO_READY)
 
     video_q = select(
         Video.id.label("id"),
@@ -243,21 +247,24 @@ def get_public_library(library_uuid: str):
         max(1, request.args.get("page_size", PUBLIC_PAGE_SIZE_DEFAULT, type=int)),
     )
 
-    if page == 1:
+    # The gallery's post-upload poll (?poll=1) reloads page 1 every few seconds:
+    # it is not a new visit, so it records no view.
+    count_view = page == 1 and request.args.get("poll") != "1"
+    if count_view:
         _record_library_view(library)
 
     cache_key = f"public:library:{library_uuid}:p{page}:s{page_size}"
     cached = cache_get(cache_key)
     if cached is not None:
         db.session.commit()
-        if page == 1:
+        if count_view:
             record_share_link_view()
         return jsonify(cached)
 
     media_dicts, total = _public_media_page(library, page, page_size)
 
     db.session.commit()
-    if page == 1:
+    if count_view:
         record_share_link_view()
 
     result = {
@@ -305,6 +312,7 @@ def update_customer_state(library_uuid: str, image_uuid: str):
             Image.uuid == image_uuid,
             Image.library_id == library.id,
             Image.deleted_at.is_(None),
+            _PHOTO_READY,
         )
     ).scalar_one_or_none()
     if image is None:
@@ -366,6 +374,7 @@ def finish_library(library_uuid: str):
             .where(
                 Image.library_id == library.id,
                 Image.deleted_at.is_(None),
+                _PHOTO_READY,
                 Image.customer_state == CustomerState.liked,
             )
         )
@@ -440,6 +449,7 @@ def download_image(library_uuid: str, image_uuid: str):
             Image.uuid == image_uuid,
             Image.library_id == library.id,
             Image.deleted_at.is_(None),
+            _PHOTO_READY,
         )
     ).scalar_one_or_none()
     if image is None:
@@ -510,7 +520,7 @@ def download_library_zip(library_uuid: str):
     images = (
         db.session.execute(
             select(Image)
-            .where(Image.library_id == library.id, Image.deleted_at.is_(None))
+            .where(Image.library_id == library.id, Image.deleted_at.is_(None), _PHOTO_READY)
             .order_by(Image.created_at.asc())
         )
         .scalars()
@@ -620,7 +630,17 @@ def public_upload_image(library_uuid: str):
         )
         return jsonify({"error": "Storage error. Please try again."}), 502
 
-    return jsonify({"uuid": image.uuid}), 201
+    return (
+        jsonify(
+            {
+                "uuid": image.uuid,
+                "processing_status": image.processing_status.value,
+                "preview_url": None,
+                "thumb_url": None,
+            }
+        ),
+        201,
+    )
 
 
 # ── Public video upload (Architecture B — presigned PUT) ──────────────────────

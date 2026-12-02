@@ -336,6 +336,14 @@ class TestShareLinkViews:
             assert client.get(f"/api/v1/public/libraries/{library.uuid}").status_code == 200
         assert _value("lumios_share_link_views_total") == before + 1
 
+    def test_upload_poll_is_not_counted(self, client, library):
+        before = _value("lumios_share_link_views_total")
+        assert client.get(f"/api/v1/public/libraries/{library.uuid}?poll=1").status_code == 200
+        cached = {"library": {"uuid": library.uuid}, "media": []}
+        with patch("blueprints.api.public.cache_get", return_value=cached):
+            assert client.get(f"/api/v1/public/libraries/{library.uuid}?poll=1").status_code == 200
+        assert _value("lumios_share_link_views_total") == before
+
     def test_failed_commit_is_not_counted(self, client, library):
         before = _value("lumios_share_link_views_total")
         with patch("blueprints.api.public.db.session.commit", side_effect=RuntimeError("db down")):

@@ -232,7 +232,8 @@
     "save": "Position und Größe speichern",
     "updateExisting": "Vorhandene Fotos aktualisieren",
     "updating": "Wasserzeichen werden aktualisiert…",
-    "updated": "{{updated}} von {{total}} Fotos aktualisiert.",
+    "runActive": "Wasserzeichen werden im Hintergrund aktualisiert…",
+    "runProgress": "{{done}} von {{total}} Fotos aktualisiert, {{failed}} fehlgeschlagen.",
     "previewAlt": "Vorschau des Wasserzeichens",
     "previewFailed": "Die Vorschau konnte nicht geladen werden",
     "uploadFailed": "Hochladen fehlgeschlagen"
@@ -297,7 +298,10 @@
     "bodyRequired": "Nachricht ist erforderlich",
     "ratingRequired": "Bitte wählen Sie eine Bewertung",
     "accountDeactivated": "Konto deaktiviert",
-    "sessionExpired": "Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an."
+    "sessionExpired": "Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.",
+    "imageDimensionsTooLarge": "Die Bildabmessungen sind zu groß",
+    "watermarkRunActive": "Die Wasserzeichen werden bereits aktualisiert",
+    "watermarkRunNotStarted": "Die Aktualisierung der Wasserzeichen konnte nicht gestartet werden. Bitte versuchen Sie es erneut."
   },
   "uploads": {
     "widgetLabel": "Uploads",

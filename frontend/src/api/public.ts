@@ -45,9 +45,10 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const publicApi = {
-  getLibrary: (uuid: string, page = 1, pageSize = 20): Promise<PublicLibraryPage> =>
+  /** `poll`: a refetch while uploaded photos are awaited, which the server does not count as a view. */
+  getLibrary: (uuid: string, page = 1, pageSize = 20, poll = false): Promise<PublicLibraryPage> =>
     apiFetch<PublicLibraryPage>(
-      `/api/v1/public/libraries/${uuid}?page=${page}&page_size=${pageSize}`
+      `/api/v1/public/libraries/${uuid}?page=${page}&page_size=${pageSize}${poll ? "&poll=1" : ""}`
     ),
 
   setCustomerState: (

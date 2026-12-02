@@ -11,11 +11,17 @@ import { authApi } from "../api/auth";
 import { displayErrorMessage, type DisplayError } from "../api/errors";
 import { formatBytes } from "../i18n";
 import { LanguageSwitcher } from "../components/LanguageSwitcher";
-import { librariesApi } from "../api/libraries";
-import { imagesApi, type Image } from "../api/images";
+import { librariesApi, type WatermarkRun } from "../api/libraries";
+import { imagesApi, type Image, type ImagePage } from "../api/images";
+import { isMediaProcessing } from "../uploads/photoPreview";
 import { dedupeMedia } from "../uploads/appendMedia";
 import { publicApi, type PublicImage, type PublicLibraryPage } from "../api/public";
 import { setItemState } from "../public/customerState.ts";
+import {
+  pendingUploadPollInterval,
+  addPendingUploads,
+  type PendingUploads,
+} from "../public/pendingUploads.ts";
 import { videosApi } from "../api/videos";
 import { isVideoFile, uploadStatusIcon, type UploadItem } from "../uploads/uploadStore.ts";
 import { useUploadStore } from "../uploads/UploadContext.tsx";
@@ -80,7 +86,11 @@ function ImageTile({ image, libraryId, onDeleted, onView }: ImageTileProps) {
 
   const isLiked = image.customer_state === "liked";
   const isVideo = image.media_type === "video";
-  const isProcessing = isVideo && image.processing_status !== "ready";
+  // Videos and photos show a placeholder until the worker has built the thumbnail;
+  // never an <img> without a source.
+  const isProcessing = isVideo
+    ? image.processing_status !== "ready"
+    : image.processing_status !== undefined && image.processing_status !== "ready";
 
   return (
     <div className="photo-tile">
@@ -107,7 +117,8 @@ function ImageTile({ image, libraryId, onDeleted, onView }: ImageTileProps) {
       {isProcessing ? (
         <div
           className="photo-tile__img photo-tile__img--processing"
-          onClick={onView}
+          // A photo without its preview has nothing to show in the lightbox
+          onClick={isVideo ? onView : undefined}
           style={{ cursor: "default", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--clr-surface-var)" }}
         >
           <span className="material-icons" style={{ fontSize: 36, color: "var(--clr-on-surface-var)", animation: image.processing_status === "failed" ? undefined : "spin 1.5s linear infinite" }}>
@@ -499,7 +510,13 @@ function WatermarkSettings({
   library,
   onUpdate,
 }: {
-  library: { id: number; watermark_gcs_key: string | null; watermark_scale: number | null; watermark_position: string | null };
+  library: {
+    id: number;
+    watermark_gcs_key: string | null;
+    watermark_scale: number | null;
+    watermark_position: string | null;
+    watermark_run: WatermarkRun | null;
+  };
   onUpdate: () => void;
 }) {
   const { t } = useTranslation();
@@ -509,7 +526,9 @@ function WatermarkSettings({
   const [deleting, setDeleting] = useState(false);
   const [watermarkChanged, setWatermarkChanged] = useState(false);
   const [applying, setApplying] = useState(false);
-  const [applyResult, setApplyResult] = useState<{ updated: number; failed: number } | null>(null);
+  const [applyError, setApplyError] = useState<DisplayError | null>(null);
+  const run = library.watermark_run;
+  const runActive = run?.active ?? false;
 
   const initialScale = Math.round((library.watermark_scale ?? 0.2) * 100);
   const initialPosition = library.watermark_position ?? "bottom_right";
@@ -609,14 +628,18 @@ function WatermarkSettings({
 
   async function handleApplyWatermark() {
     setApplying(true);
-    setApplyResult(null);
+    setApplyError(null);
     try {
-      const result = await librariesApi.applyWatermark(library.id);
-      setApplyResult(result);
+      // The run continues in the background; the library query shows its progress.
+      await librariesApi.applyWatermark(library.id);
       setWatermarkChanged(false);
       onUpdate();
-    } catch {
-      setApplyResult(null);
+    } catch (err) {
+      if ((err as { status?: number }).status === 409) {
+        onUpdate(); // a run is already active: show its progress
+      } else {
+        setApplyError(err instanceof Error ? { error: err } : { key: "errors.unknown" });
+      }
     } finally {
       setApplying(false);
     }
@@ -733,15 +756,19 @@ function WatermarkSettings({
             className={`btn ${watermarkChanged ? "btn-contained" : "btn-outlined"}`}
             style={{ fontSize: "0.8rem" }}
             onClick={handleApplyWatermark}
-            disabled={applying}
+            disabled={applying || runActive}
           >
             <span className="material-icons" style={{ fontSize: 16 }}>refresh</span>
-            {applying ? t("watermark.updating") : t("watermark.updateExisting")}
+            {applying || runActive ? t("watermark.updating") : t("watermark.updateExisting")}
           </button>
-          {applyResult && (
+          {run && (
             <div style={{ fontSize: "0.8rem", color: "var(--clr-on-surface-var)", marginTop: "0.4rem" }}>
-              {t("watermark.updated", { updated: applyResult.updated, total: applyResult.updated + applyResult.failed })}
+              {runActive && <div>{t("watermark.runActive")}</div>}
+              {t("watermark.runProgress", { done: run.done, total: run.total, failed: run.failed })}
             </div>
+          )}
+          {applyError && (
+            <div className="alert alert--error" style={{ marginTop: "0.4rem", fontSize: "0.8rem" }}>{displayErrorMessage(applyError, t)}</div>
           )}
         </div>
       )}
@@ -779,7 +806,7 @@ function LibrarySettingsOverlay({
   onClose,
   updateLibrary,
 }: {
-  library: { id: number; use_original_as_preview: boolean; download_enabled: boolean; is_private: boolean; public_upload_enabled: boolean; watermark_gcs_key: string | null; watermark_scale: number | null; watermark_position: string | null };
+  library: { id: number; use_original_as_preview: boolean; download_enabled: boolean; is_private: boolean; public_upload_enabled: boolean; watermark_gcs_key: string | null; watermark_scale: number | null; watermark_position: string | null; watermark_run: WatermarkRun | null };
   onUpdate: () => void;
   onClose: () => void;
   updateLibrary: { mutate: (patch: { use_original_as_preview?: boolean; download_enabled?: boolean; is_private?: boolean; public_upload_enabled?: boolean }) => void; isPending: boolean };
@@ -885,6 +912,12 @@ function LibraryPage() {
 
 // ── Authenticated view (full management) ─────────────────────────────────────
 
+const POLL_MS = 3000;
+
+function anyProcessing(pages: ImagePage[] | undefined): boolean {
+  return pages?.some((p) => p.images.some(isMediaProcessing)) ?? false;
+}
+
 function AuthenticatedLibraryView({ libraryUuid, user }: { libraryUuid: string; user: { email: string; name?: string; picture?: string } }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -901,6 +934,8 @@ function AuthenticatedLibraryView({ libraryUuid, user }: { libraryUuid: string; 
   const { data: library, error: libraryError, refetch: refetchLibrary } = useQuery({
     queryKey: ["library", libraryUuid],
     queryFn: () => librariesApi.getByUuid(libraryUuid),
+    // A watermark run works in the background: follow its progress
+    refetchInterval: (query) => (query.state.data?.watermark_run?.active ? POLL_MS : false),
   });
   // A language switched here is saved to the account only once the library is known
   // to be the photographer's own. While loading, and on a 404 (another
@@ -945,7 +980,20 @@ function AuthenticatedLibraryView({ libraryUuid, user }: { libraryUuid: string; 
     initialPageParam: 1,
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.page + 1 : undefined),
     enabled: libId !== undefined,
+    // Photos and videos still being processed by the workers switch to their
+    // thumbnail without a reload.
+    refetchInterval: (query) => (anyProcessing(query.state.data?.pages) ? POLL_MS : false),
   });
+
+  // When a watermark run ends, load the rewritten previews.
+  const runActive = library?.watermark_run?.active ?? false;
+  const wasRunActive = useRef(runActive);
+  useEffect(() => {
+    if (wasRunActive.current && !runActive && libId !== undefined) {
+      queryClient.invalidateQueries({ queryKey: ["images", libId] });
+    }
+    wasRunActive.current = runActive;
+  }, [runActive, libId, queryClient]);
 
   function invalidate() {
     if (libId !== undefined) {
@@ -1158,15 +1206,31 @@ function AuthenticatedLibraryView({ libraryUuid, user }: { libraryUuid: string; 
 
 // ── Public view (read-only gallery) ──────────────────────────────────────────
 
+/** Identity of a gallery item (a photo and a video never share a key). */
+function mediaKey(item: { media_type: string; uuid: string }): string {
+  return `${item.media_type}:${item.uuid}`;
+}
+
 function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const [viewImageIndex, setViewImageIndex] = useState<number | null>(null);
+  // The open lightbox item, by identity: photos that become ready during the
+  // post-upload poll are inserted at the top, which would shift an index.
+  const [viewKey, setViewKey] = useState<string | null>(null);
+  const lastViewIndex = useRef(0);
   const [showLikedOnly, setShowLikedOnly] = useState(false);
   const [finishError, setFinishError] = useState<DisplayError | null>(null);
   const [likeError, setLikeError] = useState<DisplayError | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [publicQueue, setPublicQueue] = useState<UploadItem[]>([]);
+  // Photos this visitor uploaded that the worker has not finished yet: the public
+  // list only holds ready photos, so the gallery polls until they appear.
+  const [pendingUploads, setPendingUploads] = useState<PendingUploads | null>(null);
+  // Read by the query function: while photos are awaited, a refetch is the poll.
+  const pendingUploadsRef = useRef<PendingUploads | null>(null);
+  useEffect(() => {
+    pendingUploadsRef.current = pendingUploads;
+  }, [pendingUploads]);
 
   const {
     data,
@@ -1177,9 +1241,14 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     isFetchingNextPage,
   } = useInfiniteQuery({
     queryKey: ["public-library", libraryUuid],
-    queryFn: ({ pageParam = 1 }) => publicApi.getLibrary(libraryUuid, pageParam as number),
+    queryFn: ({ pageParam = 1 }) => {
+      const pending = pendingUploadsRef.current;
+      const poll = pending !== null && Date.now() < pending.until;
+      return publicApi.getLibrary(libraryUuid, pageParam as number, undefined, poll);
+    },
     initialPageParam: 1,
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.page + 1 : undefined),
+    refetchInterval: (query) => pendingUploadPollInterval(pendingUploads, query.state.data?.pages),
   });
 
   const allImages = data?.pages.flatMap((p) => p.images) ?? [];
@@ -1199,12 +1268,34 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     [allImages, showLikedOnly]
   );
 
-  // Clamp lightbox index when visible images shrink (e.g. un-liking in "liked only" mode)
+  const foundViewIndex =
+    viewKey === null ? -1 : visibleImages.findIndex((img) => mediaKey(img) === viewKey);
+  // When the open item leaves the list (e.g. un-liking in "liked only" mode), show
+  // the item now at its last position, clamped to the end.
+  const viewImageIndex =
+    viewKey === null || visibleImages.length === 0
+      ? null
+      : foundViewIndex >= 0
+        ? foundViewIndex
+        : Math.min(lastViewIndex.current, visibleImages.length - 1);
+
   useEffect(() => {
-    if (viewImageIndex !== null && viewImageIndex >= visibleImages.length) {
-      setViewImageIndex(visibleImages.length > 0 ? visibleImages.length - 1 : null);
+    if (viewKey === null) return;
+    if (foundViewIndex >= 0) {
+      lastViewIndex.current = foundViewIndex;
+      return;
     }
-  }, [viewImageIndex, visibleImages.length]);
+    setViewKey(viewImageIndex === null ? null : mediaKey(visibleImages[viewImageIndex]));
+  }, [viewKey, foundViewIndex, viewImageIndex, visibleImages]);
+
+  const setViewImageIndex = useCallback(
+    (index: number | null) => {
+      const item = index === null ? undefined : visibleImages[index];
+      if (index !== null) lastViewIndex.current = index;
+      setViewKey(item ? mediaKey(item) : null);
+    },
+    [visibleImages]
+  );
 
   // Items with a PATCH in flight: a second click waits for the first to settle,
   // so two opposite requests can never land on the server in the wrong order.
@@ -1278,6 +1369,7 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
       status: "pending",
     }));
     setPublicQueue((q) => [...q, ...newItems]);
+    const uploadedPhotos: string[] = [];
 
     for (const item of newItems) {
       setPublicQueue((q) =>
@@ -1303,7 +1395,8 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
             if (s.processing_status === "ready" || s.processing_status === "failed") break;
           }
         } else {
-          await publicApi.uploadImage(libraryUuid, item.file);
+          const { uuid } = await publicApi.uploadImage(libraryUuid, item.file);
+          uploadedPhotos.push(uuid);
         }
         setPublicQueue((q) =>
           q.map((i) => (i.id === item.id ? { ...i, status: "done" } : i))
@@ -1317,7 +1410,9 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
         );
       }
     }
-    // One refresh for the whole batch instead of one per file (no grid jump meanwhile).
+    // One refresh for the whole batch instead of one per file (no grid jump meanwhile),
+    // then a poll until the worker has processed the new photos.
+    setPendingUploads((current) => addPendingUploads(current, uploadedPhotos));
     queryClient.invalidateQueries({ queryKey: ["public-library", libraryUuid] });
   }
 
@@ -1453,7 +1548,11 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
             <div className="photo-grid">
               {visibleImages.map((img, idx) => {
                 const isVideo = img.media_type === "video";
-                const isProcessing = isVideo && img.processing_status !== "ready";
+                // Customers only receive photos with a ready preview; the check
+                // still keeps an <img> without a source off the grid.
+                const isProcessing = isVideo
+                  ? img.processing_status !== "ready"
+                  : img.processing_status !== undefined && img.processing_status !== "ready";
                 return (
                 <div key={img.uuid} className="photo-tile">
                   {isVideo && !isProcessing && (

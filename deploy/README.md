@@ -49,8 +49,9 @@ keeps running the previous release.
 | `migrate-install` / `migrate` | `migrate-install`: regular Job, rendered on a first install only; `migrate`: Helm `pre-upgrade` hook Job | The backend image, `entrypoint.py migrate`: runs `flask db upgrade` once per release, waiting up to 2.5 minutes for PostgreSQL first. A failed upgrade is not retried; the Job has `backoffLimit: 0` and a 300 s deadline, and the HelmReleases set `timeout: 10m`. The install Job runs while Helm waits (a `post-install` hook would deadlock: the backend and workers are only ready once the schema exists) and reads the backend Secret; the hook has its own hook Secret. A failed Job fails the release, and `remediateLastFailure` rolls it back. |
 | `postgres-exporter-role` | Helm `post-install,post-upgrade` hook Job, rendered only when `monitoring.exporterUser.secretName` is set (staging and production set `postgres-exporter`) | Creates or updates the read-only PostgreSQL role `postgres_exporter` (member of `pg_monitor`) for the cluster's Postgres exporter (Niecke/infrastructure#227). The password comes from the Secret `postgres-exporter`, key `password`, which Terraform makes in the release namespace; the Job never prints it. Changing the Secret does not start a Helm upgrade (Flux only upgrades when the chart revision or the values change), so after rotating it run `flux reconcile hr <name> --force` to reset the role's password. It is a post hook because the regular Postgres Secret exists by then and the pods get ready through `migrate-install`, so it cannot deadlock the install. If the Secret is missing (or its key is wrong), the Job fails after 120 s and the release is rolled back although the migration has already run: create the Secret in both namespaces before the release that contains this Job is deployed. Production gets the Job with the next release. |
 | `worker-default`, `worker-video` | one Deployment each | The backend image, `entrypoint.py worker --queue <name> --concurrency <n>`: background jobs from the Procrastinate queue in PostgreSQL. `default` (4 jobs at once, small) runs short jobs and the stalled-job recovery; `video` (one job at a time, 512Mi limit, `lumios-video` priority class in production) runs the ffmpeg thumbnail extraction. Each worker's `/tmp` is an `emptyDir` limited by `workers.<name>.tmpSizeLimit` (video `512Mi`, others `64Mi`); past it the pod is evicted. Probes are HTTP on port 8081, served by a thread in the worker (no exec probe): `/live` (database answered recently, schema irrelevant) for startup and liveness, `/ready` (schema at or past the code's head) for readiness. Values: `workers.<name>` in `charts/lumios/values.yaml`. |
-| `worker-photo` | Deployment, on (`workers.photo.enabled: true`) | The `photo` queue (2 jobs at once): library cover generation. Image thumbnails and previews will follow. |
-| `frontend` | Deployment + Service `:8080` | nginx; proxies `/api/` to the backend Service inside the cluster (buffering request and response bodies). It passes `X-Forwarded-For` on unchanged (`BACKEND_FORWARDED_FOR=$http_x_forwarded_for`), so Traefik is the only proxy that appends to it on both hosts (`TRUSTED_PROXY_COUNT=1`, while Cloudflare does not proxy, see #492). |
+| `worker-photo` | Deployment, on (`workers.photo.enabled: true`) | The `photo` queue, one job at a time: the thumbnail and watermarked preview of every uploaded photo (`process_photo`; the upload request only stores the original), watermark runs over a library (`apply_library_watermark`, one `process_photo` job per photo) and library cover generation. Memory measured for the worst accepted upload (89.5 MP, file of 10 MB or more, so the downscaled preview path): ~1.1 GiB peak RSS for one job (~175 MiB baseline + ~930 MiB; a 50 MP camera JPEG needs ~520 MiB, a small file of 89.5 MP ~350 MiB), hence `requests.memory: 1152Mi`, `limits.memory: 1536Mi` and `concurrency: 1`; a higher concurrency needs about 930Mi more limit per job. Photos stay `processing` (hidden from customers) while this worker is down. |
+| `worker-export` | Deployment, on (`workers.export.enabled: true`) | The `export` queue, one job at a time: GDPR exports (`gdpr_export`), which stream the account's files into ZIPs in object storage for up to hours. On their own queue so a long export never holds back the photo jobs. Memory is the worker baseline plus one 8 MiB upload part: `requests.memory: 256Mi`, `limits.memory: 384Mi`. A queued export waits while this worker is down. |
+| `frontend` | Deployment + Service `:8080` | nginx; proxies `/api/` to the backend Service inside the cluster (buffering request and response bodies). It passes `X-Forwarded-For` on unchanged (`BACKEND_FORWARDED_FOR=$http_x_forwarded_for`), so Traefik is the only proxy that appends to it on both hosts (`TRUSTED_PROXY_COUNT=1`, while Cloudflare does not proxy, see #492). Move the frontend and backend image tags together: a backend that keys on the right-most entry behind an old frontend image (which appends) would key every SPA user on the Traefik pod IP. |
 | `landingpage` | Deployment + Service `:8080` | nginx; `APP_URL` and `BACKEND_URL` are substituted at start. |
 | `postgres` | StatefulSet + Service `:5432` | One replica, PVC on the environment's StorageClass (`hcloud-volumes` on Talos). |
 | `redis` | Deployment + Service `:6379` | Sessions and rate limits. No persistence. |
@@ -292,6 +293,17 @@ so without them the production HelmRelease fails and the app release with it.
 `deploy/flux/prod/helmrelease.yaml` has no `backup.image.tag` until then;
 `release.yml` adds it with the other tags.
 
+**Before the release that first ships `worker-export`:** GDPR exports move from
+the `photo` queue to the new `export` queue, but Procrastinate keeps the queue
+name in the job row, so an export queued (or waiting for a retry) before the
+rollout would still run on `worker-photo` and hold back photo processing for
+its whole length. Check that none waits, or move them, in the database:
+
+```sql
+UPDATE procrastinate_jobs SET queue_name = 'export'
+ WHERE task_name = 'gdpr_export' AND status = 'todo';
+```
+
 ### Rolling back
 
 ```bash
@@ -324,7 +336,7 @@ flux -n lumios events --for HelmRelease/lumios                # why an upgrade f
 helm -n lumios history lumios                                 # rollback targets
 kubectl -n lumios logs deploy/lumios-backend                  # JSON lines
 kubectl -n lumios logs job/lumios-migrate                     # the last release's migration run
-kubectl -n lumios logs deploy/lumios-worker-video             # a pipeline's worker (worker-default, worker-photo)
+kubectl -n lumios logs deploy/lumios-worker-video             # a pipeline's worker (worker-default, worker-photo, worker-export)
 kubectl -n lumios exec deploy/lumios-worker-default -- /usr/bin/python3 -m procrastinate --app=worker.worker_app shell   # list/retry/cancel jobs
 ```
 
@@ -737,7 +749,7 @@ HelmRelease name (`lumios`).
 
    ```bash
    kubectl -n <ns> scale deploy/lumios-backend deploy/lumios-worker-default \
-     deploy/lumios-worker-video deploy/lumios-worker-photo --replicas=0
+     deploy/lumios-worker-video deploy/lumios-worker-photo deploy/lumios-worker-export --replicas=0
    ```
 
 3. Uninstall the release and delete the database volume. Resuming an existing

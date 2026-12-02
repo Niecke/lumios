@@ -17,7 +17,7 @@ Domain: **lumios.at** (landing page), **app.lumios.at** (app), **api.lumios.at**
 | Database | PostgreSQL 19 (StatefulSet in the Talos cluster, PVC on `hcloud-volumes`) |
 | Cache / Sessions | Redis 8 (Deployment in the Talos cluster, no persistence) |
 | File storage | S3-compatible object storage (Versity Gateway locally, Hetzner object storage in production) via boto3 |
-| Image processing | Pillow — inline in Flask for images; videos (ffmpeg) run on the `video` worker |
+| Image processing | Pillow on the `photo` worker (thumbnail + watermarked preview, `process_photo`); videos (ffmpeg) run on the `video` worker |
 | Background jobs | Procrastinate (PostgreSQL-backed queue), worker pods on the backend image — see Background Worker |
 | Auth | Google OAuth 2.0 (photographers + admins); JWT tokens for API; UUID share links (customers) |
 | Email | Brevo (formerly Sendinblue) transactional API |
@@ -78,7 +78,7 @@ lumios/
 │   │   ├── models.py         # SQLAlchemy models
 │   │   ├── password_handler.py # Argon2id config
 │   │   ├── security.py       # @login_required, @require_role, @require_api_auth, @require_api_role
-│   │   ├── worker.py         # Procrastinate app, queues (default/video/photo), tasks, schema wait + probe state
+│   │   ├── worker.py         # Procrastinate app, queues (default/video/photo/export), tasks, schema wait + probe state
 │   │   ├── tracing.py        # @traced decorator for OpenTelemetry spans
 │   │   ├── gunicorn_conf.py # Gunicorn hooks: /metrics server in the master, multiprocess cleanup
 │   │   └── gunicorn_logging.conf
@@ -291,6 +291,7 @@ User                --> AuditLog                # append-only
 - `SubscriptionType`: `free`, `standard`, `premium`
 - `CustomerState`: `none`, `liked`
 - `VideoProcessingStatus`: `uploading`, `processing`, `ready`, `failed`
+- `ImageProcessingStatus`: `processing`, `ready`, `failed`
 - `NotificationType`: `library_marked`, `library_viewed`, `ticket_comment_added`
 - `SupportTicketStatus`: `open`, `closed`
 - `AuditLogType`: `user_created`, `user_activated`, `user_deactivated`, `user_reactivated`, `user_deleted`, `password_changed`, `password_set_by_admin`, `login_backend`, `login_frontend`, `login_failed`, `library_created`, `library_edited`, `library_deleted`, `library_finished`, `picture_uploaded`, `picture_deleted`, `picture_downloaded`, `gdpr_export`, `activation_token_resent`, `video_uploaded`, `video_deleted`, `video_downloaded`, `worker_job_retried`, `worker_job_discarded`
@@ -309,9 +310,13 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 
 **roles_users** — `user_id FK, role_id FK` (junction table, indexed on both columns)
 
-**libraries** — `id, uuid (unique, indexed), user_id FK, name, created_at, archived_at, deleted_at, finished_at, use_original_as_preview, download_enabled, is_private, last_viewed_at, watermark_gcs_key, watermark_scale, watermark_position, public_upload_enabled, cover_key`
+**libraries** — `id, uuid (unique, indexed), user_id FK, name, created_at, archived_at, deleted_at, finished_at, use_original_as_preview, download_enabled, is_private, last_viewed_at, watermark_gcs_key, watermark_scale, watermark_position, public_upload_enabled, cover_key, watermark_run_id, watermark_run_total, watermark_run_done, watermark_run_failed, watermark_run_started_at`
 
-**images** — `id, uuid (unique, indexed), library_id FK, s3_key, original_filename, content_type, size, width, height, customer_state (CustomerState, default none), is_external, created_at, deleted_at`
+The `watermark_run_*` columns hold the progress of the last watermark run (see Photo processing); `Library.watermark_run_state()` returns `{total, done, failed, active}` (`done + failed` clamped to `total`) or `None` before the first run, served as `watermark_run` by the library endpoints.
+
+**images** — `id, uuid (unique, indexed), library_id FK, s3_key, original_filename, content_type, size, width, height, customer_state (CustomerState, default none), is_external, created_at, deleted_at, processing_status (ImageProcessingStatus, server default ready)`
+
+`processing_status` is `processing` from the upload until the `photo` worker has written the thumbnail and the preview (`ready`), or `failed` after the last run. Rows created any other way (and all rows older than the photo worker) are `ready`.
 
 `Image.storage_path(variant)` builds the full S3 key: `photos/{photographer_id}/{library_id}/{variant}/{uuid}.{ext}` where variant is `originals`, `previews`, or `thumbs`.
 
@@ -426,20 +431,23 @@ f"photos/{photographer_id}/{library_id}/covers/cover-{8 hex}.jpg"  # library cov
 ```
 
 ### Upload validation (images)
-1. MIME type must be `image/jpeg`, `image/png` or `image/webp` — reject everything else (videos have their own list, see Video Uploads)
+1. MIME type must be `image/jpeg`, `image/png` or `image/webp` — reject everything else (videos have their own list, see Video Uploads); at most 20 MB and `MAX_IMAGE_PIXELS` (Pillow's limit, 89.5 MP) width × height, else 413 `Image dimensions too large`, read from the header in `validate_upload`
 2. Library must have fewer than `max_images_per_library` images (respects subscription tier)
 3. Photographer must own the library
 4. Originals are stored with private metadata stripped, all three formats fail closed. JPEG (`_strip_jpeg_metadata`) is rewritten with an allowlist of segments (structure, JFIF, ICC profile, Adobe APP14); its EXIF block keeps only the Orientation tag, and the embedded thumbnail, XMP, IPTC, comments and other APPn segments are dropped. Data after the first EOI of the final scan (second image of an MPO / gain-map JPEG, motion-photo trailer, padding) is truncated, not rejected; a JPEG without EOI is rejected. PNG (`_strip_png_metadata`) and WebP (`_strip_webp_metadata`) keep only the EXIF Orientation; a PNG or WebP with an unparseable EXIF chunk is rejected with 415 too. PNG keeps an allowlist of rendering chunks and a PNG with a malformed chunk structure (bad length or CRC, data after IEND) is rejected with 415; a JPEG whose segments or EXIF cannot be parsed and a WebP that cannot be parsed are rejected with 415 as well, in `validate_upload`, nothing is stored
 
-### Thumbnail generation for images (inline, no queue)
-1. Validate MIME type and library capacity
-2. Generate watermarked preview with Pillow (custom watermark image per library, or centred text overlay)
-3. Generate thumbnail (600px longest side) with Pillow
-4. Upload all three variants to S3
-5. Insert image metadata to DB
-6. Return image metadata in response
+### Photo processing (photo worker)
+The upload request never decodes the pixels; the `photo` worker builds the derivatives (`services/images.py`, `worker.py`).
 
-Inline Pillow processing applies to **images only**.
+1. **Upload** (`POST .../images`, customer: `POST /public/libraries/<uuid>/images`): validate type, size, pixel count and library capacity, read width/height from the header (swapped for EXIF Orientation 5–8), strip the metadata, store **only the original**, insert the `Image` row as `processing`, commit, then `enqueue_process_photo(image.id)` (never raises; a failed enqueue leaves the photo `processing` and is logged). The response is 201 with `processing_status: "processing"` and `preview_url`/`thumb_url` = `null`.
+2. **Process** — `process_photo(image_id, run_id=None)` on the `photo` queue: downloads the original, applies the EXIF orientation, writes the 600 px thumbnail and the watermarked preview (library logo, or the text tile), sets `ready`, invalidates the public and watermark-preview caches and queues the cover job (see Library covers). `lock=photo-<id>`, `queueing_lock=photo-<id>` (upload) or `photo-<id>-run-<run_id>` (watermark run, so a waiting upload job never swallows the counted run job). Idempotent: without a run id a `ready` photo is left alone; within a run only the preview is rewritten under the same key; a deleted or missing photo returns quietly.
+3. **Retries** — at most `PHOTO_MAX_RUNS` (3) runs with backoff (`PHOTO_RETRY`). After the last run the job stays `failed` and the photo becomes `failed` (`mark_photo_failed`); within a watermark run the photo keeps its old preview and status and only the run counts the failure. A given-up job of a dead worker (`recover_stalled_jobs`) is handled the same way. **Retry** on `/admin/workers` (target: the image id) puts a non-run photo back to `processing`; for a run job it takes the counted failure back (`uncount_watermark_run_failure`), so the photo counts once, at its new outcome, and the run stays active meanwhile.
+4. **Serving** — the photographer's list (`GET .../images`, `GET .../images/<image_id>`) presigns `original_url` always, `preview_url`/`thumb_url` only for `ready` photos. Customers (public list, state change, finish count, single and ZIP download), the watermark sample preview and the cover only use `ready` photos.
+5. **SPA** — a photo that is not `ready` gets the hourglass / error tile like a video, never an `<img>` without a source; the media list polls every 3 s while any item is `processing`. After an upload the item stays in the upload widget for up to 3 s (`awaitPhotoPreview`, `GET .../images/<image_id>`, beside the queue; each request is aborted at the deadline) so a fast worker shows the thumbnail directly instead of a processing tile that is replaced a moment later.
+
+**Watermark runs** — `POST .../watermark/apply` locks the library row and starts a run (`start_library_watermark_run`: new `watermark_run_id`, `total` = non-deleted photos, `done = failed = 0`), queues `apply_library_watermark(library_id, run_id)` (`lock` and `queueing_lock` `library-watermark-<id>`) and returns 202 `{watermark_run}`. While a run is active it returns 409 `{error, watermark_run}`; a run older than 6 h counts as lost and can be restarted. If the fan-out job cannot be queued the run is ended (`abort_watermark_run`) and the route returns 503. The fan-out task (superseded run ids do nothing) re-syncs `total`, resets `done`/`failed` (a retried fan-out queues every photo again) and queues one `process_photo(image_id, run_id, library_id)` per photo (`library_id` so the result is counted even if the image row is gone); each job counts once at its final outcome (`record_watermark_run_result`, an atomic `UPDATE … WHERE watermark_run_id = :run_id`, so results of an old run are ignored). A fan-out that fails for good ends the run. The SPA polls the library every 3 s while `watermark_run.active` and shows "x of y done, z failed".
+
+**Memory** — the watermark is pasted onto the RGB photo in place (no RGBA copy), the thumbnail is resized straight from the decoded photo and an upright photo is not copied, so a job holds about one full-size RGB copy (two in the ≥ 10 MB downscale path). The worst accepted upload (89.5 MP, ≥ 10 MB) peaks at ~1.1 GiB RSS in the worker (~175 MiB baseline + ~930 MiB per job; a 50 MP camera JPEG ~520 MiB), so `worker-photo` runs one job at a time with a 1536Mi limit (`charts/lumios/values.yaml`); raise the limit together with the concurrency. Watermark run jobs are queued with priority -1 (`WATERMARK_RUN_JOB_PRIORITY`), below uploads, so a run never holds back new photos.
 
 ### Video Uploads
 
@@ -460,17 +468,19 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 |---|---|---|---|
 | `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only); the periodic `expire_unfinalized_videos` task (every 15 min: `services/videos.py::expire_unfinalized_uploads` hard-deletes videos still `uploading` 75 min after init, soft-deleted ones included, and their `originals/` object first; a failed object delete keeps the row for the next run; logs the count only) |
 | `video` | `worker-video` | 1 | `process_video`: ffmpeg probe + thumbnail |
-| `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); `gdpr_export` (`services/gdpr_export.py`: JSON files + photo and video objects read with `iter_object_chunks`, ZIP from `stream_zip`, split into ZIPs `gdpr-exports/<id>/<ts>-partNN.zip` of at most about `GDPR_EXPORT_ARCHIVE_MAX_GIB` (50) GiB each (the split happens between two files; the JSON files are always in `part01`), each uploaded with `storage.upload_stream` in fixed 8 MiB parts, so memory stays at one part (10,000 parts = 78 GiB per ZIP); duplicate member names get a ` (n)` counter that never collides with a real name, across all parts); the read transaction ends before the upload; member names are sanitised basenames; only a missing object (`NoSuchKey`/404) is skipped with a warning, any other read error fails the run; unfinished multipart uploads of the export's parts (a run killed hard) are aborted before the upload, and parts of an earlier failed run that this run did not rewrite are deleted after it, and the parts this run stored are deleted when a later part fails; each photo or video gets one member name shared by all its variants; the next object is opened only once its ZIP is known to take it; the audit log line names every part; 3 runs (8 when the earlier runs were only cut off by a dead worker, `WorkerStalled`, e.g. a rollout), a user that no longer exists fails the job at once (`GdprExportUserMissing`, not retried), `lock`/`queueing_lock` `gdpr-export-<user_id>`; audit `gdpr_export` written only by the job, after a successful upload (no IP; the route writes none); pod grace period 120 s, too short for a large export, which then restarts from `part01`); image thumbnails/previews will follow (#521) |
+| `photo` | `worker-photo` | 1 | `process_photo` (thumbnail + watermarked preview of an uploaded photo, 3 runs) and `apply_library_watermark` (fan-out of a watermark run), see Photo processing; `generate_library_cover` (see Library covers) |
+| `export` | `worker-export` | 1 | `gdpr_export` (`services/gdpr_export.py`: JSON files + photo and video objects read with `iter_object_chunks`, ZIP from `stream_zip`, split into ZIPs `gdpr-exports/<id>/<ts>-partNN.zip` of at most about `GDPR_EXPORT_ARCHIVE_MAX_GIB` (50) GiB each (the split happens between two files; the JSON files are always in `part01`), each uploaded with `storage.upload_stream` in fixed 8 MiB parts, so memory stays at one part (10,000 parts = 78 GiB per ZIP); duplicate member names get a ` (n)` counter that never collides with a real name, across all parts); the read transaction ends before the upload; member names are sanitised basenames; only a missing object (`NoSuchKey`/404) is skipped with a warning, any other read error fails the run; unfinished multipart uploads of the export's parts (a run killed hard) are aborted before the upload, and parts of an earlier failed run that this run did not rewrite are deleted after it, and the parts this run stored are deleted when a later part fails; each photo or video gets one member name shared by all its variants; the next object is opened only once its ZIP is known to take it; the audit log line names every part; 3 runs (8 when the earlier runs were only cut off by a dead worker, `WorkerStalled`, e.g. a rollout), a user that no longer exists fails the job at once (`GdprExportUserMissing`, not retried), `lock`/`queueing_lock` `gdpr-export-<user_id>`; audit `gdpr_export` written only by the job, after a successful upload (no IP; the route writes none); pod grace period 120 s, too short for a large export, which then restarts from `part01`). Its own queue, so an export that runs for hours never holds back the photo jobs; memory is the worker baseline plus one 8 MiB part (384Mi limit) |
 
-- **Code:** `app/worker.py` holds the `procrastinate.App` (`worker_app`), the queue names and the tasks. A task runs inside the Flask app context (`get_flask_app()`). Enqueue from a request with `process_video_task.configure(...).defer(...)` after `open_for_defer()`; import `worker` lazily inside the function, `worker.py` imports the services.
+
+- **Code:** `app/worker.py` holds the `procrastinate.App` (`worker_app`), the queue names and the tasks. A task runs inside the Flask app context (`get_flask_app()`). Enqueue from a request with `process_video_task.configure(...).defer(...)` after `open_for_defer()`; import `worker` lazily inside the function, `worker.py` imports the services. `open_for_defer()` is a no-op inside a worker (the app is already open asynchronously there), so a job can queue another job (`process_photo` queues the cover).
 - **Retries:** `process_video` runs at most `VIDEO_MAX_RUNS` (3) times with backoff (7 s, then 11 s). Errors are not swallowed in the service: the exception reaches the worker, which retries. After the last run the job stays in status `failed` (the dead letter, never deleted) and the video is marked `failed`.
 - **Idempotency:** `lock=queueing_lock=video-<uuid>` keeps one job per video; a job for a `ready` video returns early.
 - **Timeout:** every ffmpeg call is bounded by `VIDEO_JOB_TIMEOUT_SECONDS`; the pod gets `terminationGracePeriodSeconds` to finish a running job.
-- **Disk:** the job downloads the original to `/tmp` and fails once it receives more than `min(video.size, MAX_VIDEO_FILE_SIZE)` bytes (an object replaced after finalize). Every worker pod's `/tmp` is an `emptyDir` with `sizeLimit` `workers.<name>.tmpSizeLimit` (video `512Mi`, default and photo `64Mi`); past it the kubelet evicts the pod and `recover_stalled_jobs` retries the job.
+- **Disk:** the job downloads the original to `/tmp` and fails once it receives more than `min(video.size, MAX_VIDEO_FILE_SIZE)` bytes (an object replaced after finalize). Every worker pod's `/tmp` is an `emptyDir` with `sizeLimit` `workers.<name>.tmpSizeLimit` (video `512Mi`, default, photo and export `64Mi`); past it the kubelet evicts the pod and `recover_stalled_jobs` retries the job.
 - **Dead workers:** a job left in `doing` by a killed worker is retried by `recover_stalled_jobs` with the task's retry policy, and ends `failed` once that is used up. Keep `worker-default` enabled.
 - **Admin page:** `/admin/workers` (`services/workers.py`) shows per pipeline the queued/running/failed/finished-24h counts, the oldest queued age and the pods' heartbeats, plus running jobs, a **Finished jobs** list (successful jobs, newest first, capped at 100 and limited to the last 30 days; filter by `?pipeline=` and `?task=`; target shown like the other lists, a job that succeeded after retries is marked `retried`; backed by the partial index `idx_procrastinate_jobs_succeeded`) and failed jobs with **Retry** (library `retry_job_by_id`, video back to `processing`) and **Discard** (deletes the failed job; its events cascade). Both are audit logged. The current video step comes from Redis (`worker:video-step:<uuid>`); without `REDIS_URL` it is kept in the worker process only, so the web app shows no step then. A retry counts as one more attempt, so a retried video job runs once more and is not retried again by the policy.
-- **Entrypoint:** `python3 /entrypoint.py worker --queue <default|video|photo> [--concurrency N]` waits for the database and runs the worker; the worker also starts a stdlib HTTP server (port 8081, `services/worker_probe.py`, only for the kubelet): `/live` is 200 while the database answered within the last 5 min (schema irrelevant: a missing schema never restarts the pod), `/ready` is 200 once the schema is at or past the code's head (re-checked every 30 s). It answers from the start, also while `wait_for_schema` blocks the Procrastinate loop (it logs the missing revisions, then at most every 60 s). The chart's startup/liveness probes use `/live`, readiness `/ready`; there is no exec probe.
-- **Local dev:** `podman-compose up` starts `worker-default`, `worker-video` and `worker-photo`; inspect jobs with `podman exec -it lumios-worker-video /usr/bin/python3 -m procrastinate --app=worker.worker_app shell` (`list_jobs`, `retry <id>`).
+- **Entrypoint:** `python3 /entrypoint.py worker --queue <default|video|photo|export> [--concurrency N]` waits for the database and runs the worker; the worker also starts a stdlib HTTP server (port 8081, `services/worker_probe.py`, only for the kubelet): `/live` is 200 while the database answered within the last 5 min (schema irrelevant: a missing schema never restarts the pod), `/ready` is 200 once the schema is at or past the code's head (re-checked every 30 s). It answers from the start, also while `wait_for_schema` blocks the Procrastinate loop (it logs the missing revisions, then at most every 60 s). The chart's startup/liveness probes use `/live`, readiness `/ready`; there is no exec probe.
+- **Local dev:** `podman-compose up` starts `worker-default`, `worker-video`, `worker-photo` and `worker-export`; inspect jobs with `podman exec -it lumios-worker-video /usr/bin/python3 -m procrastinate --app=worker.worker_app shell` (`list_jobs`, `retry <id>`).
 - **Schema and upgrades:** the queue tables are created by an Alembic revision that calls `migrations/procrastinate_schema.py::ensure_schema(bind, "<procrastinate migration version>")`. The helper records the applied version in `procrastinate_schema_version` and replays the library's SQL migrations up to that version. `procrastinate[psycopg]` is pinned exactly in `pyproject.toml`; **a bump needs a new Alembic revision** calling `ensure_schema` with the new highest version in `procrastinate/sql/migrations/` (the `pre` and `post` scripts of a version run together in the migrate Job, which is fine while no new pod runs; a later upgrade that ships `pre`/`post` scripts may need the two-step procedure of the Procrastinate docs for rolling workers). `procrastinate_*` tables are excluded from Alembic autogenerate (`include_object`). Migration files run inside the Alembic transaction, so `ensure_schema` strips `CONCURRENTLY` from their `CREATE`/`DROP INDEX` statements (never from `schema.sql`); `tests/test_procrastinate_schema.py` fails when the highest `PROCRASTINATE_VERSION` in `migrations/versions/` lags the installed library, and Renovate never automerges procrastinate (label `needs-schema-revision`).
 
 ### Mail languages
@@ -485,9 +495,9 @@ The user-facing mails (registration, activation, gallery finished, account cance
 
 ### Library covers
 
-`services/covers.py` builds the small cover shown on the photographer's library list. The `generate_library_cover(library_id)` job (queue `photo`) reads only `previews/` objects (watermarked, never originals) of the newest non-deleted images (`created_at DESC, id DESC`): 4 or more usable previews give a 640×400 JPEG as 2×2 grid (centre-cropped cells), 1–3 give the newest one full size. Each preview is shrunk to 640×400 while it is decoded, so memory stays small on the 256Mi pod. A missing or undecodable preview is skipped; a library without any image gets `cover_key = NULL` (the SPA shows the icon placeholder) and the old object is deleted, while a library whose candidates are all unusable keeps its current cover (warning logged). Each run writes a fresh key `covers/cover-<8 hex>.jpg`, commits `libraries.cover_key`, then deletes the previous object, so a cached URL never shows a half-written file. `cover_url` (presigned) is returned by `GET /api/v1/libraries` and `GET /api/v1/public/libraries/<uuid>`; the key itself is never exposed.
+`services/covers.py` builds the small cover shown on the photographer's library list. The `generate_library_cover(library_id)` job (queue `photo`) reads only `previews/` objects (watermarked, never originals) of the newest non-deleted images (`created_at DESC, id DESC`): 4 or more usable previews give a 640×400 JPEG as 2×2 grid (centre-cropped cells), 1–3 give the newest one full size. Only `ready` photos are candidates. Each preview is shrunk to 640×400 while it is decoded, so the cover job stays small. A missing or undecodable preview is skipped; a library without any image gets `cover_key = NULL` (the SPA shows the icon placeholder) and the old object is deleted, while a library whose candidates are all unusable keeps its current cover (warning logged). Each run writes a fresh key `covers/cover-<8 hex>.jpg`, commits `libraries.cover_key`, then deletes the previous object, so a cached URL never shows a half-written file. `cover_url` (presigned) is returned by `GET /api/v1/libraries` and `GET /api/v1/public/libraries/<uuid>`; the key itself is never exposed.
 
-The job is enqueued by `enqueue_library_cover()` (best effort, never fails the request, call it after the commit) after an image upload (photographer or customer), an image delete and `POST .../watermark/apply` (when at least one preview was rewritten). `lock` and `queueing_lock` are `library-cover-<id>` and `schedule_in` is 30 s, so a burst of changes gives one job. Retries and the `/admin/workers` error line work like the video job (3 runs, `COVER_MAX_RUNS`); the admin target is the library id. `flask purge-deleted-accounts` deletes the cover object.
+The job is enqueued by `enqueue_library_cover()` (best effort, never fails the caller, call it after the commit) at the end of every successful `process_photo` job (so the cover is built after the previews exist; the upload routes no longer queue it), and after an image delete. `lock` and `queueing_lock` are `library-cover-<id>` and `schedule_in` is 30 s, so a burst of changes gives one job. Retries and the `/admin/workers` error line work like the video job (3 runs, `COVER_MAX_RUNS`); the admin target is the library id. `flask purge-deleted-accounts` deletes the cover object.
 
 ### Metrics
 
@@ -570,11 +580,12 @@ DELETE /api/v1/libraries/<id>                        # Soft-delete library
 POST /api/v1/libraries/<id>/watermark               # Upload custom watermark
 DELETE /api/v1/libraries/<id>/watermark              # Remove watermark
 GET  /api/v1/libraries/<id>/watermark/preview        # Preview watermark on sample image
-POST /api/v1/libraries/<id>/watermark/apply          # Apply watermark settings
+POST /api/v1/libraries/<id>/watermark/apply          # Start a background watermark run: 202 {watermark_run}; 409 while one is active
 
 # Images (/api/v1/libraries/<id>/images, JWT, photographer role)
 GET  /api/v1/libraries/<id>/images                  # List images in library
 POST /api/v1/libraries/<id>/images                  # Upload image (multipart)
+GET  /api/v1/libraries/<id>/images/<image_id>        # One photo with processing_status (URLs only when ready)
 DELETE /api/v1/libraries/<id>/images/<image_id>      # Delete image
 
 # Videos (/api/v1/libraries/<id>/videos, JWT, photographer role, VIDEO_UPLOADS_ENABLED)
@@ -681,8 +692,10 @@ tests/
 ├── test_api_watermark.py
 ├── test_auth.py
 ├── test_auth_google.py
+├── test_client_ip.py         # get_client_ip at the limiter, audit log and gallery view dedupe
 ├── test_commands.py
 ├── test_covers.py            # services/covers.py: layout, previews only, empty/deleted, failures, cover_url
+├── test_photos.py            # services/images.py photo pipeline: process_photo, idempotency, logo, watermark runs and fan-out
 ├── test_entrypoint.py
 ├── test_feedback.py
 ├── test_gdpr_export.py       # services/gdpr_export.py: archive content, skipped objects, audit log, enqueue, bounded memory
@@ -703,7 +716,7 @@ tests/
 ├── test_support.py
 ├── test_tracing.py
 ├── test_videos.py            # services/videos.py: validation, init, finalize, process_video, ffmpeg parsing, steps
-├── test_worker.py            # queue round trip: enqueue, run, retry, dead letter, health
+├── test_worker.py            # queue round trip: enqueue, run, retry, dead letter, health; photo + watermark-run jobs
 └── test_zip_stream.py
 ```
 
@@ -804,7 +817,7 @@ lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumio
 
 ## What NOT to do
 
-- Do not add Celery or a second queue system — background jobs run on the Procrastinate workers; image thumbnail generation stays inline with Pillow (the `photo` pipeline only runs library covers and GDPR exports so far)
+- Do not add Celery or a second queue system — background jobs run on the Procrastinate workers; photo thumbnails, previews and watermark runs run on the `photo` worker, never in the request
 - Do not use Cloud SQL or Memorystore — Postgres and Redis run in the Talos cluster
 - Do not add a cloud load balancer — Traefik is the ingress, cert-manager handles certificates, Cloudflare may proxy in front
 - Do not serve original photos to customers — only preview and thumbnail URLs
