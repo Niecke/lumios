@@ -215,6 +215,29 @@ class TestProcessPhoto:
         assert PilImage.open(io.BytesIO(uploads["previews"])).size == (800, 1200)
         assert PilImage.open(io.BytesIO(uploads["thumbs"])).size == (400, 600)
 
+    @pytest.mark.parametrize("large_file", [False, True])
+    def test_16_bit_grayscale_png_is_scaled_not_clipped(self, st, library, large_file):
+        # Pillow opens it as I;16, which JPEG cannot store and a plain
+        # convert("RGB") clips to white; it must end ready with a mid grey.
+        buf = io.BytesIO()
+        PilImage.new("I;16", (1200, 800), 30000).save(buf, format="PNG")
+        st.get_object_bytes.side_effect = None
+        st.get_object_bytes.return_value = buf.getvalue()
+        img = _add_image(library)
+
+        if large_file:  # the downscale path of the preview
+            with patch("services.images.PREVIEW_MAX_BYTES", 1):
+                process_photo(img.id)
+        else:
+            process_photo(img.id)
+
+        assert _status(img.id) == ImageProcessingStatus.ready
+        uploads = _uploads(st)
+        thumb = PilImage.open(io.BytesIO(uploads["thumbs"]))
+        assert max(thumb.size) == THUMB_SIZE
+        assert 100 <= thumb.convert("L").getpixel((5, 5)) <= 135
+        PilImage.open(io.BytesIO(uploads["previews"])).load()
+
     def test_storage_errors_propagate_and_keep_processing(self, st, library):
         st.get_object_bytes.side_effect = _missing()
         img = _add_image(library)

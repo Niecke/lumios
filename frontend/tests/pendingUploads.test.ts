@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   PENDING_UPLOAD_MAX_MS,
+  PENDING_UPLOAD_POLL_MS,
   isAwaitingUploads,
+  pendingUploadPollInterval,
   startPendingUploads,
 } from "../src/public/pendingUploads.ts";
 import type { PublicImage, PublicLibraryPage } from "../src/api/public.ts";
@@ -56,4 +58,16 @@ test("stops after the time limit (a failed photo never appears)", () => {
   const pending = startPendingUploads(["a"], 0);
   assert.equal(isAwaitingUploads(pending, [page([])], PENDING_UPLOAD_MAX_MS - 1), true);
   assert.equal(isAwaitingUploads(pending, [page([])], PENDING_UPLOAD_MAX_MS), false);
+});
+
+test("the poll interval grows with the loaded pages (rate limit 30/min)", () => {
+  const pending = startPendingUploads(["a"], 0);
+  assert.equal(pendingUploadPollInterval(null, [page([])], 1), false);
+  assert.equal(pendingUploadPollInterval(pending, undefined, 1), PENDING_UPLOAD_POLL_MS);
+  assert.equal(pendingUploadPollInterval(pending, [page([])], 1), PENDING_UPLOAD_POLL_MS);
+  assert.equal(
+    pendingUploadPollInterval(pending, [page([]), page([]), page([])], 1),
+    3 * PENDING_UPLOAD_POLL_MS
+  );
+  assert.equal(pendingUploadPollInterval(pending, [page([mk("a")])], 1), false);
 });

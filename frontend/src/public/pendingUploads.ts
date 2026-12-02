@@ -38,3 +38,18 @@ export function isAwaitingUploads(
   );
   return pending.uuids.some((uuid) => !listed.has(uuid));
 }
+
+/**
+ * refetchInterval of the public gallery: false when nothing is awaited, else
+ * PENDING_UPLOAD_POLL_MS per loaded page. A refetch reloads every loaded page,
+ * so this keeps the poll at ~20 requests per minute however far the visitor
+ * has scrolled (the public library route allows 30 per minute).
+ */
+export function pendingUploadPollInterval(
+  pending: PendingUploads | null,
+  pages: PublicLibraryPage[] | undefined,
+  now = Date.now()
+): number | false {
+  if (!isAwaitingUploads(pending, pages, now)) return false;
+  return PENDING_UPLOAD_POLL_MS * Math.max(1, pages?.length ?? 0);
+}

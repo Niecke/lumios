@@ -18,8 +18,7 @@ import { dedupeMedia } from "../uploads/appendMedia";
 import { publicApi, type PublicImage, type PublicLibraryPage } from "../api/public";
 import { setItemState } from "../public/customerState.ts";
 import {
-  PENDING_UPLOAD_POLL_MS,
-  isAwaitingUploads,
+  pendingUploadPollInterval,
   startPendingUploads,
   type PendingUploads,
 } from "../public/pendingUploads.ts";
@@ -1232,8 +1231,7 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     queryFn: ({ pageParam = 1 }) => publicApi.getLibrary(libraryUuid, pageParam as number),
     initialPageParam: 1,
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.page + 1 : undefined),
-    refetchInterval: (query) =>
-      isAwaitingUploads(pendingUploads, query.state.data?.pages) ? PENDING_UPLOAD_POLL_MS : false,
+    refetchInterval: (query) => pendingUploadPollInterval(pendingUploads, query.state.data?.pages),
   });
 
   const allImages = data?.pages.flatMap((p) => p.images) ?? [];

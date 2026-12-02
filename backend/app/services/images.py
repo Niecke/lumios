@@ -559,7 +559,20 @@ def _header_size(file_data: bytes) -> tuple[int, int]:
     with PilImage.open(io.BytesIO(file_data)) as img:
         width, height = img.size
         try:
-            orientation = img.getexif().get(0x0112)
+            if img.format == "JPEG":
+                # The EXIF APP1 segment is part of the JPEG header
+                orientation = img.getexif().get(0x0112)
+            else:
+                # PNG/WebP: getexif() loads (decodes) the whole image when the
+                # EXIF is not in the header. Only an EXIF chunk read with the
+                # header counts; a PNG with eXIf after IDAT gets no swap, the
+                # worker still writes upright derivatives.
+                raw = img.info.get("exif")
+                orientation = None
+                if raw:
+                    exif = PilImage.Exif()
+                    exif.load(raw)
+                    orientation = exif.get(0x0112)
         except Exception:
             orientation = None
     if orientation in _ORIENTATION_SWAPS_AXES:
@@ -664,6 +677,24 @@ def enqueue_process_photo(
     return True
 
 
+def _to_8bit(pil_img: PilImage.Image) -> PilImage.Image:
+    """Scale a 16/32-bit integer image (16-bit grayscale PNG) to 8-bit L.
+
+    A plain convert("RGB") clips every value above 255 to white. Other modes
+    are returned as they are; the input is closed when a new image is made.
+    """
+    if pil_img.mode == "I;16" or pil_img.mode == "I":
+        scaled = pil_img.point(lambda v: v / 256, "L")
+    elif pil_img.mode.startswith("I;16"):
+        as_int = pil_img.convert("I")
+        scaled = as_int.point(lambda v: v / 256, "L")
+        as_int.close()
+    else:
+        return pil_img
+    pil_img.close()
+    return scaled
+
+
 def _build_thumbnail(pil_img: PilImage.Image) -> io.BytesIO:
     """600 px JPEG thumbnail (ICC profile kept, no comment).
 
@@ -681,7 +712,7 @@ def _build_thumbnail(pil_img: PilImage.Image) -> io.BytesIO:
     else:
         thumb_img = pil_img.copy()
     try:
-        if thumb_img.mode in ("RGBA", "P", "LA"):
+        if thumb_img.mode not in ("RGB", "L", "CMYK"):
             converted = thumb_img.convert("RGB")
             thumb_img.close()
             thumb_img = converted
@@ -722,6 +753,7 @@ def process_photo(image_id: int, run_id: str | None = None) -> None:
         pil_img = PilImage.open(io.BytesIO(original_data))
         # In place: an upright photo is not copied, a rotated one only briefly
         ImageOps.exif_transpose(pil_img, in_place=True)
+        pil_img = _to_8bit(pil_img)
         # A watermark run only changes the preview; the thumbnail of a ready
         # photo stays as it is.
         thumb_buf = None if (run_id is not None and was_ready) else _build_thumbnail(pil_img)

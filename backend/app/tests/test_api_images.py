@@ -1362,8 +1362,40 @@ class TestGetImage:
         res = client.get(f"/api/v1/libraries/{library.id}/images/1")
         assert res.status_code == 401
 
+    def test_requires_photographer_role(self, client, library):
+        user = User(email="no-role-get@test.com", active=True)
+        db.session.add(user)
+        db.session.commit()
+        img = self._image(library, ImageProcessingStatus.ready)
+        res = self._get(client, user, library.id, img.id)
+        assert res.status_code == 403
+
 
 class TestUploadPixelLimitAndSize:
+    @pytest.mark.parametrize("orientation", ["no-exif", None, 6])
+    @patch("services.images.storage")
+    def test_png_upload_does_not_decode_the_pixels(
+        self, mock_storage, orientation, client, photographer, library
+    ):
+        # getexif() on a PNG without an eXIf chunk in the header loads the whole
+        # image; the request reads the size and orientation from the header only.
+        if orientation == "no-exif":
+            buf = io.BytesIO()
+            PilImage.new("RGBA", (30, 20), "green").save(buf, format="PNG")
+            data = buf.getvalue()
+        else:
+            data = make_png_with_private_metadata(size=(30, 20), orientation=orientation)
+        with patch.object(
+            PngImagePlugin.PngImageFile, "load", side_effect=AssertionError("pixel decode")
+        ) as load:
+            res = upload(
+                client, library.id, make_token(photographer), data, "p.png", "image/png"
+            )
+        load.assert_not_called()
+        assert res.status_code == 201, res.get_json()
+        body = res.get_json()
+        assert (body["width"], body["height"]) == ((20, 30) if orientation == 6 else (30, 20))
+
     @pytest.mark.parametrize("keep", [0.5, 0.9])
     @patch("services.images.storage")
     def test_cut_off_jpeg_is_rejected_without_a_decode(
