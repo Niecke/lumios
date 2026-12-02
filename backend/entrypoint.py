@@ -86,6 +86,14 @@ def migrate_with_retry() -> int:
     return 0
 
 
+def check_storage() -> bool:
+    # `flask check-storage` retries briefly itself and prints bucket and
+    # endpoint (never the keys) when it gives up.
+    _log("Checking object storage bucket...")
+    result = subprocess.run([PYTHON, "-m", "flask", "check-storage"])
+    return result.returncode == 0
+
+
 def _import_worker():
     # The app modules sit in the working directory (/app), not next to this script.
     sys.path.insert(0, os.getcwd())
@@ -176,6 +184,15 @@ def main() -> None:
         _log("Seeding test data (SEED_TEST_DATA=true)...")
         subprocess.run([PYTHON, "-m", "flask", "seed-test-data"], check=True)
         _log("Test data seeded.")
+
+    # Only an explicit opt-out skips the check: an empty value or a typo runs it.
+    if os.environ.get("STORAGE_STARTUP_CHECK", "true").strip().lower() in ("false", "0", "no"):
+        _log("Skipping object storage check (STORAGE_STARTUP_CHECK is false).")
+    else:
+        if not check_storage():
+            _log("Object storage check failed - not starting", level="error")
+            sys.exit(1)
+        _log("Object storage check passed.")
 
     prepare_multiproc_dir()
     _log("Starting Gunicorn...")

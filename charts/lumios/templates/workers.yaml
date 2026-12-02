@@ -46,6 +46,7 @@ spec:
       annotations:
         checksum/credentials: {{ printf "%s|%s|%s|%s|%s|%s|%s" $pw $secretKey $jwt $.Values.s3.accessKey $.Values.s3.secretKey $.Values.backend.mail.brevoApiKey $.Values.backend.google.clientSecret | sha256sum }}
     spec:
+      {{- include "lumios.podServiceAccount" (include "lumios.fullname" $) | nindent 6 }}
       {{- with (default $.Values.priorityClassName $worker.priorityClassName) }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -116,8 +117,20 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
+          # Temp files (the video worker downloads the original here for
+          # ffmpeg) go to a size-limited emptyDir, not the container's writable
+          # layer on the node's boot disk.
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml $worker.resources | nindent 12 }}
+      volumes:
+        # Past sizeLimit the kubelet evicts the pod; a job it was running is
+        # retried by recover_stalled_jobs.
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ required (printf "workers.%s.tmpSizeLimit is required" $name) $worker.tmpSizeLimit | quote }}
 {{- end }}
 {{- end }}
 {{- $anyWorker := false }}

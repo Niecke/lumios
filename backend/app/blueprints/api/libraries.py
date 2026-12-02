@@ -277,7 +277,6 @@ def upload_watermark(library_id: int):
     gcs_key = f"watermarks/{user_id}/{library_id}/watermark-{secrets.token_hex(4)}.png"
     old_key = library.watermark_gcs_key
     try:
-        storage.ensure_bucket()
         storage.upload_fileobj(io.BytesIO(file_data), gcs_key, "image/png")
     except Exception:
         current_app.logger.exception("Object storage upload failed for watermark key=%s", gcs_key)

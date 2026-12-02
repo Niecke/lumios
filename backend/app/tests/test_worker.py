@@ -51,7 +51,7 @@ def video():
 @pytest.fixture
 def storage():
     with patch("services.videos.storage") as st:
-        st.object_exists.return_value = True
+        st.get_object_size.return_value = 1000
         st.iter_object_chunks.return_value = iter([b"fake video bytes"])
         yield st
 
@@ -140,7 +140,7 @@ class TestEnqueue:
         assert len(_jobs()) == 1
 
     def test_finalize_missing_object_enqueues_nothing(self, video, storage):
-        storage.object_exists.return_value = False
+        storage.get_object_size.return_value = None
         with pytest.raises(ValueError):
             finalize_video_upload(video)
 
@@ -646,7 +646,12 @@ class TestWorkerDashboardSupport:
         assert hosts == {"new-pod"}
 
 
-_PERIODIC_TASKS = ("recover_stalled_jobs", "clean_old_jobs", "apply_agb_acceptance")
+_PERIODIC_TASKS = (
+    "recover_stalled_jobs",
+    "clean_old_jobs",
+    "apply_agb_acceptance",
+    "expire_unfinalized_videos",
+)
 
 
 def _mail_jobs():
@@ -1527,6 +1532,62 @@ class TestPhotoJob:
         lib = db.session.execute(select(Library)).scalar_one()
         state = lib.watermark_run_state()
         assert state["active"] is False and state["failed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# expire_unfinalized_videos: periodic cleanup of never-finalized video uploads
+# ---------------------------------------------------------------------------
+
+
+class TestExpireUnfinalizedVideosTask:
+    def test_registered_every_15_minutes_on_default_queue(self):
+        task = worker.worker_app.tasks["expire_unfinalized_videos"]
+        assert task.queue == worker.QUEUE_DEFAULT
+        assert task.queueing_lock == "expire_unfinalized_videos"
+        periodic = [p for p in worker.worker_app.periodic_registry.periodic_tasks.values()]
+        crons = [p.cron for p in periodic if p.task.name == "expire_unfinalized_videos"]
+        assert crons == ["*/15 * * * *"]
+
+    def test_run_deletes_stale_uploading_row(self, app):
+        user = User(email="expire@test.com", active=True)
+        db.session.add(user)
+        db.session.commit()
+        lib = Library(user_id=user.id, name="Expire")
+        db.session.add(lib)
+        db.session.commit()
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        stale = Video(
+            uuid="22222222-2222-2222-2222-222222222222",
+            library_id=lib.id,
+            s3_key="22222222-2222-2222-2222-222222222222.mp4",
+            original_filename="a.mp4",
+            content_type="video/mp4",
+            size=10,
+            processing_status=VideoProcessingStatus.uploading,
+            created_at=old,
+        )
+        kept = Video(
+            uuid="33333333-3333-3333-3333-333333333333",
+            library_id=lib.id,
+            s3_key="33333333-3333-3333-3333-333333333333.mp4",
+            original_filename="b.mp4",
+            content_type="video/mp4",
+            size=10,
+            processing_status=VideoProcessingStatus.ready,
+            created_at=old,
+        )
+        db.session.add_all([stale, kept])
+        db.session.commit()
+
+        with patch("services.videos.storage") as st:
+            asyncio.run(worker.expire_unfinalized_videos_task(0))
+
+        st.delete_object.assert_called_once_with(
+            f"photos/{user.id}/{lib.id}/originals/22222222-2222-2222-2222-222222222222.mp4"
+        )
+        db.session.expire_all()
+        uuids = {v.uuid for v in db.session.execute(select(Video)).scalars()}
+        assert uuids == {"33333333-3333-3333-3333-333333333333"}
 
 
 def test_get_flask_app_is_built_once_across_threads(monkeypatch):

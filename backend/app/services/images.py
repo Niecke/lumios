@@ -602,7 +602,6 @@ def process_and_store_image(
     s3_key = f"{photo_uuid}.{ext}"
     original_path = f"photos/{owner.id}/{library.id}/originals/{s3_key}"
 
-    storage.ensure_bucket()
     storage.upload_fileobj(io.BytesIO(file_data), original_path, content_type)
 
     image = Image(

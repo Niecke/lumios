@@ -470,7 +470,7 @@ class TestUploadValidImages:
         assert data["original_url"] is not None
         assert data["preview_url"] is None
         assert data["thumb_url"] is None
-        mock_storage.ensure_bucket.assert_called_once()
+        mock_storage.check_bucket.assert_not_called()
         # Only the original is stored in the request; the worker writes the rest
         assert mock_storage.upload_fileobj.call_count == 1
         original_key = mock_storage.upload_fileobj.call_args_list[0][0][1]
@@ -504,7 +504,7 @@ class TestUploadValidImages:
         assert data["original_url"] is not None
         assert data["preview_url"] is None
         assert data["thumb_url"] is None
-        mock_storage.ensure_bucket.assert_called_once()
+        mock_storage.check_bucket.assert_not_called()
         assert mock_storage.upload_fileobj.call_count == 1
         original_key = mock_storage.upload_fileobj.call_args_list[0][0][1]
         assert original_key.startswith(f"photos/{photographer.id}/{library.id}/originals/")

@@ -6,13 +6,14 @@ Run via: flask <command-name>
 import secrets
 import string
 import sys
+import time
 
 import click
 import sentry_sdk
 from datetime import datetime, timezone, timedelta
 from flask import current_app
 from flask.cli import with_appcontext
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, text
 
 from models import (
     db,
@@ -20,6 +21,8 @@ from models import (
     Role,
     Library,
     Image,
+    Video,
+    Feedback,
     Notification,
     SupportTicket,
     SupportTicketComment,
@@ -29,12 +32,23 @@ from models import (
     AuditLogType,
 )
 import services.storage as storage
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 from config import (
     ACCOUNT_RETENTION_DAYS,
     MIN_PASSWORD_LENGTH,
     NOTIFICATION_RETENTION_DAYS,
+    S3_BUCKET,
+    S3_ENDPOINT_URL,
 )
 from services.audit import write_audit_log
+from services.auth import expired_pending_users_filter
 
 AUDIT_LOG_RETENTION_DAYS = 90
 
@@ -42,27 +56,43 @@ AUDIT_LOG_RETENTION_DAYS = 90
 @click.command("purge-deleted-accounts")
 @with_appcontext
 def purge_deleted_accounts() -> None:
-    """Hard-delete accounts soft-deleted more than ACCOUNT_RETENTION_DAYS days ago.
+    """Hard-delete accounts soft-deleted more than ACCOUNT_RETENTION_DAYS days ago, and
+    pending accounts whose activation token expired without being used.
 
     For each qualifying user, removes all associated DB rows and object storage objects
-    (photos, previews, thumbnails). Object storage failures are logged and skipped so that
-    DB cleanup always completes.
+    (photos, previews, thumbnails, videos, covers, watermarks, GDPR exports). Object
+    storage failures are logged and skipped so that DB cleanup always completes.
+
+    Each account is committed separately: a failing account is rolled back, logged and
+    reported, the others are still purged, and the command then exits 1. An account
+    with a queued or running GDPR export is skipped until a later run.
     """
     cutoff = datetime.now(timezone.utc) - timedelta(days=ACCOUNT_RETENTION_DAYS)
     ran_at = datetime.now(timezone.utc)
 
     try:
-        users = (
+        deleted_ids = (
             db.session.execute(
-                select(User).where(
+                select(User.id).where(
                     User.deleted_at.isnot(None), User.deleted_at <= cutoff
                 )
             )
             .scalars()
             .all()
         )
+        seen_ids = set(deleted_ids)
+        expired_pending_ids = [
+            uid
+            for uid in db.session.execute(
+                select(User.id).where(*expired_pending_users_filter(ran_at))
+            )
+            .scalars()
+            .all()
+            if uid not in seen_ids
+        ]
+        user_ids = [*deleted_ids, *expired_pending_ids]
 
-        if not users:
+        if not user_ids:
             current_app.logger.info(
                 "purge-deleted-accounts: no accounts to purge",
                 extra={"log_type": "cleanup"},
@@ -78,30 +108,19 @@ def purge_deleted_accounts() -> None:
             db.session.commit()
             return
 
-        current_app.logger.info(
-            "purge-deleted-accounts: purging %d account(s) deleted before %s",
-            len(users),
-            cutoff.date(),
-            extra={"log_type": "cleanup"},
-        )
-
-        for user in users:
-            _purge_user(user)
-
-        db.session.add(
-            JobRun(
-                job_name="purge-deleted-accounts",
-                ran_at=ran_at,
-                status="success",
-                records_affected=len(users),
+        if deleted_ids:
+            current_app.logger.info(
+                "purge-deleted-accounts: purging %d account(s) deleted before %s",
+                len(deleted_ids),
+                cutoff.date(),
+                extra={"log_type": "cleanup"},
             )
-        )
-        db.session.commit()
-
-        current_app.logger.info(
-            "purge-deleted-accounts: complete",
-            extra={"log_type": "cleanup"},
-        )
+        if expired_pending_ids:
+            current_app.logger.info(
+                "purge-deleted-accounts: purging %d expired pending account(s)",
+                len(expired_pending_ids),
+                extra={"log_type": "cleanup"},
+            )
     except Exception as exc:
         current_app.logger.exception(
             "purge-deleted-accounts: failed", extra={"log_type": "cleanup"}
@@ -119,6 +138,129 @@ def purge_deleted_accounts() -> None:
         )
         db.session.commit()
         raise SystemExit(1) from exc
+
+    purged = 0
+    failed = 0
+    skipped = 0
+    first_error: Exception | None = None
+    expired_pending_set = set(expired_pending_ids)
+    for uid in user_ids:
+        try:
+            if uid in expired_pending_set:
+                # Lock the row until this account's commit and check the condition
+                # again: a resend that refreshed the token since the first query
+                # (or still holds the row) keeps the account.
+                user = (
+                    db.session.execute(
+                        select(User)
+                        .where(User.id == uid, *expired_pending_users_filter(ran_at))
+                        .with_for_update(skip_locked=True)
+                        .execution_options(populate_existing=True)
+                    )
+                    .scalars()
+                    .first()
+                )
+            else:
+                user = db.session.get(User, uid)
+            if user is None:
+                continue
+            if _gdpr_export_pending(uid):
+                # The export would write its ZIPs after the purge deleted the
+                # prefix; the next daily run picks the account up again.
+                current_app.logger.info(
+                    "purge-deleted-accounts: skipped user id %s, a GDPR export is queued or running",
+                    uid,
+                    extra={"log_type": "cleanup"},
+                )
+                skipped += 1
+                continue
+            _purge_user(user)
+            db.session.commit()
+            purged += 1
+        except Exception as exc:
+            db.session.rollback()
+            current_app.logger.exception(
+                "purge-deleted-accounts: failed for user id %s",
+                uid,
+                extra={"log_type": "cleanup"},
+            )
+            sentry_sdk.capture_exception(exc)
+            failed += 1
+            if first_error is None:
+                first_error = exc
+
+    try:
+        _record_purge_result(ran_at, purged, failed, skipped, first_error)
+    except Exception as exc:
+        current_app.logger.exception(
+            "purge-deleted-accounts: recording the result failed",
+            extra={"log_type": "cleanup"},
+        )
+        db.session.rollback()
+        sentry_sdk.capture_exception(exc)
+        sentry_sdk.flush(timeout=2.0)
+        raise SystemExit(1) from exc
+
+
+def _record_purge_result(
+    ran_at: datetime,
+    purged: int,
+    failed: int,
+    skipped: int,
+    first_error: Exception | None,
+) -> None:
+    """Write the JobRun row of a purge run; exits 1 when an account failed."""
+    if failed:
+        sentry_sdk.flush(timeout=2.0)
+        db.session.add(
+            JobRun(
+                job_name="purge-deleted-accounts",
+                ran_at=ran_at,
+                status="error",
+                records_affected=purged,
+                error_message=f"{failed} account(s) failed: {first_error}",
+            )
+        )
+        db.session.commit()
+        current_app.logger.error(
+            "purge-deleted-accounts: %d purged, %d failed, %d skipped",
+            purged,
+            failed,
+            skipped,
+            extra={"log_type": "cleanup"},
+        )
+        raise SystemExit(1) from first_error
+
+    db.session.add(
+        JobRun(
+            job_name="purge-deleted-accounts",
+            ran_at=ran_at,
+            status="success",
+            records_affected=purged,
+        )
+    )
+    db.session.commit()
+
+    current_app.logger.info(
+        "purge-deleted-accounts: complete, %d purged, %d skipped",
+        purged,
+        skipped,
+        extra={"log_type": "cleanup"},
+    )
+
+
+def _gdpr_export_pending(user_id: int) -> bool:
+    """True while a gdpr_export job of this user is queued or running."""
+    return (
+        db.session.execute(
+            text(
+                "SELECT 1 FROM procrastinate_jobs "
+                "WHERE lock = :lock AND status IN ('todo', 'doing') LIMIT 1"
+            ),
+            {"lock": f"gdpr-export-{user_id}"},
+        ).first()
+        is not None
+    )
 
 
 @click.command("purge-audit-logs")
@@ -239,6 +381,88 @@ def apply_agb_acceptance() -> None:
         raise SystemExit(1) from exc
 
 
+STORAGE_CHECK_ATTEMPTS = 6
+STORAGE_CHECK_RETRY_SECONDS = 5
+
+
+def _storage_error_reason(exc: Exception) -> str:
+    """The botocore error code or class name; never the message, which may
+    carry request details."""
+    if isinstance(exc, ClientError):
+        code = exc.response.get("Error", {}).get("Code")
+        if code:
+            return str(code)
+    return type(exc).__name__
+
+
+_RETRYABLE_STORAGE_CODES = {
+    "SlowDown",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequests",
+    "RequestTimeout",
+}
+_RETRYABLE_STORAGE_EXCEPTIONS = (
+    EndpointConnectionError,
+    ConnectTimeoutError,
+    ReadTimeoutError,
+    ConnectionClosedError,
+)
+
+
+def _storage_error_is_retryable(exc: Exception) -> bool:
+    """Connection errors, 5xx and throttling may pass; a 4xx (missing bucket,
+    wrong key, wrong region) will not, so retrying it only delays the exit.
+    Other botocore errors (missing credentials, invalid bucket name) are
+    configuration errors and are not retried either."""
+    if not isinstance(exc, ClientError):
+        return isinstance(exc, _RETRYABLE_STORAGE_EXCEPTIONS)
+    code = str(exc.response.get("Error", {}).get("Code", ""))
+    if code in _RETRYABLE_STORAGE_CODES:
+        return True
+    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if status is None and code.isdigit():
+        status = int(code)
+    return status is None or status == 429 or status >= 500
+
+
+@click.command("check-storage")
+@with_appcontext
+def check_storage() -> None:
+    """Check that the configured S3 bucket exists and is reachable.
+
+    Run by entrypoint.py before Gunicorn starts. Retries connection errors,
+    5xx and throttling briefly so a slow object store does not fail a rollout,
+    then exits 1; a 4xx answer exits 1 at once. Never creates a bucket.
+    """
+    reason = ""
+    for attempt in range(1, STORAGE_CHECK_ATTEMPTS + 1):
+        try:
+            storage.check_bucket()
+        except (ClientError, BotoCoreError) as exc:
+            reason = _storage_error_reason(exc)
+            if not _storage_error_is_retryable(exc):
+                break
+            if attempt < STORAGE_CHECK_ATTEMPTS:
+                click.echo(
+                    f"Object storage not ready ({reason}, attempt {attempt}/"
+                    f"{STORAGE_CHECK_ATTEMPTS}) - retrying in {STORAGE_CHECK_RETRY_SECONDS}s",
+                    err=True,
+                )
+                time.sleep(STORAGE_CHECK_RETRY_SECONDS)
+            continue
+        click.echo(f"Object storage OK: bucket '{S3_BUCKET}' at endpoint '{S3_ENDPOINT_URL}'")
+        return
+
+    message = (
+        f"Object storage check failed: bucket '{S3_BUCKET}' at endpoint "
+        f"'{S3_ENDPOINT_URL}' is missing or not reachable ({reason})"
+    )
+    current_app.logger.error(message)
+    click.echo(message, err=True)
+    raise SystemExit(1)
+
+
 def _get_or_create_role(name: str, description: str) -> Role:
     role = db.session.execute(select(Role).where(Role.name == name)).scalar_one_or_none()
     if not role:
@@ -297,6 +521,7 @@ def _purge_user(user: User) -> None:
         _purge_library(library)
 
     db.session.execute(delete(Notification).where(Notification.user_id == user.id))
+    db.session.execute(delete(Feedback).where(Feedback.user_id == user.id))
 
     tickets = (
         db.session.execute(
@@ -314,6 +539,23 @@ def _purge_user(user: User) -> None:
         db.session.delete(ticket)
 
     db.session.execute(delete(roles_users).where(roles_users.c.user_id == user.id))
+
+    # Parts of an export run killed mid-upload are not listed as objects.
+    export_prefix = f"gdpr-exports/{user.id}/"
+    try:
+        storage.abort_multipart_uploads(export_prefix)
+    except Exception as exc:
+        current_app.logger.warning(
+            "purge-deleted-accounts: aborting multipart uploads failed for prefix %s: %s",
+            export_prefix,
+            exc,
+            extra={"log_type": "cleanup"},
+        )
+    # Also catches objects no row points to any more (e.g. a replaced watermark or
+    # cover whose earlier best-effort delete failed).
+    for prefix in (export_prefix, f"photos/{user.id}/", f"watermarks/{user.id}/"):
+        _delete_prefix(prefix)
+
     db.session.delete(user)
 
     current_app.logger.info(
@@ -321,6 +563,32 @@ def _purge_user(user: User) -> None:
         user.email,
         extra={"log_type": "audit"},
     )
+
+
+def _delete_prefix(prefix: str) -> None:
+    """Delete every object under prefix; a failure is logged as a warning only."""
+    try:
+        storage.delete_prefix(prefix)
+    except Exception as exc:
+        current_app.logger.warning(
+            "purge-deleted-accounts: object storage delete failed for prefix %s: %s",
+            prefix,
+            exc,
+            extra={"log_type": "cleanup"},
+        )
+
+
+def _delete_key(key: str) -> None:
+    """Delete one object; a failure is logged as a warning and never stops the purge."""
+    try:
+        storage.delete_object(key)
+    except Exception as exc:
+        current_app.logger.warning(
+            "purge-deleted-accounts: object storage delete failed for key %s: %s",
+            key,
+            exc,
+            extra={"log_type": "cleanup"},
+        )
 
 
 def _purge_library(library: Library) -> None:
@@ -332,28 +600,25 @@ def _purge_library(library: Library) -> None:
 
     for image in images:
         for variant in ("originals", "previews", "thumbs"):
-            key = image.storage_path(variant, user_id=library.user_id)
-            try:
-                storage.delete_object(key)
-            except Exception as exc:
-                current_app.logger.warning(
-                    "purge-deleted-accounts: object storage delete failed for key %s: %s",
-                    key,
-                    exc,
-                    extra={"log_type": "cleanup"},
-                )
+            _delete_key(image.storage_path(variant, user_id=library.user_id))
         db.session.delete(image)
 
+    videos = (
+        db.session.execute(select(Video).where(Video.library_id == library.id))
+        .scalars()
+        .all()
+    )
+
+    for video in videos:
+        for variant in ("originals", "thumbs"):
+            _delete_key(video.storage_path(variant, user_id=library.user_id))
+        db.session.delete(video)
+
     if library.cover_key:
-        try:
-            storage.delete_object(library.cover_key)
-        except Exception as exc:
-            current_app.logger.warning(
-                "purge-deleted-accounts: object storage delete failed for key %s: %s",
-                library.cover_key,
-                exc,
-                extra={"log_type": "cleanup"},
-            )
+        _delete_key(library.cover_key)
+
+    if library.watermark_gcs_key:
+        _delete_key(library.watermark_gcs_key)
 
     db.session.delete(library)
 
