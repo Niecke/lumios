@@ -35,7 +35,7 @@ from models import (
     AgbUpdate,
     Feedback,
 )
-from config import MAX_USERS, CURRENT_AGB_VERSION
+from config import ACCOUNT_RETENTION_DAYS, MAX_USERS, CURRENT_AGB_VERSION
 from security import login_required, require_role
 from services.audit import write_audit_log
 from services.backups import get_backup_summary
@@ -162,7 +162,6 @@ def worker_job_discard(id):
 def users_view():
     users_paginated = db.paginate(
         select(User)
-        .where(User.deleted_at.is_(None))
         .options(selectinload(User.roles))
         .order_by(User.id.desc()),
         page=request.args.get("page", 1, type=int),
@@ -187,10 +186,18 @@ def users_view():
         for uid, libs, imgs, size in rows
     }
 
+    # Soft-deleted users stay listed until `flask purge-deleted-accounts` removes them
+    purge_dates = {
+        user.id: user.deleted_at + timedelta(days=ACCOUNT_RETENTION_DAYS)
+        for user in users_paginated.items
+        if user.deleted_at is not None
+    }
+
     return render_template(
         "admin/users_view.html",
         users_paginated=users_paginated,
         user_stats=user_stats,
+        purge_dates=purge_dates,
     )
 
 
@@ -270,6 +277,10 @@ def user_edit(id):
 
     if not user:
         flash(f'User ID "{id}" unknown!', "error")
+        return redirect(url_for("admin.users_view"))
+
+    if user.deleted_at is not None:
+        flash(f'User "{user.email}" is deleted and cannot be edited.', "error")
         return redirect(url_for("admin.users_view"))
 
     all_roles = db.session.execute(select(Role)).scalars().all()
@@ -429,6 +440,10 @@ def set_password(id):
         flash(f'User ID "{id}" unknown!', "error")
         return redirect(url_for("admin.users_view"))
 
+    if user.deleted_at is not None:
+        flash(f'User "{user.email}" is deleted and cannot be edited.', "error")
+        return redirect(url_for("admin.users_view"))
+
     if user.account_type != "local":
         flash("Password can only be set for local accounts.", "error")
         return redirect(url_for("admin.users_view"))
@@ -471,6 +486,10 @@ def user_delete(id):
 
     if not user:
         flash(f'User ID "{id}" unknown!', "error")
+        return redirect(url_for("admin.users_view"))
+
+    if user.deleted_at is not None:
+        flash(f'User "{user.email}" is already deleted.', "error")
         return redirect(url_for("admin.users_view"))
 
     if user.is_system:

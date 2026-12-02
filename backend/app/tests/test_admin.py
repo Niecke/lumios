@@ -11,6 +11,7 @@ from datetime import datetime, timezone, timedelta
 from html import unescape
 from unittest.mock import patch
 from conftest import do_login
+from config import ACCOUNT_RETENTION_DAYS
 from models import db, User, AgbUpdate, AuditLog, AuditLogType
 from sqlalchemy import select, func
 
@@ -63,6 +64,39 @@ class TestAdminDashboard:
         html = response.data.decode()
         assert "admin@test.com" in html
         assert "user@test.com" in html
+
+    def test_users_lists_soft_deleted_users(self, client, admin_user, regular_user):
+        deleted_at = datetime.now(timezone.utc)
+        regular_user.deleted_at = deleted_at
+        regular_user.active = False
+        db.session.commit()
+        login_admin(client, admin_user)
+
+        response = client.get("/admin/users")
+        html = html_text(response)
+
+        assert response.status_code == 200
+        assert "user@test.com" in html
+        assert "Deleted" in html
+        assert deleted_at.strftime("%Y-%m-%d") in html
+        purge_date = deleted_at + timedelta(days=ACCOUNT_RETENTION_DAYS)
+        assert f"purged after {purge_date.strftime('%Y-%m-%d')}" in html
+        # Only the GDPR export is offered for a deleted user
+        assert f"/admin/user_gdpr_export/{regular_user.id}" in html
+        assert f"/admin/user_edit/{regular_user.id}" not in html
+        assert f"/admin/set_password/{regular_user.id}" not in html
+        assert f"/admin/user_delete/{regular_user.id}" not in html
+
+    def test_users_active_user_has_no_deleted_badge(
+        self, client, admin_user, regular_user
+    ):
+        login_admin(client, admin_user)
+        response = client.get("/admin/users")
+        html = html_text(response)
+        assert "user@test.com" in html
+        assert "Deleted" not in html
+        assert "purged after" not in html
+        assert f"/admin/user_delete/{regular_user.id}" in html
 
 
 # ---------------------------------------------------------------------------
@@ -243,10 +277,85 @@ class TestAdminUserDelete:
         # Confirm user still exists
         assert db.session.get(User, protected.id) is not None
 
+    def test_user_delete_already_deleted_user_blocked(
+        self, client, admin_user, regular_user
+    ):
+        deleted_at = datetime.now(timezone.utc) - timedelta(days=3)
+        regular_user.deleted_at = deleted_at
+        regular_user.active = False
+        db.session.commit()
+        audit_count = db.session.execute(
+            select(func.count(AuditLog.id)).where(
+                AuditLog.audit_type == AuditLogType.user_deleted
+            )
+        ).scalar_one()
+        login_admin(client, admin_user)
+
+        with patch("blueprints.admin.notify_account_cancellation") as mock_mail:
+            response = client.post(
+                f"/admin/user_delete/{regular_user.id}", follow_redirects=True
+            )
+
+        html = html_text(response)
+        assert 'User "user@test.com" is already deleted.' in html
+        mock_mail.assert_not_called()
+        db.session.expire_all()
+        user = db.session.get(User, regular_user.id)
+        assert user.deleted_at == deleted_at.replace(tzinfo=None)
+        assert (
+            db.session.execute(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.audit_type == AuditLogType.user_deleted
+                )
+            ).scalar_one()
+            == audit_count
+        )
+
     def test_user_delete_requires_post(self, client, admin_user, regular_user):
         login_admin(client, admin_user)
         response = client.get(f"/admin/user_delete/{regular_user.id}")
         assert response.status_code == 405
+
+
+# ---------------------------------------------------------------------------
+# Set password
+# ---------------------------------------------------------------------------
+
+
+class TestAdminSetPassword:
+    def test_set_password_deleted_user_blocked(self, client, admin_user, regular_user):
+        regular_user.deleted_at = datetime.now(timezone.utc)
+        regular_user.active = False
+        db.session.commit()
+        login_admin(client, admin_user)
+
+        response = client.get(
+            f"/admin/set_password/{regular_user.id}", follow_redirects=False
+        )
+        assert response.status_code == 302
+        assert response.location.endswith("/admin/users")
+
+        response = client.post(
+            f"/admin/set_password/{regular_user.id}",
+            data={
+                "new_password": "NewPassword1!",
+                "confirm_password": "NewPassword1!",
+            },
+            follow_redirects=True,
+        )
+        html = html_text(response)
+        assert 'User "user@test.com" is deleted and cannot be edited.' in html
+        db.session.expire_all()
+        user = db.session.get(User, regular_user.id)
+        assert user.verify_password("UserPass123!")
+        assert (
+            db.session.execute(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.audit_type == AuditLogType.password_set_by_admin
+                )
+            ).scalar_one()
+            == 0
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +400,30 @@ class TestAdminUserEdit:
         response = client.get("/admin/user_edit/99999", follow_redirects=True)
         html = html_text(response)
         assert "unknown" in html
+
+    def test_user_edit_deleted_user_blocked(self, client, admin_user, regular_user):
+        regular_user.deleted_at = datetime.now(timezone.utc)
+        regular_user.active = False
+        db.session.commit()
+        login_admin(client, admin_user)
+
+        response = client.get(
+            f"/admin/user_edit/{regular_user.id}", follow_redirects=False
+        )
+        assert response.status_code == 302
+        assert response.location.endswith("/admin/users")
+
+        response = client.post(
+            f"/admin/user_edit/{regular_user.id}",
+            data={"password": "NewPassword1!", "active": "on"},
+            follow_redirects=True,
+        )
+        html = html_text(response)
+        assert 'User "user@test.com" is deleted and cannot be edited.' in html
+        db.session.expire_all()
+        user = db.session.get(User, regular_user.id)
+        assert user.active is False
+        assert user.verify_password("UserPass123!")
 
     def test_user_edit_changes_password(self, client, admin_user, regular_user):
         login_admin(client, admin_user)
