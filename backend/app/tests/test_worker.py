@@ -4,7 +4,7 @@ import asyncio
 import io
 import threading
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from PIL import Image as PilImage
@@ -1114,6 +1114,16 @@ class TestGdprExportJob:
         from services.workers import _target
 
         assert _target({"user_id": 5, "admin_id": 1, "key_prefix": "gdpr-exports/5/x"}) == "5"
+
+    def test_stalled_runs_have_a_higher_limit_than_errors(self):
+        strategy = worker.GDPR_EXPORT_RETRY
+        last_error_try = MagicMock(attempts=worker.GDPR_EXPORT_MAX_RUNS - 1)
+        last_stall_try = MagicMock(attempts=worker.GDPR_EXPORT_MAX_STALLED_RUNS - 1)
+        stalled = worker.WorkerStalled("worker died")
+
+        assert strategy.get_retry_decision(exception=OSError("x"), job=last_error_try) is None
+        assert strategy.get_retry_decision(exception=stalled, job=last_error_try) is not None
+        assert strategy.get_retry_decision(exception=stalled, job=last_stall_try) is None
 
 
 # ---------------------------------------------------------------------------

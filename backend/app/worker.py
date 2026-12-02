@@ -50,8 +50,17 @@ VIDEO_RETRY = RetryStrategy(max_attempts=VIDEO_MAX_RUNS - 1, wait=5, exponential
 COVER_MAX_RUNS = 3
 COVER_RETRY = RetryStrategy(max_attempts=COVER_MAX_RUNS - 1, wait=5, exponential_wait=2)
 
+class WorkerStalled(RuntimeError):
+    """A job's worker died mid-run (passed to the retry policy by recover_stalled_jobs)."""
+
+
 # Total runs of a GDPR export job, the first one included
 GDPR_EXPORT_MAX_RUNS = 3
+# Total runs while the earlier ones were only cut off by a dead worker: a large
+# export outlasts the pod's grace period, so every worker rollout kills it, and
+# that must not use up the runs meant for real errors. Still bounded, so an
+# export that OOMs the pod every time ends failed.
+GDPR_EXPORT_MAX_STALLED_RUNS = 8
 
 
 class GdprExportRetryStrategy(RetryStrategy):
@@ -62,7 +71,14 @@ class GdprExportRetryStrategy(RetryStrategy):
 
         if isinstance(exception, GdprExportUserMissing):
             return None
+        if isinstance(exception, WorkerStalled):
+            return _GDPR_EXPORT_STALLED_RETRY.get_retry_decision(exception=exception, job=job)
         return super().get_retry_decision(exception=exception, job=job)
+
+
+_GDPR_EXPORT_STALLED_RETRY = RetryStrategy(
+    max_attempts=GDPR_EXPORT_MAX_STALLED_RUNS - 1, wait=5, exponential_wait=2
+)
 
 
 GDPR_EXPORT_RETRY = GdprExportRetryStrategy(
@@ -553,7 +569,7 @@ async def recover_stalled_jobs_now() -> int:
     for job in await manager.get_stalled_jobs():
         strategy = worker_app.tasks[job.task_name].retry_strategy
         decision = (
-            strategy.get_retry_decision(exception=RuntimeError("worker died"), job=job)
+            strategy.get_retry_decision(exception=WorkerStalled("worker died"), job=job)
             if strategy
             else None
         )

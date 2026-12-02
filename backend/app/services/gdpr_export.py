@@ -40,7 +40,7 @@ from models import (
 )
 from services import storage
 from services.audit import write_audit_log
-from services.zip_stream import stream_zip
+from services.zip_stream import _unique_name, stream_zip
 
 logger = logging.getLogger(__name__)
 
@@ -277,11 +277,20 @@ def _media_entries(
     """``(member name, storage key, ids-only label)`` of every media object.
 
     Plain tuples, so the upload needs no ORM object (and no open transaction).
+    Each photo or video gets one name, unique within its library folder, that
+    all its variants share: ``originals/a (1).jpg`` and ``previews/a (1).jpg``
+    are always the same photo, also when a variant of another one is missing.
     """
     media: list[tuple[str, str, str]] = []
+    used: dict[str, int] = {}
+
+    def unique(folder: str, filename: str) -> str:
+        return _unique_name(f"{folder}/{filename}", used).rsplit("/", 1)[1]
+
     for img in images:
-        filename = _member_basename(
-            img.original_filename, _fallback_name(img.uuid, img.s3_key)
+        filename = unique(
+            f"photos/{img.library_id}",
+            _member_basename(img.original_filename, _fallback_name(img.uuid, img.s3_key)),
         )
         for variant in IMAGE_VARIANTS:
             media.append(
@@ -292,8 +301,9 @@ def _media_entries(
                 )
             )
     for video in videos:
-        filename = _member_basename(
-            video.original_filename, _fallback_name(video.uuid, video.s3_key)
+        filename = unique(
+            f"videos/{video.library_id}",
+            _member_basename(video.original_filename, _fallback_name(video.uuid, video.s3_key)),
         )
         media.append(
             (
@@ -314,6 +324,10 @@ def _media_entries(
     return media
 
 
+# Marks an entry that is not read from storage yet (see _upload_archives)
+_UNFETCHED = object()
+
+
 def _upload_archives(
     entries: Iterator[tuple[str, Callable[[], Iterable[bytes]]]],
     key_prefix: str,
@@ -327,10 +341,17 @@ def _upload_archives(
     ``keep_first`` entries always stay in the first archive. Member names are
     deduplicated across all archives, so unpacking them into one folder never
     overwrites a file. There is always at least one archive.
+
+    The next entry (which opens its object) is only fetched once the archive
+    is known to take it: at a split it waits until the finished archive is
+    uploaded, so no half-read GET response sits idle during that upload.
+    If an upload fails, the archives this run already stored are deleted (best
+    effort) before the error propagates, so a failed export never leaves
+    complete-looking but partial ZIPs at the announced keys.
     """
     used: dict[str, int] = {}
     keys: list[str] = []
-    pending = next(entries, None)
+    pending = _UNFETCHED
     written = 0
     taken = 0
 
@@ -339,9 +360,10 @@ def _upload_archives(
         while pending is not None:
             yield pending
             taken += 1
-            pending = next(entries, None)
+            pending = _UNFETCHED
             if written >= max_bytes and taken >= keep_first:
                 return
+            pending = next(entries, None)
 
     def counted(chunks: Iterable[bytes]) -> Iterator[bytes]:
         nonlocal written
@@ -349,14 +371,25 @@ def _upload_archives(
             written += len(chunk)
             yield chunk
 
-    while pending is not None or not keys:
-        written = 0
-        key = part_key(key_prefix, len(keys) + 1)
-        storage.upload_stream(
-            counted(stream_zip(archive_entries(), used=used)), key, "application/zip"
-        )
-        keys.append(key)
-    return keys
+    try:
+        while True:
+            if pending is _UNFETCHED:
+                pending = next(entries, None)
+            if pending is None and keys:
+                return keys
+            written = 0
+            key = part_key(key_prefix, len(keys) + 1)
+            storage.upload_stream(
+                counted(stream_zip(archive_entries(), used=used)), key, "application/zip"
+            )
+            keys.append(key)
+    except BaseException:
+        for key in keys:
+            try:
+                storage.delete_object(key)
+            except Exception:
+                logger.warning("GDPR export: could not delete the stored part %s", key)
+        raise
 
 
 def _delete_stale_parts(key_prefix: str, keys: list[str], user_id: int) -> None:

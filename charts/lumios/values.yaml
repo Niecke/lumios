@@ -211,7 +211,9 @@ workers:
     enabled: true
     replicas: 1
     concurrency: 2
-    # Room for a running GDPR export to finish its upload on a rollout.
+    # Room for a short job (library cover, small GDPR export) to finish on a
+    # rollout. A large GDPR export takes far longer: it is killed and retried
+    # from part01; such stall retries have their own, higher run limit.
     terminationGracePeriodSeconds: 120
     priorityClassName: ""
     resources:

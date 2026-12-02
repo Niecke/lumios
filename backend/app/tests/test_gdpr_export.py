@@ -263,6 +263,28 @@ class TestArchive:
         assert len(originals) == len(set(originals)) == 3
         assert sorted(zf.read(n) for n in originals) == sorted(i.uuid.encode() for i in images)
 
+    def test_variants_of_one_photo_share_its_name(self, st, owner, library):
+        # Both are "a.jpg"; the first one's original is missing. The counters
+        # must not drift apart between the variant folders.
+        first = _add_image(library, 1, filename="a.jpg")
+        second = _add_image(library, 2, filename="a.jpg")
+        for img in (first, second):
+            for variant in gdpr_export.IMAGE_VARIANTS:
+                if (img, variant) != (first, "originals"):
+                    st.objects[img.storage_path(variant, user_id=owner.id)] = (
+                        f"{img.uuid}-{variant}".encode()
+                    )
+
+        run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        zf = st.archive()
+        folder = f"photos/{library.id}"
+        for variant in gdpr_export.IMAGE_VARIANTS:
+            assert zf.read(f"{folder}/{variant}/a (1).jpg") == f"{second.uuid}-{variant}".encode()
+            if variant != "originals":
+                assert zf.read(f"{folder}/{variant}/a.jpg") == f"{first.uuid}-{variant}".encode()
+        assert f"{folder}/originals/a.jpg" not in zf.namelist()
+
     def test_missing_object_is_skipped_with_warning(self, st, owner, library, caplog):
         gone = _add_image(library, 1, filename="gone.jpg")
         fine = _add_image(library, 2, filename="fine.jpg")
@@ -585,6 +607,71 @@ class TestSplit:
         db.session.rollback()
         assert list(st.uploads) == [KEY]
         assert _gdpr_audit_rows() == []
+        # The finished part01 is removed, so no partial export is left behind
+        assert st.deleted_keys == [KEY]
+
+    def test_failed_cleanup_of_a_stored_part_keeps_the_original_error(
+        self, st, owner, library, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(gdpr_export, "GDPR_EXPORT_ARCHIVE_MAX_BYTES", 1)
+        self._images(st, owner, library, ["a.jpg"])
+        real_upload = st.upload_stream
+
+        def upload(chunks, key, content_type):
+            if key != KEY:
+                raise RuntimeError("part 2 failed")
+            real_upload(chunks, key, content_type)
+
+        def delete(key):
+            raise OSError("delete failed")
+
+        st.upload_stream = upload
+        st.delete_object = delete
+
+        with caplog.at_level(logging.WARNING, logger="services.gdpr_export"):
+            with pytest.raises(RuntimeError, match="part 2 failed"):
+                run_gdpr_export(owner.id, owner.id, PREFIX)
+        assert any("could not delete the stored part" in r.getMessage() for r in caplog.records)
+
+    def test_next_object_is_opened_only_after_the_finished_part_is_uploaded(
+        self, st, owner, library, monkeypatch
+    ):
+        monkeypatch.setattr(gdpr_export, "GDPR_EXPORT_ARCHIVE_MAX_BYTES", 1)
+        images = self._images(st, owner, library, ["a.jpg", "b.jpg"])
+        events = []
+        real_read, real_upload = st.iter_object_chunks, st.upload_stream
+
+        def read(key, chunk_size=65536):
+            events.append(("read", key))
+            return real_read(key, chunk_size)
+
+        def upload(chunks, key, content_type):
+            real_upload(chunks, key, content_type)
+            events.append(("uploaded", key))
+
+        st.iter_object_chunks = read
+        st.upload_stream = upload
+
+        keys = run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        # Each part holds one photo: its object is read after the previous
+        # part's upload returned, never while that upload still runs
+        originals = [img.storage_path("originals", user_id=owner.id) for img in images]
+        assert len(keys) == 3
+        assert events.index(("read", originals[0])) > events.index(("uploaded", keys[0]))
+        assert events.index(("read", originals[1])) > events.index(("uploaded", keys[1]))
+
+    def test_no_empty_part_when_the_remaining_objects_are_missing(
+        self, st, owner, library, monkeypatch
+    ):
+        monkeypatch.setattr(gdpr_export, "GDPR_EXPORT_ARCHIVE_MAX_BYTES", 1)
+        self._images(st, owner, library, ["a.jpg"])
+        _add_image(library, 9, filename="gone.jpg")  # no object stored
+
+        keys = run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        assert keys == list(st.uploads)
+        assert all(st.archive(k).namelist() for k in keys)
 
 
 class TestEnqueue:
