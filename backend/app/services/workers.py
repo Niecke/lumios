@@ -51,11 +51,9 @@ def _target(args: dict | None) -> str | None:
     return None
 
 
-def _pipeline_counts(now: datetime) -> dict[str, dict]:
-    pipelines = {
-        q: {"queued": 0, "running": 0, "failed": 0, "finished_24h": 0, "oldest_queued_age": None}
-        for q in _queues()
-    }
+def _status_counts() -> dict[str, dict[str, int]]:
+    """Jobs per queue by raw Procrastinate status (todo, doing, failed, succeeded, ...)."""
+    counts: dict[str, dict[str, int]] = {}
     rows = db.session.execute(
         text(
             "SELECT queue_name, status::text AS status, count(*) AS n "
@@ -63,24 +61,13 @@ def _pipeline_counts(now: datetime) -> dict[str, dict]:
         )
     )
     for queue, status, n in rows:
-        if queue not in pipelines:
-            continue
-        key = {"todo": "queued", "doing": "running", "failed": "failed"}.get(status)
-        if key:
-            pipelines[queue][key] = n
+        counts.setdefault(queue, {})[status] = n
+    return counts
 
-    rows = db.session.execute(
-        text(
-            "SELECT j.queue_name, count(*) AS n FROM procrastinate_events e "
-            "JOIN procrastinate_jobs j ON j.id = e.job_id "
-            "WHERE e.type = 'succeeded' AND e.at >= :since GROUP BY j.queue_name"
-        ),
-        {"since": now - timedelta(hours=24)},
-    )
-    for queue, n in rows:
-        if queue in pipelines:
-            pipelines[queue]["finished_24h"] = n
 
+def _oldest_queued_ages(now: datetime) -> dict[str, int]:
+    """Seconds the oldest waiting job of each queue has been waiting; queues without one are absent."""
+    ages: dict[str, int] = {}
     # A job scheduled for later (retry backoff) is not waiting yet
     rows = db.session.execute(
         text(
@@ -94,11 +81,58 @@ def _pipeline_counts(now: datetime) -> dict[str, dict]:
         {"now": now},
     )
     for queue, since in rows:
-        if queue in pipelines and since is not None:
-            pipelines[queue]["oldest_queued_age"] = max(
-                0, int((now - since).total_seconds())
-            )
+        if since is not None:
+            ages[queue] = max(0, int((now - since).total_seconds()))
+    return ages
+
+
+def _pipeline_counts(now: datetime) -> dict[str, dict]:
+    pipelines = {
+        q: {"queued": 0, "running": 0, "failed": 0, "finished_24h": 0, "oldest_queued_age": None}
+        for q in _queues()
+    }
+    for queue, statuses in _status_counts().items():
+        if queue not in pipelines:
+            continue
+        for status, n in statuses.items():
+            key = {"todo": "queued", "doing": "running", "failed": "failed"}.get(status)
+            if key:
+                pipelines[queue][key] = n
+
+    rows = db.session.execute(
+        text(
+            "SELECT j.queue_name, count(*) AS n FROM procrastinate_events e "
+            "JOIN procrastinate_jobs j ON j.id = e.job_id "
+            "WHERE e.type = 'succeeded' AND e.at >= :since GROUP BY j.queue_name"
+        ),
+        {"since": now - timedelta(hours=24)},
+    )
+    for queue, n in rows:
+        if queue in pipelines:
+            pipelines[queue]["finished_24h"] = n
+
+    for queue, age in _oldest_queued_ages(now).items():
+        if queue in pipelines:
+            pipelines[queue]["oldest_queued_age"] = age
     return pipelines
+
+
+def queue_metrics(now: datetime) -> dict[str, dict]:
+    """Per queue: jobs by raw status, age of the oldest waiting job (None if none) and alive pods.
+
+    Read by the Prometheus queue collector (services/metrics.py); unknown queues are left out.
+    """
+    statuses = _status_counts()
+    ages = _oldest_queued_ages(now)
+    liveness = _liveness(now)
+    return {
+        q: {
+            "jobs": dict(statuses.get(q, {})),
+            "oldest_queued_age": ages.get(q),
+            "alive": liveness[q]["alive"],
+        }
+        for q in _queues()
+    }
 
 
 def _liveness(now: datetime) -> dict[str, dict]:

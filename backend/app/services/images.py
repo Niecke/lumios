@@ -20,6 +20,7 @@ from models import db, Image, ImageProcessingStatus, Library, AuditLogType
 from services.audit import write_audit_log
 from services import storage
 from services.covers import enqueue_library_cover
+from services.metrics import record_upload
 from services.redis_client import cache_delete, cache_delete_pattern
 
 logger = logging.getLogger(__name__)
@@ -633,6 +634,7 @@ def process_and_store_image(
         # The image stays "processing"; the admin sees the queue error in the
         # logs and the photographer can upload the photo again.
         logger.error("Image %s was stored but its preview job was not queued", image.id)
+    record_upload("image", "customer" if is_external else "photographer", len(file_data))
     return image
 
 

@@ -53,9 +53,11 @@ lumios/
 │   │   │   ├── audit.py      # Audit log creation helpers
 │   │   │   ├── auth.py       # Auth service logic
 │   │   │   ├── covers.py     # Library cover: enqueue, generate from previews, presigned cover_url
+│   │   │   ├── gdpr_export.py # GDPR export job: collect the account data, stream the ZIP to gdpr-exports/
 │   │   │   ├── images.py     # Pillow processing: watermarked preview + thumbnail
 │   │   │   ├── mail.py       # Brevo email sending
 │   │   │   ├── mail_texts.py # Per-language text catalogue of the user-facing mails (de/en)
+│   │   │   ├── metrics.py    # Prometheus counters, queue gauge collector, /metrics server (see Metrics)
 │   │   │   ├── redis_client.py # Shared Redis client
 │   │   │   ├── schema.py     # Is the DB schema at/past this code's Alembic head? (readiness checks)
 │   │   │   ├── storage.py    # S3-compatible storage operations
@@ -78,6 +80,7 @@ lumios/
 │   │   ├── security.py       # @login_required, @require_role, @require_api_auth, @require_api_role
 │   │   ├── worker.py         # Procrastinate app, queues (default/video/photo), tasks, schema wait + probe state
 │   │   ├── tracing.py        # @traced decorator for OpenTelemetry spans
+│   │   ├── gunicorn_conf.py # Gunicorn hooks: /metrics server in the master, multiprocess cleanup
 │   │   └── gunicorn_logging.conf
 │   ├── Dockerfile            # Multi-stage: builder + python-slim runtime
 │   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
@@ -150,7 +153,7 @@ python3 /entrypoint.py worker --queue video --concurrency 1   # run a pipeline's
 python -m procrastinate --app=worker.worker_app shell         # inspect/retry jobs (from app/)
 
 # CLI commands (registered in main.py)
-flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 1 year
+flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 30 days (`ACCOUNT_RETENTION_DAYS` in config.py)
 flask purge-audit-logs                   # Purge audit logs older than 90 days
 flask purge-notifications                # Purge notifications seen more than NOTIFICATION_RETENTION_DAYS (90) days ago
 flask apply-agb-acceptance               # Apply AGB acceptance after effective date (manual run; the default worker does it daily at 03:00 UTC)
@@ -240,8 +243,11 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `OTEL_SERVICE_NAME` | `lumios-backend` | Service name reported to tracing |
 | `OTEL_SERVICE_VERSION` | `$GIT_HASH` | Service version reported to tracing |
 | `VIDEO_JOB_TIMEOUT_SECONDS` | `600` | Upper bound for one ffmpeg call of a video job; a hung process is killed and the job retried |
+| `GDPR_EXPORT_ARCHIVE_MAX_GIB` | `50` | GDPR exports are split into ZIP files of at most about this size (1–70; one file can go past it by one photo or video) (Helm: `backend.gdprExportArchiveMaxGib`) |
 | `NOTIFICATION_RETENTION_DAYS` | `90` | Notifications seen (`seen_at`) longer ago than this are deleted by the daily `flask purge-notifications` CronJob; unseen ones are kept (Helm: `backend.notificationRetentionDays`) |
 | `WORKER_JOB_RETENTION_DAYS` | `30` | Finished Procrastinate jobs (`succeeded`, `failed`, `cancelled`, `aborted`) and their events are deleted by the daily `clean_old_jobs` task once the job finished this many days ago (Helm: `backend.jobRetentionDays`) |
+| `METRICS_PORT` | `9090` | Port of the Prometheus `/metrics` server of the backend (Gunicorn master) and of every worker pod; never routed by an Ingress (Helm: `metrics.port`) |
+| `PROMETHEUS_MULTIPROC_DIR` | `/dev/shm/prometheus` | Set and emptied by `entrypoint.py` before Gunicorn starts; the Gunicorn workers write their counters there. Unset for the worker pods (one process each) |
 | `INIT_ADMIN_PASSWORD` | random | Password of the seeded admin; generated (16 chars, letters, digits and `!@#\$%&*`) if empty |
 | `MIN_PASSWORD_LENGTH` | `8` | Minimum password length |
 | `PASSWORD_HASHER_TIME_COST` | `2` | Argon2id time cost |
@@ -339,7 +345,7 @@ The `watermark_run_*` columns hold the progress of the last watermark run (see P
 **agb_updates** — `id, version, summary, notified_at (indexed), effective_at, applied_at`
 
 ### Rules
-- `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 1 year via `flask purge-deleted-accounts`.
+- `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 30 days (`ACCOUNT_RETENTION_DAYS`, `config.py`) via `flask purge-deleted-accounts`; until then `/admin/users` lists soft-deleted users with a `Deleted` badge and their purge date (only the GDPR export is offered for them).
 - `archived_at` on libraries is currently not set by any lifecycle job (the column exists, nothing populates it; issue #435 was closed as not planned). The object storage provider has no storage tiers, so there is no lifecycle rule either; the column stays unused.
 - Audit logs retain for 90 days then are purged via `flask purge-audit-logs` (IP address is personal data under GDPR).
 - Seen notifications are deleted `NOTIFICATION_RETENTION_DAYS` (90) days after `seen_at` by `flask purge-notifications`; unseen notifications are kept.
@@ -458,7 +464,8 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 |---|---|---|---|
 | `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only) |
 | `video` | `worker-video` | 1 | `process_video`: ffmpeg probe + thumbnail |
-| `photo` | `worker-photo` | 1 | `process_photo` (thumbnail + watermarked preview of an uploaded photo, 3 runs) and `apply_library_watermark` (fan-out of a watermark run), see Photo processing; `generate_library_cover` (see Library covers) |
+| `photo` | `worker-photo` | 1 | `process_photo` (thumbnail + watermarked preview of an uploaded photo, 3 runs) and `apply_library_watermark` (fan-out of a watermark run), see Photo processing; `generate_library_cover` (see Library covers); `gdpr_export` (`services/gdpr_export.py`: JSON files + photo and video objects read with `iter_object_chunks`, ZIP from `stream_zip`, split into ZIPs `gdpr-exports/<id>/<ts>-partNN.zip` of at most about `GDPR_EXPORT_ARCHIVE_MAX_GIB` (50) GiB each (the split happens between two files; the JSON files are always in `part01`), each uploaded with `storage.upload_stream` in fixed 8 MiB parts, so memory stays at one part (10,000 parts = 78 GiB per ZIP); duplicate member names get a ` (n)` counter that never collides with a real name, across all parts); the read transaction ends before the upload; member names are sanitised basenames; only a missing object (`NoSuchKey`/404) is skipped with a warning, any other read error fails the run; unfinished multipart uploads of the export's parts (a run killed hard) are aborted before the upload, and parts of an earlier failed run that this run did not rewrite are deleted after it, and the parts this run stored are deleted when a later part fails; each photo or video gets one member name shared by all its variants; the next object is opened only once its ZIP is known to take it; the audit log line names every part; 3 runs (8 when the earlier runs were only cut off by a dead worker, `WorkerStalled`, e.g. a rollout), a user that no longer exists fails the job at once (`GdprExportUserMissing`, not retried), `lock`/`queueing_lock` `gdpr-export-<user_id>`; audit `gdpr_export` written only by the job, after a successful upload (no IP; the route writes none); pod grace period 120 s, too short for a large export, which then restarts from `part01`) |
+
 
 - **Code:** `app/worker.py` holds the `procrastinate.App` (`worker_app`), the queue names and the tasks. A task runs inside the Flask app context (`get_flask_app()`). Enqueue from a request with `process_video_task.configure(...).defer(...)` after `open_for_defer()`; import `worker` lazily inside the function, `worker.py` imports the services. `open_for_defer()` is a no-op inside a worker (the app is already open asynchronously there), so a job can queue another job (`process_photo` queues the cover).
 - **Retries:** `process_video` runs at most `VIDEO_MAX_RUNS` (3) times with backoff (7 s, then 11 s). Errors are not swallowed in the service: the exception reaches the worker, which retries. After the last run the job stays in status `failed` (the dead letter, never deleted) and the video is marked `failed`.
@@ -485,6 +492,18 @@ The user-facing mails (registration, activation, gallery finished, account cance
 `services/covers.py` builds the small cover shown on the photographer's library list. The `generate_library_cover(library_id)` job (queue `photo`) reads only `previews/` objects (watermarked, never originals) of the newest non-deleted images (`created_at DESC, id DESC`): 4 or more usable previews give a 640×400 JPEG as 2×2 grid (centre-cropped cells), 1–3 give the newest one full size. Only `ready` photos are candidates. Each preview is shrunk to 640×400 while it is decoded, so the cover job stays small. A missing or undecodable preview is skipped; a library without any image gets `cover_key = NULL` (the SPA shows the icon placeholder) and the old object is deleted, while a library whose candidates are all unusable keeps its current cover (warning logged). Each run writes a fresh key `covers/cover-<8 hex>.jpg`, commits `libraries.cover_key`, then deletes the previous object, so a cached URL never shows a half-written file. `cover_url` (presigned) is returned by `GET /api/v1/libraries` and `GET /api/v1/public/libraries/<uuid>`; the key itself is never exposed.
 
 The job is enqueued by `enqueue_library_cover()` (best effort, never fails the caller, call it after the commit) at the end of every successful `process_photo` job (so the cover is built after the previews exist; the upload routes no longer queue it), and after an image delete. `lock` and `queueing_lock` are `library-cover-<id>` and `schedule_in` is 30 s, so a burst of changes gives one job. Retries and the `/admin/workers` error line work like the video job (3 runs, `COVER_MAX_RUNS`); the admin target is the library id. `flask purge-deleted-accounts` deletes the cover object.
+
+### Metrics
+
+Prometheus metrics (`services/metrics.py`, `prometheus_client`) are served on `METRICS_PORT` (9090), never on 8080: the Flask app has no `/metrics` route. The backend runs Gunicorn with `-c /app/gunicorn_conf.py`; its `when_ready` hook serves the counters of all workers, summed from `PROMETHEUS_MULTIPROC_DIR`, from the master, `child_exit` marks a dead worker. Only Counters are used in the request path (Info and Enum do not work in multiprocess mode). Every worker pod serves its own registry (`entrypoint.py worker`). The chart exposes the port as `metrics` on the backend Service and on the headless `<release>-workers-metrics` Service (selects the pod label `lumios.at/metrics: worker`).
+
+- `lumios_logins_total{result=success|failure|locked}`: password and Google logins (API and template routes); `locked` = refused while the client IP is blocked. `lumios_login_lockouts_total`: IPs that reached `FAILED_LOGIN_MAX_ATTEMPTS`
+- `lumios_uploads_total{kind=image|video,source=photographer|customer}` and `lumios_upload_bytes_total{kind,source}`: stored image uploads, finalized video uploads (video bytes are the size declared at init; a concurrent second finalize is not counted)
+- `lumios_share_link_views_total`: first page of `GET /api/v1/public/libraries/<uuid>`
+- `lumios_job_failures_total{queue,task}` (every worker pod): job runs that raised (not stalled recoveries)
+- `worker-default` pod only, read from the database at most every 15 s (`QueueCollector`, `services/workers.py::queue_metrics`): `lumios_jobs{queue,state}`, `lumios_job_oldest_queued_age_seconds{queue}` (0 when nothing waits), `lumios_worker_pods_alive{queue}`
+
+No label carries personal data (IP, email, library uuid, user id). Add a counter in `services/metrics.py` with a never-raising `record_*` helper and call it once the action succeeded (after the commit where the action writes to the database). Every known label combination starts at 0 (`init_series()` at import for logins and uploads; each worker pod creates its queue's `lumios_job_failures_total` series via `worker.init_failure_metrics`, list in `FAILURE_COUNTED_TASKS`), so `increase()` alerts see the first event after a restart: add the labels of a new counter there.
 
 ### Backups on the admin pages
 
@@ -607,7 +626,7 @@ GET/POST /admin/set_password/<id>
 POST /admin/user_delete/<id>
 POST /admin/user_activate/<id>                      # Activate a pending user (clears token, audit user_activated)
 POST /admin/user_resend_activation/<id>             # Fresh 72 h token + mail for a pending user (audit activation_token_resent)
-POST /admin/user_gdpr_export/<user_id>
+POST /admin/user_gdpr_export/<user_id>              # Queues a `gdpr_export` job (ZIPs streamed to `gdpr-exports/<id>/<ts>-partNN.zip`); the job writes the `gdpr_export` audit row after the upload
 GET  /admin/support
 GET  /admin/support/<ticket_id>
 POST /admin/support/<ticket_id>/comment
@@ -672,10 +691,12 @@ tests/
 ├── test_photos.py            # services/images.py photo pipeline: process_photo, idempotency, logo, watermark runs and fan-out
 ├── test_entrypoint.py
 ├── test_feedback.py
+├── test_gdpr_export.py       # services/gdpr_export.py: archive content, skipped objects, audit log, enqueue, bounded memory
 ├── test_health.py
 ├── test_login_protection.py
 ├── test_mail.py
 ├── test_mail_texts.py        # mail catalogue parity (every mail/field in every language, same placeholders)
+├── test_metrics.py           # counters at their call sites, QueueCollector, gunicorn_conf hooks, no /metrics on 8080
 ├── test_migrations.py
 ├── test_models.py
 ├── test_procrastinate_schema.py
@@ -778,7 +799,7 @@ lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumio
 - Application data (database, object storage) lives on Hetzner in the EU
 - Audit logs contain IP address → personal data → purge after 90 days
 - Customer sessions are anonymous — no name or email collected
-- Photographer right-to-erasure: soft-delete → hard-delete after 1 year
+- Photographer right-to-erasure: soft-delete → hard-delete after 30 days
 - AGB (Terms of Service) acceptance tracked per user (`agb_accepted_at`, `agb_version`)
 - DPAs required with the processors in use: Hetzner, Cloudflare, Brevo, Sentry, and Google Cloud for the off-site backups (#411). All are listed in `landingpage/src/datenschutz.html` and `avv.html`; keep them in step when a processor changes
 - Privacy policy + Impressum pages required before go-live
