@@ -22,7 +22,7 @@ from datetime import datetime as _datetime
 
 import pytest
 from unittest.mock import patch
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from models import (
     db,
@@ -1410,3 +1410,239 @@ class TestPublicLibraryLazyLoading:
 
         assert res.status_code == 200
         assert len(res.get_json()["images"]) == 5
+
+
+# ---------------------------------------------------------------------------
+# Owner account state: share links of deleted or deactivated accounts (#653)
+# ---------------------------------------------------------------------------
+
+OWNER_STATES = {
+    "deleted": {"active": False, "deleted_at": _datetime(2024, 1, 1)},
+    # admin user_edit can tick "active" again without clearing deleted_at,
+    # so the deletion check must block a share link on its own
+    "deleted_active": {"active": True, "deleted_at": _datetime(2024, 1, 1)},
+    "inactive": {"active": False, "deleted_at": None},
+}
+
+
+def _set_owner_state(user, state):
+    for field, value in OWNER_STATES[state].items():
+        setattr(user, field, value)
+    db.session.commit()
+
+
+@pytest.fixture
+def owner_library(photographer):
+    """A public library with downloads and customer uploads enabled, one image
+    and one ready video, so every public route would succeed for an active
+    owner."""
+    lib = Library(
+        user_id=photographer.id,
+        name="Owner State Gallery",
+        is_private=False,
+        download_enabled=True,
+        public_upload_enabled=True,
+    )
+    db.session.add(lib)
+    db.session.commit()
+    img = Image(
+        library_id=lib.id,
+        s3_key="owner-state.jpg",
+        original_filename="owner-state.jpg",
+        content_type="image/jpeg",
+        size=1024,
+        width=100,
+        height=100,
+        customer_state=CustomerState.liked,
+    )
+    db.session.add(img)
+    db.session.commit()
+    _add_video(lib, status=VideoProcessingStatus.ready)
+    return lib
+
+
+def _owner_state_requests(client, lib):
+    """One request per public library route, as (name, callable)."""
+    img = db.session.execute(select(Image).where(Image.library_id == lib.id)).scalar_one()
+    lib_url = f"{BASE}/libraries/{lib.uuid}"
+    return [
+        ("view", lambda: client.get(lib_url)),
+        (
+            "image_state",
+            lambda: client.patch(
+                f"{lib_url}/images/{img.uuid}/state", json={"customer_state": "liked"}
+            ),
+        ),
+        (
+            "video_state",
+            lambda: client.patch(
+                f"{lib_url}/videos/{PUBLIC_VIDEO_UUID}/state", json={"customer_state": "liked"}
+            ),
+        ),
+        ("finish", lambda: client.post(f"{lib_url}/finish")),
+        ("image_download", lambda: client.get(f"{lib_url}/images/{img.uuid}/download")),
+        (
+            "video_download",
+            lambda: client.get(f"{lib_url}/videos/{PUBLIC_VIDEO_UUID}/download"),
+        ),
+        ("zip_download", lambda: client.get(f"{lib_url}/download")),
+        (
+            "image_upload",
+            lambda: client.post(
+                f"{lib_url}/images",
+                data={"file": (_io.BytesIO(_make_jpeg_bytes()), "p.jpg", "image/jpeg")},
+                content_type="multipart/form-data",
+            ),
+        ),
+        (
+            "video_init",
+            lambda: client.post(
+                f"{lib_url}/videos/init",
+                json={"filename": "v.mp4", "content_type": "video/mp4", "size": 5000},
+            ),
+        ),
+        (
+            "video_finalize",
+            lambda: client.post(f"{lib_url}/videos/{PUBLIC_VIDEO_UUID}/finalize"),
+        ),
+        ("video_status", lambda: client.get(f"{lib_url}/videos/{PUBLIC_VIDEO_UUID}")),
+    ]
+
+
+@pytest.mark.usefixtures("video_enabled")
+class TestOwnerAccountState:
+    """Share links stop working once the owner's account is deleted or
+    deactivated: every public library route answers the same 404 as for an
+    unknown UUID."""
+
+    @pytest.mark.parametrize("state", sorted(OWNER_STATES))
+    def test_every_public_route_returns_404(self, client, owner_library, photographer, state):
+        _set_owner_state(photographer, state)
+        with _patch("blueprints.api.public.storage"), _patch(
+            "services.images.storage"
+        ), _patch("services.videos.storage"), _patch(
+            "blueprints.api.public.notify_gallery_finished"
+        ):
+            for name, send in _owner_state_requests(client, owner_library):
+                res = send()
+                assert res.status_code == 404, name
+                assert res.get_json() == {"error": "Library not found"}, name
+
+    def test_view_with_active_owner_returns_200(self, client, owner_library):
+        with _patch("services.storage.get_presigned_url", return_value="http://x/y"):
+            res = client.get(f"{BASE}/libraries/{owner_library.uuid}")
+        assert res.status_code == 200
+
+    @pytest.mark.parametrize("state", sorted(OWNER_STATES))
+    def test_view_returns_404(self, client, owner_library, photographer, state):
+        _set_owner_state(photographer, state)
+        res = client.get(f"{BASE}/libraries/{owner_library.uuid}")
+        assert res.status_code == 404
+        assert res.get_json() == {"error": "Library not found"}
+
+    @pytest.mark.parametrize("state", sorted(OWNER_STATES))
+    def test_cached_page_is_not_served_and_no_view_recorded(
+        self, client, owner_library, photographer, state
+    ):
+        _set_owner_state(photographer, state)
+        cached = {"library": {"uuid": owner_library.uuid}, "images": []}
+        with _patch("blueprints.api.public.cache_get", return_value=cached), _patch(
+            "blueprints.api.public._record_library_view"
+        ) as record:
+            res = client.get(f"{BASE}/libraries/{owner_library.uuid}")
+        assert res.status_code == 404
+        record.assert_not_called()
+
+    @pytest.mark.parametrize("state", sorted(OWNER_STATES))
+    def test_link_stops_working_after_owner_change(
+        self, client, owner_library, photographer, state
+    ):
+        url = f"{BASE}/libraries/{owner_library.uuid}"
+        with _patch("services.storage.get_presigned_url", return_value="http://x/y"):
+            assert client.get(url).status_code == 200
+            _set_owner_state(photographer, state)
+            assert client.get(url).status_code == 404
+
+    @pytest.mark.parametrize("state", sorted(OWNER_STATES))
+    def test_image_download_returns_404(self, client, owner_library, photographer, state):
+        _set_owner_state(photographer, state)
+        img = db.session.execute(
+            select(Image).where(Image.library_id == owner_library.id)
+        ).scalar_one()
+        with _patch("blueprints.api.public.storage") as st:
+            res = client.get(f"{BASE}/libraries/{owner_library.uuid}/images/{img.uuid}/download")
+        assert res.status_code == 404
+        assert not st.method_calls
+
+    @pytest.mark.parametrize("state", sorted(OWNER_STATES))
+    def test_zip_download_returns_404(self, client, owner_library, photographer, state):
+        _set_owner_state(photographer, state)
+        with _patch("services.storage.iter_object_chunks") as chunks:
+            res = client.get(f"{BASE}/libraries/{owner_library.uuid}/download")
+        assert res.status_code == 404
+        chunks.assert_not_called()
+
+    @pytest.mark.parametrize("state", sorted(OWNER_STATES))
+    def test_image_upload_returns_404_and_stores_nothing(
+        self, client, owner_library, photographer, state
+    ):
+        _set_owner_state(photographer, state)
+        with _patch("services.images.storage") as st:
+            res = client.post(
+                f"{BASE}/libraries/{owner_library.uuid}/images",
+                data={"file": (_io.BytesIO(_make_jpeg_bytes()), "p.jpg", "image/jpeg")},
+                content_type="multipart/form-data",
+            )
+        assert res.status_code == 404
+        assert not st.method_calls
+        count = db.session.scalar(
+            select(func.count()).select_from(Image).where(Image.library_id == owner_library.id)
+        )
+        assert count == 1
+
+    @pytest.mark.parametrize("state", sorted(OWNER_STATES))
+    def test_video_init_returns_404_and_creates_no_row(
+        self, client, owner_library, photographer, state
+    ):
+        _set_owner_state(photographer, state)
+        with _patch("services.videos.storage") as st:
+            res = client.post(
+                f"{BASE}/libraries/{owner_library.uuid}/videos/init",
+                json={"filename": "v.mp4", "content_type": "video/mp4", "size": 5000},
+            )
+        assert res.status_code == 404
+        assert not st.method_calls
+        count = db.session.scalar(
+            select(func.count()).select_from(Video).where(Video.library_id == owner_library.id)
+        )
+        assert count == 1
+
+    @pytest.mark.parametrize("state", sorted(OWNER_STATES))
+    def test_state_and_finish_leave_library_untouched(
+        self, client, owner_library, photographer, state
+    ):
+        _set_owner_state(photographer, state)
+        img = db.session.execute(
+            select(Image).where(Image.library_id == owner_library.id)
+        ).scalar_one()
+        res = client.patch(
+            f"{BASE}/libraries/{owner_library.uuid}/images/{img.uuid}/state",
+            json={"customer_state": "none"},
+        )
+        assert res.status_code == 404
+        with _patch("blueprints.api.public.notify_gallery_finished") as notify:
+            res = client.post(f"{BASE}/libraries/{owner_library.uuid}/finish")
+        assert res.status_code == 404
+        notify.assert_not_called()
+        db.session.expire_all()
+        assert img.customer_state == CustomerState.liked
+        assert db.session.get(Library, owner_library.id).finished_at is None
+
+    def test_reactivated_owner_restores_link(self, client, owner_library, photographer):
+        _set_owner_state(photographer, "inactive")
+        url = f"{BASE}/libraries/{owner_library.uuid}"
+        assert client.get(url).status_code == 404
+        photographer.active = True
+        db.session.commit()
+        with _patch("services.storage.get_presigned_url", return_value="http://x/y"):
+            assert client.get(url).status_code == 200
