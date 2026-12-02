@@ -50,6 +50,9 @@ const EXACT: Record<string, string> = {
   "rating is required": "errors.ratingRequired",
   "Account deactivated": "errors.accountDeactivated",
   "Token expired": "errors.sessionExpired",
+  "Image dimensions too large": "errors.imageDimensionsTooLarge",
+  "A watermark run is already in progress": "errors.watermarkRunActive",
+  "Could not start the watermark run. Please try again.": "errors.watermarkRunNotStarted",
 };
 
 const CODES: Record<string, string> = {
