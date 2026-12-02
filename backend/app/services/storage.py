@@ -305,6 +305,58 @@ def delete_object(key: str) -> None:
     _client.delete_object(Bucket=S3_BUCKET, Key=key)
 
 
+def delete_prefix(prefix: str) -> int:
+    """Delete every object whose key starts with prefix; return the number of keys deleted.
+
+    The prefix must end in "/" so that "gdpr-exports/12/" never matches
+    "gdpr-exports/123/". One DeleteObjects call per listing page (at most 1000 keys,
+    the same limit as DeleteObjects).
+    """
+    if not prefix or not prefix.endswith("/") or prefix == "/":
+        raise ValueError("prefix must be non-empty and end in '/'")
+    log = logging.getLogger(__name__)
+    deleted = 0
+    paginator = _client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=prefix):
+        keys = [obj["Key"] for obj in page.get("Contents", [])]
+        if not keys:
+            continue
+        try:
+            response = _client.delete_objects(
+                Bucket=S3_BUCKET,
+                Delete={"Objects": [{"Key": k} for k in keys], "Quiet": True},
+            )
+        except ClientError as exc:
+            # Some S3-compatible backends reject DeleteObjects (e.g. its checksum
+            # header): fall back to one DeleteObject call per key.
+            log.warning(
+                "delete_prefix: DeleteObjects rejected under %s (%s), deleting key by key",
+                prefix,
+                exc.response.get("Error", {}).get("Code"),
+            )
+            for key in keys:
+                try:
+                    _client.delete_object(Bucket=S3_BUCKET, Key=key)
+                    deleted += 1
+                except ClientError as key_exc:
+                    log.warning(
+                        "delete_prefix: key %s not deleted: %s",
+                        key,
+                        key_exc.response.get("Error", {}).get("Code"),
+                    )
+            continue
+        errors = response.get("Errors", []) if isinstance(response, dict) else []
+        for error in errors:
+            # Keys hold only ids; logged so an operator can delete them by hand.
+            log.warning(
+                "delete_prefix: key %s not deleted: %s",
+                error.get("Key"),
+                error.get("Code"),
+            )
+        deleted += len(keys) - len(errors)
+    return deleted
+
+
 def get_object_bytes(key: str) -> bytes:
     """Download an object from object storage and return its raw bytes."""
     response = _client.get_object(Bucket=S3_BUCKET, Key=key)
