@@ -19,7 +19,7 @@ import { publicApi, type PublicImage, type PublicLibraryPage } from "../api/publ
 import { setItemState } from "../public/customerState.ts";
 import {
   pendingUploadPollInterval,
-  startPendingUploads,
+  addPendingUploads,
   type PendingUploads,
 } from "../public/pendingUploads.ts";
 import { videosApi } from "../api/videos";
@@ -1373,7 +1373,7 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     }
     // One refresh for the whole batch instead of one per file (no grid jump meanwhile),
     // then a poll until the worker has processed the new photos.
-    setPendingUploads(startPendingUploads(uploadedPhotos));
+    setPendingUploads((current) => addPendingUploads(current, uploadedPhotos));
     queryClient.invalidateQueries({ queryKey: ["public-library", libraryUuid] });
   }
 

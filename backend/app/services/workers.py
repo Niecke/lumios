@@ -303,20 +303,36 @@ def retry_failed_job(job_id: int, admin_user_id: int) -> bool:
 
     from worker import open_for_defer, worker_app
 
-    open_for_defer()
-    worker_app.job_manager.retry_job_by_id(job_id, retry_at=datetime.now(timezone.utc))
-
+    # Switch the target back to processing and commit *before* the job is
+    # queued again: the worker may finish it (and commit ready) before this
+    # request ends, and a later commit of processing would overwrite that.
     target = _target(job["args"])
+    reset = None  # (row, previous status) to restore if the retry fails
     if job["task_name"] == "process_video" and target:
         video = db.session.execute(
             select(Video).where(Video.uuid == target)
         ).scalar_one_or_none()
         if video is not None:
+            reset = (video, video.processing_status)
             video.processing_status = VideoProcessingStatus.processing
     elif job["task_name"] == "process_photo" and target and not (job["args"] or {}).get("run_id"):
         image = db.session.get(Image, int(target))
         if image is not None and image.processing_status == ImageProcessingStatus.failed:
+            reset = (image, image.processing_status)
             image.processing_status = ImageProcessingStatus.processing
+    db.session.commit()
+
+    try:
+        open_for_defer()
+        worker_app.job_manager.retry_job_by_id(job_id, retry_at=datetime.now(timezone.utc))
+    except Exception:
+        db.session.rollback()
+        if reset is not None:
+            row, previous = reset
+            row.processing_status = previous
+            db.session.commit()
+        raise
+
     db.session.execute(delete(WorkerJobError).where(WorkerJobError.job_id == job_id))
     write_audit_log(
         AuditLogType.worker_job_retried,

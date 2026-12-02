@@ -299,3 +299,17 @@ class TestLibraryWatermarkRunState:
         )
         assert lib.watermark_run_state() == expected
         assert lib.to_dict()["watermark_run"] == expected
+
+    @pytest.mark.parametrize("hours, active", [(5, True), (7, False)])
+    def test_unfinished_run_older_than_stale_limit_is_not_active(self, hours, active):
+        """A lost job must not keep the run (button disabled, SPA polling) active."""
+        from datetime import datetime, timedelta, timezone
+
+        lib = self._library(
+            watermark_run_id="run",
+            watermark_run_total=3,
+            watermark_run_done=1,
+            watermark_run_failed=0,
+            watermark_run_started_at=datetime.now(timezone.utc) - timedelta(hours=hours),
+        )
+        assert lib.watermark_run_state()["active"] is active

@@ -7,7 +7,7 @@ import logging
 import os
 import uuid as uuid_module
 import zlib
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from flask import current_app
 from PIL import Image as PilImage, ImageDraw, ImageFont, ImageOps
@@ -61,8 +61,6 @@ MAX_IMAGE_PIXELS = PilImage.MAX_IMAGE_PIXELS or 89_478_485
 # EXIF Orientation values that rotate by 90/270 degrees (width and height swap)
 _ORIENTATION_SWAPS_AXES = frozenset({5, 6, 7, 8})
 
-# An active watermark run older than this is considered lost and may be restarted
-WATERMARK_RUN_STALE_AFTER = timedelta(hours=6)
 
 def invalidate_watermark_previews(library_id: int) -> None:
     """Drop all cached watermark previews (and their index) of a library."""
@@ -680,6 +678,9 @@ def enqueue_process_photo(
 def _to_8bit(pil_img: PilImage.Image) -> PilImage.Image:
     """Scale a 16/32-bit integer image (16-bit grayscale PNG) to 8-bit L.
 
+    point() keeps the I;16 mode (values 0-255), so the result is converted to L
+    explicitly.
+
     A plain convert("RGB") clips every value above 255 to white. Other modes
     are returned as they are; the input is closed when a new image is made.
     """
@@ -692,6 +693,10 @@ def _to_8bit(pil_img: PilImage.Image) -> PilImage.Image:
     else:
         return pil_img
     pil_img.close()
+    if scaled.mode != "L":
+        as_l = scaled.convert("L")
+        scaled.close()
+        scaled = as_l
     return scaled
 
 
@@ -818,10 +823,6 @@ def record_watermark_run_result(library_id: int, run_id: str, ok: bool) -> None:
     db.session.commit()
 
 
-def _utc(dt: datetime) -> datetime:
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
 def _image_count(library_id: int) -> int:
     return db.session.scalar(
         select(func.count(Image.id)).where(
@@ -833,9 +834,10 @@ def _image_count(library_id: int) -> int:
 def start_library_watermark_run(library: "Library") -> dict | None:
     """Start a new watermark run for a library and return its state.
 
-    Returns None (and changes nothing) while another run is active, unless that
-    run started more than WATERMARK_RUN_STALE_AFTER ago: a lost job must never
-    block re-applying the watermark for good.
+    Returns None (and changes nothing) while another run is active. A run that
+    started more than WATERMARK_RUN_STALE_AFTER ago is not active
+    (Library.watermark_run_state): a lost job must never block re-applying the
+    watermark for good.
     """
     locked = db.session.execute(
         select(Library)
@@ -845,12 +847,7 @@ def start_library_watermark_run(library: "Library") -> dict | None:
     ).scalar_one()
     state = locked.watermark_run_state()
     now = datetime.now(timezone.utc)
-    if (
-        state is not None
-        and state["active"]
-        and locked.watermark_run_started_at is not None
-        and now - _utc(locked.watermark_run_started_at) < WATERMARK_RUN_STALE_AFTER
-    ):
+    if state is not None and state["active"]:
         db.session.commit()  # release the row lock
         return None
 

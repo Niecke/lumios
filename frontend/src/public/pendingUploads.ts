@@ -23,6 +23,22 @@ export function startPendingUploads(
 }
 
 /**
+ * Adds a new upload batch to the photos still awaited: the earlier batch keeps
+ * being waited for, and the deadline moves to now + maxMs. A batch without
+ * photos (only videos) leaves the current wait as it is.
+ */
+export function addPendingUploads(
+  current: PendingUploads | null,
+  uuids: string[],
+  now = Date.now(),
+  maxMs = PENDING_UPLOAD_MAX_MS
+): PendingUploads | null {
+  if (uuids.length === 0) return current;
+  const earlier = current !== null && now < current.until ? current.uuids : [];
+  return startPendingUploads([...new Set([...earlier, ...uuids])], now, maxMs);
+}
+
+/**
  * True while the gallery should keep polling: some uploaded photo is not in the
  * loaded pages yet (new photos come first, so they land on page 1) and the
  * time is not up.

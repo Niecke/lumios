@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   PENDING_UPLOAD_MAX_MS,
   PENDING_UPLOAD_POLL_MS,
+  addPendingUploads,
   isAwaitingUploads,
   pendingUploadPollInterval,
   startPendingUploads,
@@ -70,4 +71,26 @@ test("the poll interval grows with the loaded pages (rate limit 30/min)", () => 
     3 * PENDING_UPLOAD_POLL_MS
   );
   assert.equal(pendingUploadPollInterval(pending, [page([mk("a")])], 1), false);
+});
+
+test("a second batch adds to the first and extends the deadline", () => {
+  const first = startPendingUploads(["a", "b"], 1000);
+  const both = addPendingUploads(first, ["c"], 5000);
+  assert.deepEqual(both, { uuids: ["a", "b", "c"], until: 5000 + PENDING_UPLOAD_MAX_MS });
+  assert.equal(isAwaitingUploads(both, [page([mk("c")])], 6000), true);
+  assert.equal(isAwaitingUploads(both, [page([mk("a"), mk("b"), mk("c")])], 6000), false);
+});
+
+test("a batch without photos keeps waiting for the earlier one", () => {
+  const first = startPendingUploads(["a"], 1000);
+  assert.equal(addPendingUploads(first, [], 2000), first);
+  assert.equal(addPendingUploads(null, [], 2000), null);
+});
+
+test("an expired wait is not carried into the next batch", () => {
+  const first = startPendingUploads(["a"], 0);
+  assert.deepEqual(addPendingUploads(first, ["b"], PENDING_UPLOAD_MAX_MS + 1), {
+    uuids: ["b"],
+    until: 2 * PENDING_UPLOAD_MAX_MS + 1,
+  });
 });

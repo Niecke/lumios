@@ -2,7 +2,7 @@ from flask_sqlalchemy import SQLAlchemy
 from password_handler import hash_password, password_hasher
 from argon2.exceptions import VerifyMismatchError
 from config import MIN_PASSWORD_LENGTH, SUBSCRIPTION_LIMITS
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from flask_migrate import Migrate
 import enum
 import uuid as uuid_module
@@ -28,6 +28,10 @@ class UUIDBinary(TypeDecorator):
             return None
         return uuid_module.UUID(bytes=bytes(value))
 
+
+
+# An unfinished watermark run older than this is considered lost (not active)
+WATERMARK_RUN_STALE_AFTER = timedelta(hours=6)
 
 db = SQLAlchemy()
 migrate = Migrate()
@@ -208,11 +212,26 @@ class Library(db.Model):
             "watermark_run": self.watermark_run_state(),
         }
 
+    def watermark_run_is_stale(self, now: datetime | None = None) -> bool:
+        """True once the last run started more than WATERMARK_RUN_STALE_AFTER ago.
+
+        A stale run counts as lost: it is no longer active, so it never blocks
+        re-applying the watermark (or keeps the SPA polling) for good.
+        """
+        started = self.watermark_run_started_at
+        if started is None:
+            return False
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        now = now or datetime.now(timezone.utc)
+        return now - started >= WATERMARK_RUN_STALE_AFTER
+
     def watermark_run_state(self) -> dict | None:
         """Progress of the last watermark run, or None before the first one.
 
         done + failed is clamped to total: a job retried after it had already
-        counted (dead worker) must not push the run past 100 %.
+        counted (dead worker) must not push the run past 100 %. A run older than
+        WATERMARK_RUN_STALE_AFTER is not active, even if it never completed.
         """
         if self.watermark_run_id is None:
             return None
@@ -223,7 +242,7 @@ class Library(db.Model):
             "total": total,
             "done": done,
             "failed": failed,
-            "active": done + failed < total,
+            "active": done + failed < total and not self.watermark_run_is_stale(),
         }
 
 

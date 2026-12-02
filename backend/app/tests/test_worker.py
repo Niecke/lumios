@@ -1212,6 +1212,76 @@ class TestPhotoJob:
         _run_worker("photo")
         assert _image_status(image_id) == ImageProcessingStatus.ready
 
+    def test_admin_retry_never_overwrites_a_photo_the_worker_finished(
+        self, photo_library, photo_storage
+    ):
+        """The worker may finish the retried job before the admin request ends."""
+        from models import ImageProcessingStatus
+        from services import workers
+        from services.images import enqueue_process_photo
+
+        image_id = _add_photo(photo_library)
+        enqueue_process_photo(image_id)
+        photo_storage.get_object_bytes.side_effect = OSError("storage down")
+        _run_worker("photo")
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _make_due()
+            _run_worker("photo")
+        (job,) = _photo_jobs()
+        admin = User(email="admin-photo-race@test.com", active=True)
+        db.session.add(admin)
+        db.session.commit()
+
+        seen = {}
+
+        def worker_finishes_at_once(job_id, retry_at):
+            # Another connection, like the worker: processing must already be
+            # committed, and the worker's ready must survive the request.
+            with db.engine.begin() as conn:
+                seen["status"] = conn.execute(
+                    text("SELECT processing_status FROM image WHERE id = :id"),
+                    {"id": image_id},
+                ).scalar_one()
+                conn.execute(
+                    text("UPDATE image SET processing_status = 'ready' WHERE id = :id"),
+                    {"id": image_id},
+                )
+
+        with patch.object(
+            worker.worker_app.job_manager, "retry_job_by_id", side_effect=worker_finishes_at_once
+        ):
+            assert workers.retry_failed_job(job["id"], admin.id) is True
+
+        assert seen["status"] == "processing"
+        db.session.expire_all()
+        assert _image_status(image_id) == ImageProcessingStatus.ready
+
+    def test_admin_retry_restores_failed_when_queueing_fails(self, photo_library, photo_storage):
+        from models import ImageProcessingStatus
+        from services import workers
+        from services.images import enqueue_process_photo
+
+        image_id = _add_photo(photo_library)
+        enqueue_process_photo(image_id)
+        photo_storage.get_object_bytes.side_effect = OSError("storage down")
+        _run_worker("photo")
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _make_due()
+            _run_worker("photo")
+        (job,) = _photo_jobs()
+        admin = User(email="admin-photo-fail@test.com", active=True)
+        db.session.add(admin)
+        db.session.commit()
+
+        with patch.object(
+            worker.worker_app.job_manager, "retry_job_by_id", side_effect=RuntimeError("boom")
+        ):
+            with pytest.raises(RuntimeError):
+                workers.retry_failed_job(job["id"], admin.id)
+
+        db.session.expire_all()
+        assert _image_status(image_id) == ImageProcessingStatus.failed
+
     def test_final_failure_in_a_run_keeps_image_ready_and_counts_failed(
         self, photo_library, photo_storage
     ):
