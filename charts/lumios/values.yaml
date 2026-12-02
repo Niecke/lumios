@@ -183,6 +183,8 @@ workers:
     concurrency: 4
     terminationGracePeriodSeconds: 30
     priorityClassName: ""
+    # /tmp emptyDir; exceeding it evicts the pod.
+    tmpSizeLimit: 64Mi
     resources:
       requests:
         cpu: 25m
@@ -198,6 +200,9 @@ workers:
     # A PriorityClass that must exist in the cluster (production:
     # deploy/flux/prod/priorityclass.yaml), below the backend and Postgres.
     priorityClassName: ""
+    # /tmp emptyDir: the original (MAX_VIDEO_FILE_SIZE, 200 MB) plus ffmpeg
+    # scratch, one job at a time. Exceeding it evicts the pod.
+    tmpSizeLimit: 512Mi
     resources:
       requests:
         cpu: 100m
@@ -210,6 +215,8 @@ workers:
     concurrency: 2
     terminationGracePeriodSeconds: 30
     priorityClassName: ""
+    # /tmp emptyDir; exceeding it evicts the pod.
+    tmpSizeLimit: 64Mi
     resources:
       requests:
         cpu: 50m
