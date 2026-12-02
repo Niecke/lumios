@@ -196,3 +196,88 @@ class TestSessionBackend:
 
         assert app.config["SESSION_TYPE"] == "redis"
         assert isinstance(app.session_interface, RedisSessionInterface)
+
+
+class TestSessionLifetime:
+    """Admin UI sessions end ADMIN_SESSION_LIFETIME_SECONDS after login and when
+    the password changes after login."""
+
+    def _backdate(self, user, seconds=3600):
+        from datetime import datetime, timedelta, timezone
+        from models import db
+
+        user.password_changed_at = datetime.now(timezone.utc) - timedelta(
+            seconds=seconds
+        )
+        db.session.commit()
+
+    def _assert_logged_out(self, client):
+        response = client.get("/change_password", follow_redirects=False)
+        assert response.status_code == 302
+        assert "/login" in response.location
+        with client.session_transaction() as sess:
+            assert "user_id" not in sess
+
+    def test_lifetime_is_eight_hours(self, app):
+        from datetime import timedelta
+
+        assert app.config["PERMANENT_SESSION_LIFETIME"] == timedelta(hours=8)
+
+    def test_login_stamps_auth_at(self, client, regular_user):
+        import time
+
+        before = int(time.time())
+        do_login(client, "user@test.com", "UserPass123!")
+        with client.session_transaction() as sess:
+            assert before <= sess["auth_at"] <= int(time.time())
+
+    def test_fresh_session_stays_logged_in(self, client, regular_user):
+        do_login(client, "user@test.com", "UserPass123!")
+        response = client.get("/change_password", follow_redirects=False)
+        assert response.status_code == 200
+
+    def test_session_older_than_lifetime_is_logged_out(self, app, client, regular_user):
+        self._backdate(regular_user, seconds=10 * 3600)
+        do_login(client, "user@test.com", "UserPass123!")
+        lifetime = int(app.config["PERMANENT_SESSION_LIFETIME"].total_seconds())
+        with client.session_transaction() as sess:
+            sess["auth_at"] -= lifetime + 1
+        self._assert_logged_out(client)
+
+    def test_session_just_inside_lifetime_stays(self, app, client, regular_user):
+        self._backdate(regular_user, seconds=10 * 3600)
+        do_login(client, "user@test.com", "UserPass123!")
+        lifetime = int(app.config["PERMANENT_SESSION_LIFETIME"].total_seconds())
+        with client.session_transaction() as sess:
+            sess["auth_at"] -= lifetime - 60
+        assert client.get("/change_password", follow_redirects=False).status_code == 200
+
+    def test_continuous_use_does_not_extend_session(self, app, client, regular_user):
+        self._backdate(regular_user, seconds=10 * 3600)
+        do_login(client, "user@test.com", "UserPass123!")
+        lifetime = int(app.config["PERMANENT_SESSION_LIFETIME"].total_seconds())
+        with client.session_transaction() as sess:
+            sess["auth_at"] -= lifetime - 30
+        # Using the session does not move auth_at forward
+        assert client.get("/change_password", follow_redirects=False).status_code == 200
+        with client.session_transaction() as sess:
+            sess["auth_at"] -= 31
+        self._assert_logged_out(client)
+
+    def test_session_without_auth_at_is_logged_out(self, client, regular_user):
+        do_login(client, "user@test.com", "UserPass123!")
+        with client.session_transaction() as sess:
+            del sess["auth_at"]
+        self._assert_logged_out(client)
+
+    def test_session_before_password_change_is_logged_out(self, client, regular_user):
+        from datetime import datetime, timedelta, timezone
+        from models import db
+
+        self._backdate(regular_user)
+        do_login(client, "user@test.com", "UserPass123!")
+        regular_user.password_changed_at = datetime.now(timezone.utc) + timedelta(
+            seconds=5
+        )
+        db.session.commit()
+        self._assert_logged_out(client)

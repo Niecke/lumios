@@ -90,6 +90,8 @@ FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 SECRET_KEY = os.getenv("SECRET_KEY")
 JWT_SECRET = os.getenv("JWT_SECRET")
 JWT_EXPIRY_SECONDS = int(os.getenv("JWT_EXPIRY_SECONDS", 3600))
+# Absolute lifetime of an admin UI session, counted from login (8 h)
+ADMIN_SESSION_LIFETIME_SECONDS = int(os.getenv("ADMIN_SESSION_LIFETIME_SECONDS", "28800"))
 RATELIMIT_ENABLED = os.getenv("RATELIMIT_ENABLED", "true").lower() not in (
     "false",
     "0",

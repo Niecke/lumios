@@ -2,6 +2,7 @@
 Tests for database models (User, Role) and the password handler module.
 """
 import pytest
+from datetime import datetime, timezone
 from config import SUBSCRIPTION_LIMITS
 from models import db, User, Role, SubscriptionType
 from password_handler import hash_password, verify_password
@@ -110,6 +111,48 @@ class TestUserModel:
         db.session.commit()
 
         assert user.verify_password("WrongPass1!") is False
+
+    def test_set_password_sets_password_changed_at(self):
+        user = User(email="changed@example.com", active=True)
+        assert user.password_changed_at is None
+        before = datetime.now(timezone.utc)
+        user.set_password("ChangedPass1!")
+        assert user.password_changed_at is not None
+        assert user.password_changed_at >= before
+        assert user.password_changed_at_epoch == int(
+            user.password_changed_at.timestamp()
+        )
+
+    def test_failed_set_password_keeps_password_changed_at(self):
+        user = User(email="short@example.com", active=True)
+        with pytest.raises(ValueError):
+            user.set_password("short")
+        assert user.password_changed_at is None
+
+    def test_rehash_in_verify_password_keeps_password_changed_at(self):
+        from argon2 import PasswordHasher
+
+        user = User(email="rehash@example.com", active=True)
+        # A hash made with other parameters than the configured ones needs a rehash
+        user.auth_string = PasswordHasher(time_cost=3, memory_cost=64, parallelism=1).hash(
+            "RehashPass1!"
+        )
+        changed = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        user.password_changed_at = changed
+        db.session.add(user)
+        db.session.commit()
+        old_hash = user.auth_string
+
+        assert user.verify_password("RehashPass1!") is True
+        db.session.commit()
+
+        assert user.auth_string != old_hash  # rehashed
+        assert user.password_changed_at == changed
+
+    def test_password_changed_at_epoch_treats_naive_as_utc(self):
+        user = User(email="naive@example.com", active=True)
+        user.password_changed_at = datetime(2020, 1, 1, 0, 0, 0)
+        assert user.password_changed_at_epoch == 1577836800
 
     def test_is_authenticated_active_user(self):
         user = User(email="active@example.com", active=True)

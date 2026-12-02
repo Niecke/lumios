@@ -2,6 +2,7 @@
 Shared authentication logic used by both the SSR admin blueprint and the JSON API.
 """
 
+import time
 from datetime import datetime, timezone
 from flask import session, current_app
 from sqlalchemy import select
@@ -107,6 +108,15 @@ def set_session(user: User) -> None:
     session.clear()
     session["user_id"] = user.id
     session["email"] = user.email
+    # Login time: the session ends ADMIN_SESSION_LIFETIME_SECONDS after it and
+    # when the password changes later (checked in main.load_current_user)
+    session["auth_at"] = int(time.time())
+
+
+def restamp_session() -> None:
+    """Move the current session's login time to now, so it survives the
+    password change its own user just made (other sessions stay revoked)."""
+    session["auth_at"] = int(time.time())
 
 
 def logout() -> None:

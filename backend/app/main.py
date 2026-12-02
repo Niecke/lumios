@@ -1,3 +1,5 @@
+import time
+from datetime import timedelta
 from flask import Flask, session
 from authlib.integrations.flask_client import OAuth
 from flask_cors import CORS
@@ -24,6 +26,7 @@ from config import (
     OTEL_EXPORTER_ENDPOINT,
     LANDINGPAGE_URL,
     RATELIMIT_ENABLED,
+    ADMIN_SESSION_LIFETIME_SECONDS,
 )
 from models import User
 from current_user import current_user
@@ -118,6 +121,11 @@ def create_app(test_config=None):
 
     app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
     app.config["RATELIMIT_ENABLED"] = RATELIMIT_ENABLED
+    # Admin UI sessions: server-side key TTL and cookie expiry. The absolute
+    # limit (counted from login) is enforced in load_current_user.
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(
+        seconds=ADMIN_SESSION_LIFETIME_SECONDS
+    )
 
     # Allow tests to override any config value before extensions are initialised
     if test_config is not None:
@@ -203,10 +211,27 @@ def create_app(test_config=None):
     @app.before_request
     def load_current_user():
         user_id = session.get("user_id")
-        if user_id:
-            current_user.set_user(db.session.get(User, user_id))
-        else:
+        if not user_id:
             current_user.set_user(None)
+            return
+        user = db.session.get(User, user_id)
+        if user is not None and not _session_is_valid(user):
+            session.clear()
+            user = None
+        current_user.set_user(user)
+
+    def _session_is_valid(user):
+        """An admin session ends ADMIN_SESSION_LIFETIME_SECONDS after login (the
+        sliding cookie refresh cannot extend it) and when the user's password
+        changed after login. Sessions without ``auth_at`` predate this check."""
+        auth_at = session.get("auth_at")
+        if not isinstance(auth_at, int):
+            return False
+        lifetime = int(app.config["PERMANENT_SESSION_LIFETIME"].total_seconds())
+        if time.time() - auth_at > lifetime:
+            return False
+        changed = user.password_changed_at_epoch
+        return changed is None or auth_at >= changed
 
     # add current_user to jinja templates
     @app.context_processor

@@ -1807,3 +1807,151 @@ class TestAdminWorkers:
     def test_nav_links_to_workers(self, client, admin_user):
         login_admin(client, admin_user)
         assert 'href="/admin/workers"' in html_text(client.get("/admin/system"))
+
+
+# ---------------------------------------------------------------------------
+# Password changes revoke other sessions and tokens
+# ---------------------------------------------------------------------------
+
+
+class TestPasswordChangeRevokesSessions:
+    @pytest.fixture(autouse=True)
+    def isolated_sessions(self, app, tmp_path, monkeypatch):
+        """These tests keep several sessions alive at once. The shared test
+        session cache prunes random entries once it holds more than its
+        threshold, so give them a private one."""
+        from cachelib.file import FileSystemCache
+
+        monkeypatch.setattr(
+            app.session_interface, "cache", FileSystemCache(str(tmp_path), mode=0o600)
+        )
+
+    def _backdate(self, user):
+        user.password_changed_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        db.session.commit()
+
+    def _login_earlier(self, client, email, password):
+        """Log in and move the login time into the past, as for a session
+        that existed before the password change."""
+        do_login(client, email, password)
+        with client.session_transaction() as sess:
+            sess["auth_at"] -= 60
+
+    def _logged_in(self, client):
+        return client.get("/change_password", follow_redirects=False).status_code == 200
+
+    def test_self_change_keeps_own_session_and_ends_others(self, app, admin_user):
+        self._backdate(admin_user)
+        own, other = app.test_client(), app.test_client()
+        self._login_earlier(own, "admin@test.com", "AdminPass123!")
+        self._login_earlier(other, "admin@test.com", "AdminPass123!")
+
+        response = own.post(
+            "/change_password",
+            data={
+                "current_password": "AdminPass123!",
+                "new_password": "NewAdminPass1!",
+                "confirm_password": "NewAdminPass1!",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+
+        assert self._logged_in(own)
+        assert not self._logged_in(other)
+        with other.session_transaction() as sess:
+            assert "user_id" not in sess
+
+    def test_self_change_failure_keeps_other_sessions(self, app, admin_user):
+        self._backdate(admin_user)
+        own, other = app.test_client(), app.test_client()
+        self._login_earlier(own, "admin@test.com", "AdminPass123!")
+        self._login_earlier(other, "admin@test.com", "AdminPass123!")
+
+        own.post(
+            "/change_password",
+            data={
+                "current_password": "WrongPass123!",
+                "new_password": "NewAdminPass1!",
+                "confirm_password": "NewAdminPass1!",
+            },
+        )
+        assert self._logged_in(other)
+
+    def test_set_password_ends_user_session_and_jwt(
+        self, app, client, admin_user, regular_user
+    ):
+        import jwt as pyjwt
+        from config import JWT_SECRET
+        from models import Role
+
+        photographer = db.session.execute(
+            select(Role).where(Role.name == "photographer")
+        ).scalar_one_or_none() or Role(name="photographer")
+        regular_user.roles.append(photographer)
+        self._backdate(regular_user)
+        self._backdate(admin_user)
+
+        user_client = app.test_client()
+        self._login_earlier(user_client, "user@test.com", "UserPass123!")
+        now = datetime.now(timezone.utc)
+        token = pyjwt.encode(
+            {
+                "sub": str(regular_user.id),
+                "email": regular_user.email,
+                "roles": ["photographer"],
+                "iat": now - timedelta(minutes=1),
+                "exp": now + timedelta(minutes=59),
+            },
+            JWT_SECRET,
+            algorithm="HS256",
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
+        assert self._logged_in(user_client)
+
+        login_admin(client, admin_user)
+        response = client.post(
+            f"/admin/set_password/{regular_user.id}",
+            data={"new_password": "NewUserPass1!", "confirm_password": "NewUserPass1!"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+
+        res = client.get("/api/v1/auth/me", headers=headers)
+        assert res.status_code == 401
+        assert res.get_json() == {"error": "Session expired"}
+        assert not self._logged_in(user_client)
+        # The admin who set it is not affected
+        assert self._logged_in(client)
+
+    def test_set_own_password_keeps_own_session(self, client, admin_user):
+        self._backdate(admin_user)
+        self._login_earlier(client, "admin@test.com", "AdminPass123!")
+        client.post(
+            f"/admin/set_password/{admin_user.id}",
+            data={"new_password": "NewAdminPass1!", "confirm_password": "NewAdminPass1!"},
+        )
+        assert self._logged_in(client)
+
+    def test_user_edit_password_ends_user_session(
+        self, app, client, admin_user, regular_user
+    ):
+        self._backdate(regular_user)
+        user_client = app.test_client()
+        self._login_earlier(user_client, "user@test.com", "UserPass123!")
+        assert self._logged_in(user_client)
+
+        login_admin(client, admin_user)
+        response = client.post(
+            f"/admin/user_edit/{regular_user.id}",
+            data={
+                "email": regular_user.email,
+                "password": "NewUserPass1!",
+                "active": "on",
+                "subscription": "free",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert not self._logged_in(user_client)

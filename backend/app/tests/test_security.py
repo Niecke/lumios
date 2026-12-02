@@ -221,3 +221,77 @@ class TestCurrentUser:
             proxy.set_user(user)
             assert len(proxy.roles) == 1
             assert proxy.roles[0].name == "inspector"
+
+
+# ---------------------------------------------------------------------------
+# require_api_auth: tokens issued before a password change are revoked
+# ---------------------------------------------------------------------------
+
+
+class TestApiAuthPasswordChange:
+    ME = "/api/v1/auth/me"
+
+    def _token(self, user, iat):
+        import jwt
+        from datetime import timedelta
+        from config import JWT_SECRET
+
+        payload = {
+            "sub": str(user.id),
+            "email": user.email,
+            "roles": [],
+            "iat": iat,
+            "exp": iat + timedelta(hours=1),
+        }
+        return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+    def _user(self, changed_at):
+        from sqlalchemy import select
+
+        role = db.session.execute(
+            select(Role).where(Role.name == "photographer")
+        ).scalar_one_or_none() or Role(name="photographer")
+        user = User(email="jwt_pw@test.com", active=True)
+        user.set_password("JwtPwPass1!")
+        user.password_changed_at = changed_at
+        user.roles.append(role)
+        db.session.add(user)
+        db.session.commit()
+        return user
+
+    def test_token_accepted_without_password_change(self, client):
+        from datetime import datetime, timezone, timedelta
+
+        user = self._user(None)
+        token = self._token(user, datetime.now(timezone.utc) - timedelta(minutes=5))
+        res = client.get(self.ME, headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 200
+
+    def test_token_issued_before_change_rejected(self, client):
+        from datetime import datetime, timezone, timedelta
+
+        changed = datetime.now(timezone.utc).replace(microsecond=0)
+        user = self._user(changed)
+        token = self._token(user, changed - timedelta(seconds=1))
+        res = client.get(self.ME, headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 401
+        assert res.get_json() == {"error": "Session expired"}
+
+    def test_token_from_same_second_accepted(self, client):
+        from datetime import datetime, timezone
+
+        changed = datetime.now(timezone.utc).replace(microsecond=500000)
+        user = self._user(changed)
+        # iat is encoded in whole seconds, i.e. before the change's microseconds
+        token = self._token(user, changed.replace(microsecond=0))
+        res = client.get(self.ME, headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 200
+
+    def test_token_issued_after_change_accepted(self, client):
+        from datetime import datetime, timezone, timedelta
+
+        changed = datetime.now(timezone.utc) - timedelta(minutes=5)
+        user = self._user(changed)
+        token = self._token(user, datetime.now(timezone.utc))
+        res = client.get(self.ME, headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 200
