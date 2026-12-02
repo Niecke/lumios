@@ -275,19 +275,16 @@ jobs:
             assert_no_sa_token "$env"
           done
 
-          # Hop count (see ingress.yaml): the SPA's /api/ on the frontend host goes
-          # straight to the backend Service, never through the frontend's nginx,
-          # so Traefik is the only proxy appending to X-Forwarded-For on both
-          # hosts and TRUSTED_PROXY_COUNT=1 holds (while Cloudflare does not
-          # proxy, see #492). Rendered in every environment,
-          # with or without basic auth.
+          # Hop count: the SPA's /api/ on the frontend host goes through the
+          # frontend's nginx (it buffers uploads and downloads for the sync
+          # Gunicorn workers), which must pass X-Forwarded-For on unchanged, so
+          # Traefik is the only appending hop on both hosts and
+          # TRUSTED_PROXY_COUNT=1 holds (while Cloudflare does not proxy, see #492).
+          # No Ingress sends the frontend host straight to the backend.
           for env in default staging prod-talos staging-talos; do
-            [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .spec.rules[0].http.paths[] | select(.path == "/api/") | .backend.service.name' "$RUNNER_TEMP/$env.yaml")" = lumios-backend ]
-            [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]' "$RUNNER_TEMP/$env.yaml" | grep -c basic-auth || true)" -eq 0 ]
-            # It reuses the frontend Ingress's TLS Secret: no issuer, no second Certificate.
-            # (The issuer checks below skip it by name.)
-            [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/$env.yaml")" = null ]
-            [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .spec.tls[0].secretName' "$RUNNER_TEMP/$env.yaml")" = "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend") | .spec.tls[0].secretName' "$RUNNER_TEMP/$env.yaml")" ]
+            [ "$(yq -N 'select(.kind == "Deployment" and .metadata.name == "lumios-frontend") | .spec.template.spec.containers[0].env[] | select(.name == "BACKEND_FORWARDED_FOR") | .value' "$RUNNER_TEMP/$env.yaml")" = '$http_x_forwarded_for' ]
+            frontend_host="$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend") | .spec.rules[0].host' "$RUNNER_TEMP/$env.yaml")"
+            [ "$(yq -N "select(.kind == \"Ingress\") | .spec.rules[] | select(.host == \"$frontend_host\") | .http.paths[].backend.service.name" "$RUNNER_TEMP/$env.yaml" | sort -u)" = lumios-frontend ]
           done
 
           # The postgres_exporter role Job (see postgres-exporter-role-job.yaml):
@@ -330,7 +327,7 @@ jobs:
           # bucket, only the issuer, storage class and size differ. No Basic
           # Auth there (private load balancer); the plain staging/ values keep it.
           # -N: yq prints a `---` line between the results of different documents.
-          [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name != "lumios-frontend-api") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/staging-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
+          [ "$(yq -N 'select(.kind == "Ingress") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/staging-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
           [ "$(yq -N 'select(.kind == "Ingress") | .spec.rules[].host' "$RUNNER_TEMP/staging-talos.yaml" | sort -u | tr '\n' ' ')" = "lumios-api-staging.niecke-it.de lumios-app-staging.niecke-it.de lumios-staging.niecke-it.de " ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$RUNNER_TEMP/staging-talos.yaml")" = hcloud-volumes ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.resources.requests.storage' "$RUNNER_TEMP/staging-talos.yaml")" = 10Gi ]
@@ -339,7 +336,7 @@ jobs:
 
           # Production on Talos: the public Traefik, the DNS-01 issuer and the
           # Hetzner volumes on the production hosts.
-          [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name != "lumios-frontend-api") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
+          [ "$(yq -N 'select(.kind == "Ingress") | .metadata.annotations["cert-manager.io/cluster-issuer"]' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = letsencrypt-dns01 ]
           [ "$(yq -N 'select(.kind == "Ingress") | .spec.ingressClassName' "$RUNNER_TEMP/prod-talos.yaml" | sort -u)" = traefik-public ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$RUNNER_TEMP/prod-talos.yaml")" = hcloud-volumes ]
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.resources.requests.storage' "$RUNNER_TEMP/prod-talos.yaml")" = 10Gi ]

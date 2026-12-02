@@ -77,14 +77,22 @@ spec:
               value: {{ printf "https://%s" .Values.ingress.hosts.landingpage | quote }}
             - name: APP_URL
               value: {{ printf "https://%s" .Values.ingress.hosts.frontend | quote }}
-            # Local development and the pentest stack only: in the cluster
-            # /api/ on the frontend host has its own Ingress straight to the
-            # backend (see ingress.yaml), so this nginx proxy gets no API traffic.
+            # The /api/ location proxies to the backend over the cluster
+            # network, not back out through Traefik.
             - name: BACKEND_URL
               value: {{ printf "http://%s-backend:8080" (include "lumios.fullname" .) | quote }}
-            # Host header of the nginx /api/ proxy (local path only, see above).
+            # What the backend sees as the request host. Talisman and the share
+            # links are built from the public name.
             - name: BACKEND_HOST
               value: {{ .Values.ingress.hosts.backend | quote }}
+            # Traefik has already appended the client address to
+            # X-Forwarded-For: nginx passes the header on unchanged instead of
+            # adding its own peer (the Traefik pod), so the backend sees one
+            # appending hop here as on the backend host (TRUSTED_PROXY_COUNT=1,
+            # while Cloudflare does not proxy, see #492). The /api/ traffic
+            # keeps going through nginx for its request and response buffering.
+            - name: BACKEND_FORWARDED_FOR
+              value: "$http_x_forwarded_for"
             # Allowed in the CSP's img-src and connect-src: the browser loads
             # presigned previews straight from object storage.
             - name: S3_ENDPOINT_URL

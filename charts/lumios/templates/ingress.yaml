@@ -63,25 +63,11 @@ applies to every route of the Ingress it sits on, and the API must not sit
 behind basic auth. Each carries its own cert-manager annotation, so each gets
 its own Certificate and Secret.
 
-The SPA calls the API with relative paths, so its requests arrive on the
-frontend host under /api/. A second Ingress sends that prefix straight to the
-backend Service (Traefik prefers the longer prefix), not through the frontend's
-nginx. Two reasons:
-- The client IP. The backend trusts exactly TRUSTED_PROXY_COUNT (1) appending
-  hop in X-Forwarded-For. Through nginx the SPA's requests would carry two
-  (Traefik, then nginx), and every SPA user would share the Traefik pod's
-  address for the rate limits, login lockout, audit log and view dedupe. Both
-  hosts must have the same number of appending hops: Traefik and nothing else,
-  as long as Cloudflare does not proxy (see #492). Turning the Cloudflare proxy
-  on adds a hop and must change TRUSTED_PROXY_COUNT (or switch to
-  CF-Connecting-IP) at the same time.
-  Do not raise TRUSTED_PROXY_COUNT instead, the backend host has one hop only
-  and its clients could then pick their own IP.
-- The SPA sends its JWT as `Authorization: Bearer`, which basic auth would
-  reject with a 401, so this Ingress never gets the basic-auth middleware.
-It reuses the frontend Ingress's TLS Secret and asks cert-manager for nothing.
-The frontend's nginx keeps its /api/ proxy for local development, where it is
-the only hop.
+The frontend's nginx proxies /api/ to the backend, and the SPA sends its JWT as
+`Authorization: Bearer`, which basic auth would reject with a 401. So the
+frontend host gets a second Ingress for /api/ without it; Traefik prefers the
+longer prefix. It reuses the first Ingress's TLS Secret and asks cert-manager
+for nothing.
 */}}
 {{- range $component := list "landingpage" "frontend" "backend" }}
 {{- $host := index $.Values.ingress.hosts $component }}
@@ -124,7 +110,7 @@ spec:
                 port:
                   number: 8080
 ---
-{{- if eq $component "frontend" }}
+{{- if and (eq $component "frontend") $.Values.ingress.basicAuth.secretName }}
 {{- $apiMiddlewares := list $compressRef }}
 {{- if $.Values.ingress.noindex }}
 {{- $apiMiddlewares = append $apiMiddlewares $noindexRef }}
@@ -154,7 +140,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullName }}-backend
+                name: {{ $fullName }}-{{ $component }}
                 port:
                   number: 8080
 ---
