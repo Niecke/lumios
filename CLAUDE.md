@@ -746,7 +746,7 @@ Production and staging run on the Talos cluster: production is public through `t
 
 ```
 lumios.at                 → landingpage Service
-app.lumios.at             → frontend Service (/api/ → backend Service)
+app.lumios.at             → frontend Service (/api/ → backend Service, own Ingress, not through nginx)
 api.lumios.at             → backend Service
 (staging: lumios-staging, lumios-app-staging, lumios-api-staging on .niecke-it.de)
 lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumios.at

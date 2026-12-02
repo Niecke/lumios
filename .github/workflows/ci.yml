@@ -243,6 +243,16 @@ jobs:
             assert_migration_and_probes "$env" install
           done
 
+          # Hop count (see ingress.yaml): the SPA's /api/ on the frontend host goes
+          # straight to the backend Service, never through the frontend's nginx,
+          # so Traefik is the only proxy appending to X-Forwarded-For on both
+          # hosts and TRUSTED_PROXY_COUNT=1 holds. Rendered in every environment,
+          # with or without basic auth.
+          for env in default staging prod-talos staging-talos; do
+            [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .spec.rules[0].http.paths[] | select(.path == "/api/") | .backend.service.name' "$RUNNER_TEMP/$env.yaml")" = lumios-backend ]
+            [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend-api") | .metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]' "$RUNNER_TEMP/$env.yaml" | grep -c basic-auth || true)" -eq 0 ]
+          done
+
           # The postgres_exporter role Job (see postgres-exporter-role-job.yaml):
           # off by default, one hook Job when the Secret name is set.
           exporter_jobs() {

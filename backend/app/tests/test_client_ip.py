@@ -63,6 +63,18 @@ def test_audit_log_stores_rightmost_trusted_ip(app):
     assert _audit_ips() == [CLIENT_IP, CLIENT_IP]
 
 
+def test_failed_login_with_oversized_forwarded_for_is_audited(client, regular_user):
+    """A right-most entry longer than audit_logs.ip_address (45 chars) must not
+    make the audit insert fail: it is not an IP, so the peer address is used."""
+    resp = client.post(
+        "/api/v1/auth/login",
+        json={"email": regular_user.email, "password": "wrong-password"},
+        headers={"X-Forwarded-For": "x" * 100},
+        environ_base={"REMOTE_ADDR": "192.0.2.7"},
+    )
+    assert resp.status_code == 401
+    assert _audit_ips() == ["192.0.2.7"]
+
 def test_audit_log_outside_request_context_stores_empty_ip(app):
     write_audit_log(AuditLogType.login_failed)
     db.session.commit()
