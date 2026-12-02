@@ -575,6 +575,15 @@ def user_gdpr_export(user_id):
 
     status, s3_key = gdpr_export.enqueue_gdpr_export(user_id, current_user.id)
     if status == "queued":
+        # The job's own audit row (after the upload) has no request, so the
+        # admin's IP is recorded here, when the export is requested.
+        write_audit_log(
+            AuditLogType.gdpr_export,
+            creator_id=current_user.id,
+            related_object_type="user",
+            related_object_id=str(user_id),
+        )
+        db.session.commit()
         flash(f"GDPR export queued, it will be stored at: {s3_key}", "success")
     elif status == "already_queued":
         flash("A GDPR export for this user is already queued.", "warning")

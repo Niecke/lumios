@@ -9,9 +9,11 @@ ever held in memory or on disk as a whole.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Iterator
 
@@ -51,7 +53,7 @@ def build_s3_key(user_id: int) -> str:
 
 
 def collect_export_data(user: User) -> dict:
-    """All personal data of ``user`` as JSON-ready dicts, plus the media rows."""
+    """All personal data of ``user`` as JSON-ready dicts, plus the media objects."""
     user_id = user.id
     user_data = {
         "id": user.id,
@@ -189,56 +191,99 @@ def collect_export_data(user: User) -> dict:
             "notifications.json": [n.to_dict() for n in notifications],
             "feedbacks.json": [f.to_dict() for f in feedbacks],
         },
-        "images": images,
-        "videos": videos,
+        "media": _media_entries(user_id, images, videos),
     }
 
 
-def _safe_chunks(key: str, what: str) -> Iterator[bytes]:
-    """The chunks of one object; a missing or failing object ends the entry early.
+def _member_basename(filename: str | None, fallback: str) -> str:
+    """``filename`` reduced to a safe last path component, else ``fallback``.
 
-    ``what`` names the object by ids only (never the key or anything personal).
+    Customer uploads choose ``original_filename`` freely, so slashes,
+    backslashes and ``..`` must never reach a ZIP member name (zip-slip).
     """
+    name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip()
+    if not name.strip("."):
+        return fallback
+    return name
+
+
+def _object_entry(
+    entry_name: str, key: str, what: str
+) -> tuple[str, Callable[[], Iterable[bytes]]] | None:
+    """Open one object and read its first chunk before the entry is yielded.
+
+    A missing object, or one that fails before its first byte, is skipped
+    with a warning (``what`` names it by ids only, never the key). A failure
+    after the first byte propagates: the upload is aborted and the job retried,
+    so a truncated file never ends up in a "successful" export. An empty object
+    that exists gives an empty entry.
+    """
+    chunks = storage.iter_object_chunks(key)
     try:
-        yield from storage.iter_object_chunks(key)
+        first = next(chunks, None)
     except Exception:
         logger.warning("GDPR export: could not fetch S3 object for %s", what)
+        return None
+    if first is None:
+        return entry_name, lambda: []
+    return entry_name, lambda: itertools.chain((first,), chunks)
 
 
-def _entries(
-    user_id: int, data: dict
-) -> Iterator[tuple[str, Callable[[], Iterable[bytes]]]]:
+def _entries(data: dict) -> Iterator[tuple[str, Callable[[], Iterable[bytes]]]]:
     for name, payload in data["json"].items():
         yield name, lambda payload=payload: [json.dumps(payload, indent=2).encode()]
 
-    for img in data["images"]:
-        for variant in IMAGE_VARIANTS:
-            yield (
-                f"photos/{img.library_id}/{variant}/{img.original_filename}",
-                lambda key=img.storage_path(variant, user_id=user_id),
-                what=f"image {img.id} variant {variant}": _safe_chunks(key, what),
-            )
+    for entry_name, key, what in data["media"]:
+        entry = _object_entry(entry_name, key, what)
+        if entry is not None:
+            yield entry
 
-    for video in data["videos"]:
-        yield (
-            f"videos/{video.library_id}/originals/{video.original_filename}",
-            lambda key=video.storage_path("originals", user_id=user_id),
-            what=f"video {video.id} variant originals": _safe_chunks(key, what),
+
+def _media_entries(
+    user_id: int, images: list[Image], videos: list[Video]
+) -> list[tuple[str, str, str]]:
+    """``(member name, storage key, ids-only label)`` of every media object.
+
+    Plain tuples, so the upload needs no ORM object (and no open transaction).
+    """
+    media: list[tuple[str, str, str]] = []
+    for img in images:
+        filename = _member_basename(img.original_filename, img.uuid)
+        for variant in IMAGE_VARIANTS:
+            media.append(
+                (
+                    f"photos/{img.library_id}/{variant}/{filename}",
+                    img.storage_path(variant, user_id=user_id),
+                    f"image {img.id} variant {variant}",
+                )
+            )
+    for video in videos:
+        filename = _member_basename(video.original_filename, video.uuid)
+        media.append(
+            (
+                f"videos/{video.library_id}/originals/{filename}",
+                video.storage_path("originals", user_id=user_id),
+                f"video {video.id} variant originals",
+            )
         )
         if video.processing_status == VideoProcessingStatus.ready:
-            thumb_name = os.path.splitext(video.original_filename)[0] + ".jpg"
-            yield (
-                f"videos/{video.library_id}/thumbs/{thumb_name}",
-                lambda key=video.storage_path("thumbs", user_id=user_id),
-                what=f"video {video.id} variant thumbs": _safe_chunks(key, what),
+            thumb_name = os.path.splitext(filename)[0] + ".jpg"
+            media.append(
+                (
+                    f"videos/{video.library_id}/thumbs/{thumb_name}",
+                    video.storage_path("thumbs", user_id=user_id),
+                    f"video {video.id} variant thumbs",
+                )
             )
+    return media
 
 
 def run_gdpr_export(user_id: int, admin_id: int, s3_key: str) -> None:
     """Build the export of ``user_id``, upload it to ``s3_key`` and audit log it.
 
-    A failing upload raises (the job is retried); the audit row is only written
-    after the archive is stored.
+    A failing upload or an object failing mid-read raises (the job is retried);
+    the audit row is only written after the archive is stored.
     """
     # db.session.get() returns soft-deleted users — intentional for GDPR
     user = db.session.get(User, user_id)
@@ -247,7 +292,11 @@ def run_gdpr_export(user_id: int, admin_id: int, s3_key: str) -> None:
         return
 
     data = collect_export_data(user)
-    storage.upload_stream(stream_zip(_entries(user_id, data)), s3_key, "application/zip")
+    # End the read transaction before the (long) upload: it would otherwise
+    # sit idle in transaction, holding ACCESS SHARE locks that block a
+    # migration's ALTER TABLE (and every query queued behind it) and vacuum.
+    db.session.rollback()
+    storage.upload_stream(stream_zip(_entries(data)), s3_key, "application/zip")
 
     write_audit_log(
         AuditLogType.gdpr_export,

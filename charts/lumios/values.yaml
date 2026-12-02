@@ -173,7 +173,8 @@ landingpage:
 # its own queue, concurrency and limits, so heavy work cannot starve light work.
 #   default  short jobs; the stalled-job recovery runs here, keep it enabled
 #   video    ffmpeg thumbnail extraction, one job at a time
-#   photo    library covers for the library list (image previews follow in #521)
+#   photo    library covers for the library list and GDPR exports (image
+#            previews follow in #521)
 # priorityClassName falls back to the chart-wide one.
 # ---------------------------------------------------------------------------
 workers:
@@ -208,7 +209,8 @@ workers:
     enabled: true
     replicas: 1
     concurrency: 2
-    terminationGracePeriodSeconds: 30
+    # Room for a running GDPR export to finish its upload on a rollout.
+    terminationGracePeriodSeconds: 120
     priorityClassName: ""
     resources:
       requests:

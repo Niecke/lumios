@@ -236,3 +236,23 @@ def test_upload_stream_abort_failure_still_raises_original(fake_client):
 
     with pytest.raises(RuntimeError, match="complete failed"):
         storage.upload_stream([b"x" * 15], "k", "application/zip", part_size=10)
+
+
+def test_upload_stream_fails_fast_at_the_part_limit(fake_client, monkeypatch):
+    client = _multipart_client(fake_client)
+    monkeypatch.setattr(storage, "UPLOAD_STREAM_MAX_PARTS", 3)
+    pulled = []
+
+    def chunks():
+        for i in range(10):
+            pulled.append(i)
+            yield b"x" * 10
+
+    with pytest.raises(ValueError, match="more than 3 parts"):
+        storage.upload_stream(chunks(), "k", "application/zip", part_size=10)
+
+    assert client.upload_part.call_count == 3
+    # Stops at the limit, not after reading the whole stream
+    assert len(pulled) == 4
+    client.abort_multipart_upload.assert_called_once()
+    client.complete_multipart_upload.assert_not_called()

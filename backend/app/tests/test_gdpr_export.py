@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import os
 import re
 import tracemalloc
 import zipfile
@@ -239,16 +240,31 @@ class TestArchive:
 
         zf = st.archive()
         assert zf.testzip() is None
+        names = zf.namelist()
         assert zf.read(f"photos/{library.id}/originals/fine.jpg") == b"fine-bytes"
-        assert zf.read(f"photos/{library.id}/originals/broken.jpg") == b""
+        # Failing and missing objects are left out, not written as empty files
+        assert f"photos/{library.id}/originals/broken.jpg" not in names
+        assert f"photos/{library.id}/previews/fine.jpg" not in names
+        assert f"photos/{library.id}/thumbs/fine.jpg" not in names
         messages = [r.getMessage() for r in caplog.records]
         assert f"GDPR export: could not fetch S3 object for image {broken.id} variant originals" in messages
         # previews/thumbs are missing for both images: logged, never fatal
         assert any("variant thumbs" in m for m in messages)
         # The warnings name ids only, never the key or the email
         assert not any("photos/" in m or "owner@test.com" in m for m in messages)
+        assert len(_gdpr_audit_rows()) == 1
 
-    def test_object_failing_mid_stream_ends_the_entry_early(self, st, owner, library, monkeypatch):
+    def test_existing_empty_object_gives_an_empty_entry(self, st, owner, library):
+        img = _add_image(library, 1, filename="empty.jpg")
+        st.objects[img.storage_path("originals", user_id=owner.id)] = b""
+
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        assert st.archive().read(f"photos/{library.id}/originals/empty.jpg") == b""
+
+    def test_object_failing_mid_stream_fails_the_job(
+        self, st, owner, library, admin_user, monkeypatch
+    ):
         img = _add_image(library, 1)
         key = img.storage_path("originals", user_id=owner.id)
         real_iter = st.iter_object_chunks
@@ -261,11 +277,63 @@ class TestArchive:
 
         monkeypatch.setattr(st, "iter_object_chunks", flaky)
 
+        with pytest.raises(OSError, match="connection reset"):
+            run_gdpr_export(owner.id, admin_user.id, KEY)
+
+        db.session.rollback()
+        assert st.uploaded is None
+        assert _gdpr_audit_rows() == []
+
+    @pytest.mark.parametrize(
+        "filename, member",
+        [
+            ("../../../../.bashrc", ".bashrc"),
+            ("..\\..\\evil.mp4", "evil.mp4"),
+            ("dir/sub/clip.mp4", "clip.mp4"),
+            ("..", None),
+            ("", None),
+        ],
+    )
+    def test_member_names_are_sanitised_basenames(
+        self, st, owner, library, filename, member
+    ):
+        video = _add_video(library, 1, filename=filename)
+        img = _add_image(library, 1, filename=filename)
+        st.objects[video.storage_path("originals", user_id=owner.id)] = b"v"
+        st.objects[video.storage_path("thumbs", user_id=owner.id)] = b"t"
+        st.objects[img.storage_path("originals", user_id=owner.id)] = b"i"
+
         run_gdpr_export(owner.id, owner.id, KEY)
 
-        zf = st.archive()
-        assert zf.testzip() is None
-        assert zf.read(f"photos/{library.id}/originals/photo.jpg") == b"part"
+        names = st.archive().namelist()
+        media = [n for n in names if n.startswith(("photos/", "videos/"))]
+        assert all(".." not in n.split("/") and "\\" not in n for n in media)
+        lib = library.id
+        video_name = member or video.uuid
+        image_name = member or img.uuid
+        assert f"videos/{lib}/originals/{video_name}" in names
+        assert f"photos/{lib}/originals/{image_name}" in names
+        assert f"videos/{lib}/thumbs/{os.path.splitext(video_name)[0]}.jpg" in names
+
+    def test_no_transaction_is_open_during_the_upload(self, st, owner, library):
+        img = _add_image(library, 1)
+        st.objects[img.storage_path("originals", user_id=owner.id)] = b"bytes"
+        real_upload = st.upload_stream
+        seen = []
+
+        def checking_upload(chunks, key, content_type):
+            seen.append(db.session().in_transaction())
+            # Reading the objects must not start a transaction either
+            real_upload(chunks, key, content_type)
+            seen.append(db.session().in_transaction())
+
+        st.upload_stream = checking_upload
+
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        assert seen == [False, False]
+        assert st.archive().read(f"photos/{library.id}/originals/photo.jpg") == b"bytes"
+        assert len(_gdpr_audit_rows()) == 1
 
     def test_soft_deleted_user_is_exported(self, st, owner):
         owner.deleted_at = datetime.now(timezone.utc)

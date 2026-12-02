@@ -94,6 +94,8 @@ def upload_fileobj(file_obj, key: str, content_type: str) -> None:
 
 
 UPLOAD_STREAM_PART_SIZE = 8 * 1024 * 1024
+# S3 allows at most 10,000 parts per multipart upload.
+UPLOAD_STREAM_MAX_PARTS = 10_000
 
 
 def upload_stream(
@@ -108,7 +110,9 @@ def upload_stream(
     than ``part_size`` is sent with a single ``put_object``; anything larger
     becomes a multipart upload whose parts (except the last) are exactly
     ``part_size`` bytes. If anything fails after the multipart upload was
-    created, it is aborted and the exception re-raised.
+    created, it is aborted and the exception re-raised. A stream that needs
+    more than ``UPLOAD_STREAM_MAX_PARTS`` parts (about 78 GiB at the default
+    part size) fails with ``ValueError`` as soon as the limit is reached.
 
     The multipart calls are made by hand: boto3's ``upload_fileobj`` buffers up
     to ten parts of a non-seekable stream and does not let us lower that.
@@ -119,6 +123,11 @@ def upload_stream(
 
     def _send_part(body: bytes | bytearray) -> None:
         number = len(parts) + 1
+        if number > UPLOAD_STREAM_MAX_PARTS:
+            raise ValueError(
+                f"upload_stream: more than {UPLOAD_STREAM_MAX_PARTS} parts of "
+                f"{part_size} bytes, the object is too large"
+            )
         response = _client.upload_part(
             Bucket=S3_BUCKET,
             Key=key,

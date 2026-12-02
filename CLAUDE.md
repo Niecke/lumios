@@ -451,7 +451,7 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 |---|---|---|---|
 | `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only) |
 | `video` | `worker-video` | 1 | `process_video`: ffmpeg probe + thumbnail |
-| `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); `gdpr_export` (`services/gdpr_export.py`: JSON files + photo and video objects read with `iter_object_chunks`, ZIP from `stream_zip`, uploaded part by part with `storage.upload_stream` (8 MiB parts, one in memory); 3 runs, `lock`/`queueing_lock` `gdpr-export-<user_id>`, audit `gdpr_export` after the upload); image thumbnails/previews will follow (#521) |
+| `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); `gdpr_export` (`services/gdpr_export.py`: JSON files + photo and video objects read with `iter_object_chunks`, ZIP from `stream_zip`, uploaded part by part with `storage.upload_stream` (8 MiB parts, one in memory, at most 10,000 parts ≈ 78 GiB); the read transaction ends before the upload; member names are sanitised basenames; a missing object or one failing before its first byte is skipped with a warning, a failure mid-object fails the run; 3 runs, `lock`/`queueing_lock` `gdpr-export-<user_id>`; audit `gdpr_export` twice: by the route when queued (admin IP) and by the job after the upload (no IP); pod grace period 120 s); image thumbnails/previews will follow (#521) |
 
 - **Code:** `app/worker.py` holds the `procrastinate.App` (`worker_app`), the queue names and the tasks. A task runs inside the Flask app context (`get_flask_app()`). Enqueue from a request with `process_video_task.configure(...).defer(...)` after `open_for_defer()`; import `worker` lazily inside the function, `worker.py` imports the services.
 - **Retries:** `process_video` runs at most `VIDEO_MAX_RUNS` (3) times with backoff (7 s, then 11 s). Errors are not swallowed in the service: the exception reaches the worker, which retries. After the last run the job stays in status `failed` (the dead letter, never deleted) and the video is marked `failed`.
@@ -599,7 +599,7 @@ GET/POST /admin/set_password/<id>
 POST /admin/user_delete/<id>
 POST /admin/user_activate/<id>                      # Activate a pending user (clears token, audit user_activated)
 POST /admin/user_resend_activation/<id>             # Fresh 72 h token + mail for a pending user (audit activation_token_resent)
-POST /admin/user_gdpr_export/<user_id>              # Queues a `gdpr_export` job (ZIP streamed to `gdpr-exports/<id>/<ts>.zip`)
+POST /admin/user_gdpr_export/<user_id>              # Queues a `gdpr_export` job (ZIP streamed to `gdpr-exports/<id>/<ts>.zip`), audit `gdpr_export` with the admin IP
 GET  /admin/support
 GET  /admin/support/<ticket_id>
 POST /admin/support/<ticket_id>/comment
