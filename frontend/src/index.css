@@ -149,6 +149,14 @@ body {
     justify-content: space-between;
   }
 
+  /* The title keeps at least ~5rem; when the buttons need more room (long
+     like counts on a narrow phone) they wrap onto a line of their own. */
+  .app-bar--public .app-bar__row--main {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 0.25rem;
+  }
+
   .app-bar--public .app-bar__lang {
     order: 0;
   }
@@ -157,7 +165,7 @@ body {
     position: static;
     transform: none;
     max-width: none;
-    flex: 1 1 auto;
+    flex: 1 1 5rem;
     min-width: 0;
     text-align: left;
   }
@@ -178,6 +186,28 @@ body {
 
   .app-bar--public .reviewed-chip__text {
     display: none;
+  }
+
+  .app-bar--public .app-bar__label-long {
+    display: none;
+  }
+
+  .app-bar--public .app-bar__label-short {
+    display: inline;
+  }
+}
+
+/* Landscape phones and small tablets: still one row, but the long labels do
+   not fit next to the brand and the switcher yet, and the title takes the
+   space left between them instead of being centred over the buttons. */
+@media (min-width: 600px) and (max-width: 759px) {
+  .app-bar--public .app-bar__title {
+    position: static;
+    transform: none;
+    max-width: none;
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: center;
   }
 
   .app-bar--public .app-bar__label-long {

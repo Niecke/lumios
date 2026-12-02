@@ -220,7 +220,7 @@ test.describe("customer gallery header", () => {
   let headerLibraryUuid: string;
   let headerImageUuid: string;
 
-  async function createLibrary(request: APIRequestContext) {
+  async function createLibrary(request: APIRequestContext, imageCount = 1) {
     const libResp = await request.post(`${API}/libraries`, {
       headers: bearer(token),
       data: { name: LONG_NAME },
@@ -232,14 +232,28 @@ test.describe("customer gallery header", () => {
       data: { download_enabled: true },
     });
     expect(patch.status()).toBe(200);
-    const upload = await request.post(`${API}/libraries/${lib.id}/images`, {
-      headers: bearer(token),
-      multipart: {
-        file: { name: "test.jpg", mimeType: "image/jpeg", buffer: TINY_JPEG },
-      },
-    });
-    expect(upload.status()).toBe(201);
-    return { id: lib.id as number, uuid: lib.uuid as string, imageUuid: (await upload.json()).uuid as string };
+    const imageUuids: string[] = [];
+    for (let i = 0; i < imageCount; i++) {
+      const upload = await request.post(`${API}/libraries/${lib.id}/images`, {
+        headers: bearer(token),
+        multipart: {
+          file: { name: `test-${i}.jpg`, mimeType: "image/jpeg", buffer: TINY_JPEG },
+        },
+      });
+      expect(upload.status()).toBe(201);
+      imageUuids.push((await upload.json()).uuid as string);
+    }
+    return { id: lib.id as number, uuid: lib.uuid as string, imageUuid: imageUuids[0], imageUuids };
+  }
+
+  async function likeAll(request: APIRequestContext, uuid: string, imageUuids: string[]) {
+    for (const imageUuid of imageUuids) {
+      const like = await request.patch(
+        `${API}/public/libraries/${uuid}/images/${imageUuid}/state`,
+        { data: { customer_state: "liked" } },
+      );
+      expect(like.status()).toBe(200);
+    }
   }
 
   test.beforeAll(async ({ request }) => {
@@ -312,10 +326,7 @@ test.describe("customer gallery header", () => {
   test("fits 320px for a finished gallery with the reviewed chip", async ({ page, request }) => {
     const lib = await createLibrary(request);
     try {
-      await request.patch(
-        `${API}/public/libraries/${lib.uuid}/images/${lib.imageUuid}/state`,
-        { data: { customer_state: "liked" } },
-      );
+      await likeAll(request, lib.uuid, lib.imageUuids);
       const finish = await request.post(`${API}/public/libraries/${lib.uuid}/finish`);
       expect(finish.status()).toBe(200);
       await openGallery(page, lib.uuid, 320);
@@ -324,5 +335,33 @@ test.describe("customer gallery header", () => {
     } finally {
       await request.delete(`${API}/libraries/${lib.id}`, { headers: bearer(token) });
     }
+  });
+
+  test("fits 320px with two-digit like counts and keeps the title readable", async ({ page, request }) => {
+    const lib = await createLibrary(request, 12);
+    try {
+      await likeAll(request, lib.uuid, lib.imageUuids);
+      await openGallery(page, lib.uuid, 320);
+      const header = page.locator("header.app-bar");
+      await expect(
+        header.locator('button[title="Ihre Auswahl als abgeschlossen markieren"]'),
+      ).toHaveText(/Abschließen \(12\)/, { useInnerText: true });
+      await expect(header.locator("a.btn[href$='/download']")).toBeVisible();
+      await expectNoSidewaysScroll(page);
+      const title = await header.locator(".app-bar__title").boundingBox();
+      expect(title?.width).toBeGreaterThan(60);
+    } finally {
+      await request.delete(`${API}/libraries/${lib.id}`, { headers: bearer(token) });
+    }
+  });
+
+  test("fits 667px (landscape phone) in one row with short labels", async ({ page }) => {
+    await openGallery(page, headerLibraryUuid, 667);
+    const header = page.locator("header.app-bar");
+    const finish = header.locator('button[title="Ihre Auswahl als abgeschlossen markieren"]');
+    await expect(finish).toHaveText(/^\s*done_all\s*Abschließen \(1\)\s*$/, { useInnerText: true });
+    const box = await header.boundingBox();
+    expect(box?.height).toBe(64);
+    await expectNoSidewaysScroll(page);
   });
 });

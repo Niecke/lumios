@@ -1377,7 +1377,7 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
               onClick={handleFinish}
               disabled={finishing}
               title={t("public.doneTitle")}
-              aria-label={t("public.done")}
+              aria-label={finishing ? t("common.sending") : t("public.done")}
             >
               <span className="material-icons">done_all</span>
               {finishing ? (
