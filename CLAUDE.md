@@ -199,6 +199,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `PUBLIC_BASE_URL` | `http://localhost:8080` | Must match OAuth redirect URIs |
 | `FRONTEND_URL` | `http://localhost:5173` | URL of the React frontend |
 | `JWT_EXPIRY_SECONDS` | `3600` | JWT token lifetime |
+| `ADMIN_SESSION_LIFETIME_SECONDS` | `28800` | Absolute lifetime (8 h, counted from login) of an admin UI session; continuous use does not extend it |
 | `S3_ENDPOINT_URL` | `http://s3:7070` | S3-compatible endpoint (Versity Gateway locally, Hetzner object storage in prod) |
 | `S3_PUBLIC_ENDPOINT_URL` | same as above | Public URL for presigned URLs (must be browser-reachable) |
 | `S3_ACCESS_KEY` | — | S3/HMAC access key |
@@ -289,11 +290,13 @@ User                --> AuditLog                # append-only
 
 ### Tables
 
-**user** — `id, email, active, activation_pending, activation_token, account_type ('local' | 'google'), auth_string, created_at, last_login, deleted_at, agb_accepted_at, agb_version, language ('de' | 'en', NULL = no preference), is_system, subscription (SubscriptionType, default free)`
+**user** — `id, email, active, activation_pending, activation_token, account_type ('local' | 'google'), auth_string, created_at, last_login, deleted_at, agb_accepted_at, agb_version, password_changed_at, language ('de' | 'en', NULL = no preference), is_system, subscription (SubscriptionType, default free)`
 
 `account_type` determines how the user authenticates:
 - `'local'` — `auth_string` holds an Argon2id-hashed password. Used only for the seeded admin account.
 - `'google'` — `auth_string` holds the Google `sub` (subject identifier). Set on first successful OAuth callback.
+
+`password_changed_at` is set by `User.set_password()` (not by the transparent Argon2 rehash). `require_api_auth` rejects a JWT whose `iat` is before it with 401 `Session expired`, and `load_current_user` logs out an admin session whose login time (`session["auth_at"]`) is before it or older than `ADMIN_SESSION_LIFETIME_SECONDS`. The user's own request stays logged in: `POST /api/v1/auth/change_password` returns a fresh `token`, the admin routes re-stamp the current session.
 
 Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `config.py`). See `User.effective_limits`.
 
@@ -534,7 +537,7 @@ POST /api/v1/auth/exchange                          # Exchange session for JWT
 POST /api/v1/auth/register                          # Register new account
 POST /api/v1/auth/google/register                   # Register via Google
 POST /api/v1/auth/activate                          # Activate account with token
-POST /api/v1/auth/change_password                   # Change password
+POST /api/v1/auth/change_password                   # Change password (audit password_changed); returns a fresh {token}, older tokens are revoked
 POST /api/v1/auth/resend-activation                 # Resend activation email by {email} (always 200 for a well-formed address, no enumeration; a `resend_activation` job does the lookup; limited per client IP and per address, one waiting job per address) or legacy {token}
 DELETE /api/v1/auth/account                         # Delete own account (soft-delete)
 
