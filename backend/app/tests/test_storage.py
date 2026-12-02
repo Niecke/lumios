@@ -256,3 +256,37 @@ def test_upload_stream_fails_fast_at_the_part_limit(fake_client, monkeypatch):
     assert len(pulled) == 4
     client.abort_multipart_upload.assert_called_once()
     client.complete_multipart_upload.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# abort_multipart_uploads
+# ---------------------------------------------------------------------------
+
+
+def test_abort_multipart_uploads_aborts_only_the_exact_key(fake_client):
+    paginator = fake_client.get_paginator.return_value
+    paginator.paginate.return_value = [
+        {"Uploads": [{"Key": "exp/1.zip", "UploadId": "a"}]},
+        {
+            "Uploads": [
+                {"Key": "exp/1.zip.other", "UploadId": "b"},
+                {"Key": "exp/1.zip", "UploadId": "c"},
+            ]
+        },
+        {},
+    ]
+
+    assert storage.abort_multipart_uploads("exp/1.zip") == 2
+
+    fake_client.get_paginator.assert_called_once_with("list_multipart_uploads")
+    assert paginator.paginate.call_args.kwargs["Prefix"] == "exp/1.zip"
+    aborted = [c.kwargs["UploadId"] for c in fake_client.abort_multipart_upload.call_args_list]
+    assert aborted == ["a", "c"]
+    assert all(c.kwargs["Key"] == "exp/1.zip" for c in fake_client.abort_multipart_upload.call_args_list)
+
+
+def test_abort_multipart_uploads_none_open(fake_client):
+    fake_client.get_paginator.return_value.paginate.return_value = [{}]
+
+    assert storage.abort_multipart_uploads("exp/1.zip") == 0
+    fake_client.abort_multipart_upload.assert_not_called()

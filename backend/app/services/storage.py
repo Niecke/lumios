@@ -180,6 +180,21 @@ def upload_stream(
         raise
 
 
+def abort_multipart_uploads(key: str) -> int:
+    """Abort every unfinished multipart upload of exactly ``key``; returns the count."""
+    aborted = 0
+    paginator = _client.get_paginator("list_multipart_uploads")
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=key):
+        for upload in page.get("Uploads", []):
+            if upload.get("Key") != key:
+                continue
+            _client.abort_multipart_upload(
+                Bucket=S3_BUCKET, Key=key, UploadId=upload["UploadId"]
+            )
+            aborted += 1
+    return aborted
+
+
 def get_presigned_url(key: str, expires_in: int = 3600) -> str:
     from services.redis_client import cache_get, cache_set
 

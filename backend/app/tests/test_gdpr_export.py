@@ -96,20 +96,26 @@ class FakeStorage:
 
     def __init__(self, objects=None):
         self.objects = dict(objects or {})
-        self.failing: set[str] = set()
         self.read_keys: list[str] = []
         self.uploaded = None
         self.upload_args = None
+        self.aborted_keys: list[str] = []
+        self.closed_keys: list[str] = []
 
     def iter_object_chunks(self, key, chunk_size=65536):
         self.read_keys.append(key)
-        if key in self.failing:
-            raise OSError("storage down")
         if key not in self.objects:
             raise _missing()
         data = self.objects[key]
-        for i in range(0, len(data), 4):
-            yield data[i : i + 4]
+        try:
+            for i in range(0, len(data), 4):
+                yield data[i : i + 4]
+        finally:
+            self.closed_keys.append(key)
+
+    def abort_multipart_uploads(self, key):
+        self.aborted_keys.append(key)
+        return 0
 
     def get_object_bytes(self, key):  # pragma: no cover - must never be used
         raise AssertionError("the export must stream, not read whole objects")
@@ -227,12 +233,9 @@ class TestArchive:
         assert len(originals) == 2
         assert sorted(zf.read(n) for n in originals) == [b"first", b"second"]
 
-    def test_missing_or_failing_object_is_skipped_with_warning(
-        self, st, owner, library, caplog
-    ):
-        broken = _add_image(library, 1, filename="broken.jpg")
+    def test_missing_object_is_skipped_with_warning(self, st, owner, library, caplog):
+        gone = _add_image(library, 1, filename="gone.jpg")
         fine = _add_image(library, 2, filename="fine.jpg")
-        st.failing.add(broken.storage_path("originals", user_id=owner.id))
         st.objects[fine.storage_path("originals", user_id=owner.id)] = b"fine-bytes"
 
         with caplog.at_level(logging.WARNING, logger="services.gdpr_export"):
@@ -242,17 +245,46 @@ class TestArchive:
         assert zf.testzip() is None
         names = zf.namelist()
         assert zf.read(f"photos/{library.id}/originals/fine.jpg") == b"fine-bytes"
-        # Failing and missing objects are left out, not written as empty files
-        assert f"photos/{library.id}/originals/broken.jpg" not in names
+        # Missing objects are left out, not written as empty files
+        assert f"photos/{library.id}/originals/gone.jpg" not in names
         assert f"photos/{library.id}/previews/fine.jpg" not in names
         assert f"photos/{library.id}/thumbs/fine.jpg" not in names
         messages = [r.getMessage() for r in caplog.records]
-        assert f"GDPR export: could not fetch S3 object for image {broken.id} variant originals" in messages
+        assert f"GDPR export: S3 object missing for image {gone.id} variant originals, skipped" in messages
         # previews/thumbs are missing for both images: logged, never fatal
         assert any("variant thumbs" in m for m in messages)
         # The warnings name ids only, never the key or the email
         assert not any("photos/" in m or "owner@test.com" in m for m in messages)
         assert len(_gdpr_audit_rows()) == 1
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ClientError({"Error": {"Code": "SlowDown"}}, "GetObject"),
+            ClientError({"Error": {"Code": "InternalError"}}, "GetObject"),
+            OSError("read timeout"),
+        ],
+    )
+    def test_object_failing_before_first_byte_fails_the_job(
+        self, st, owner, library, admin_user, monkeypatch, error
+    ):
+        img = _add_image(library, 1)
+        key = img.storage_path("originals", user_id=owner.id)
+        real_iter = st.iter_object_chunks
+
+        def failing(k, chunk_size=65536):
+            if k == key:
+                raise error
+            yield from real_iter(k, chunk_size)
+
+        monkeypatch.setattr(st, "iter_object_chunks", failing)
+
+        with pytest.raises(type(error)):
+            run_gdpr_export(owner.id, admin_user.id, KEY)
+
+        db.session.rollback()
+        assert st.uploaded is None
+        assert _gdpr_audit_rows() == []
 
     def test_existing_empty_object_gives_an_empty_entry(self, st, owner, library):
         img = _add_image(library, 1, filename="empty.jpg")
@@ -261,6 +293,8 @@ class TestArchive:
         run_gdpr_export(owner.id, owner.id, KEY)
 
         assert st.archive().read(f"photos/{library.id}/originals/empty.jpg") == b""
+        # The body of the empty object is closed right away, not left to the GC
+        assert img.storage_path("originals", user_id=owner.id) in st.closed_keys
 
     def test_object_failing_mid_stream_fails_the_job(
         self, st, owner, library, admin_user, monkeypatch
@@ -309,8 +343,9 @@ class TestArchive:
         media = [n for n in names if n.startswith(("photos/", "videos/"))]
         assert all(".." not in n.split("/") and "\\" not in n for n in media)
         lib = library.id
-        video_name = member or video.uuid
-        image_name = member or img.uuid
+        # A name that sanitises to nothing falls back to <uuid>.<ext>
+        video_name = member or f"{video.uuid}.mp4"
+        image_name = member or f"{img.uuid}.jpg"
         assert f"videos/{lib}/originals/{video_name}" in names
         assert f"photos/{lib}/originals/{image_name}" in names
         assert f"videos/{lib}/thumbs/{os.path.splitext(video_name)[0]}.jpg" in names
@@ -345,6 +380,35 @@ class TestArchive:
         assert user_json["deleted_at"] is not None
 
 
+class TestUnfinishedUploads:
+    def test_leftover_uploads_of_the_key_are_aborted_before_the_upload(self, st, owner):
+        order = []
+        real_upload = st.upload_stream
+        st.abort_multipart_uploads = lambda key: order.append(("abort", key))
+
+        def upload(chunks, key, content_type):
+            order.append(("upload", key))
+            real_upload(chunks, key, content_type)
+
+        st.upload_stream = upload
+
+        run_gdpr_export(owner.id, owner.id, KEY)
+
+        assert order == [("abort", KEY), ("upload", KEY)]
+
+    def test_cleanup_failure_does_not_stop_the_export(self, st, owner, caplog):
+        def broken(key):
+            raise OSError("listing failed")
+
+        st.abort_multipart_uploads = broken
+
+        with caplog.at_level(logging.WARNING, logger="services.gdpr_export"):
+            run_gdpr_export(owner.id, owner.id, KEY)
+
+        assert st.uploaded is not None
+        assert any("could not clean up" in r.getMessage() for r in caplog.records)
+
+
 class TestAuditLog:
     def test_written_once_after_upload(self, st, owner, admin_user):
         run_gdpr_export(owner.id, admin_user.id, KEY)
@@ -366,8 +430,9 @@ class TestAuditLog:
         db.session.rollback()
         assert _gdpr_audit_rows() == []
 
-    def test_unknown_user_uploads_nothing(self, st, admin_user):
-        run_gdpr_export(999999, admin_user.id, KEY)
+    def test_unknown_user_raises_and_uploads_nothing(self, st, admin_user):
+        with pytest.raises(gdpr_export.GdprExportUserMissing):
+            run_gdpr_export(999999, admin_user.id, KEY)
 
         assert st.uploaded is None
         assert _gdpr_audit_rows() == []

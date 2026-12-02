@@ -1093,6 +1093,23 @@ class TestGdprExportJob:
         db.session.expire_all()
         assert db.session.get(WorkerJobError, job["id"]) is not None
 
+    def test_missing_user_fails_at_once_with_error_row(self, export_user):
+        from models import WorkerJobError
+        from services.gdpr_export import enqueue_gdpr_export
+
+        enqueue_gdpr_export(export_user.id, 42)
+        db.session.delete(export_user)
+        db.session.commit()
+        with patch("services.gdpr_export.storage") as st:
+            _run_worker("photo")
+
+        st.upload_stream.assert_not_called()
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "failed"
+        assert job["attempts"] == 1
+        row = db.session.get(WorkerJobError, job["id"])
+        assert row.error_message.startswith("GdprExportUserMissing")
+
     def test_failed_job_shows_user_id_as_target(self):
         from services.workers import _target
 

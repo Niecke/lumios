@@ -17,6 +17,7 @@ import re
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Iterator
 
+from botocore.exceptions import ClientError
 from procrastinate.exceptions import AlreadyEnqueued
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -41,6 +42,13 @@ from services.zip_stream import stream_zip
 logger = logging.getLogger(__name__)
 
 IMAGE_VARIANTS = ("originals", "previews", "thumbs")
+
+# Error codes of a get_object on a key that does not exist
+_MISSING_CODES = {"NoSuchKey", "404", "NotFound"}
+
+
+class GdprExportUserMissing(Exception):
+    """The user of a queued export no longer exists; the job is not retried."""
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -213,19 +221,23 @@ def _object_entry(
 ) -> tuple[str, Callable[[], Iterable[bytes]]] | None:
     """Open one object and read its first chunk before the entry is yielded.
 
-    A missing object, or one that fails before its first byte, is skipped
-    with a warning (``what`` names it by ids only, never the key). A failure
-    after the first byte propagates: the upload is aborted and the job retried,
-    so a truncated file never ends up in a "successful" export. An empty object
-    that exists gives an empty entry.
+    A missing object is skipped with a warning (``what`` names it by ids only,
+    never the key). Any other error (throttling, a timeout, a reset, also
+    after the first byte) propagates: the upload is aborted and the job
+    retried, so an incomplete export never counts as a success. An empty
+    object that exists gives an empty entry.
     """
     chunks = storage.iter_object_chunks(key)
     try:
         first = next(chunks, None)
-    except Exception:
-        logger.warning("GDPR export: could not fetch S3 object for %s", what)
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if code not in _MISSING_CODES:
+            raise
+        logger.warning("GDPR export: S3 object missing for %s, skipped", what)
         return None
     if first is None:
+        chunks.close()
         return entry_name, lambda: []
     return entry_name, lambda: itertools.chain((first,), chunks)
 
@@ -240,6 +252,11 @@ def _entries(data: dict) -> Iterator[tuple[str, Callable[[], Iterable[bytes]]]]:
             yield entry
 
 
+def _fallback_name(uuid: str, s3_key: str) -> str:
+    """``<uuid>.<ext>`` for a file whose own name sanitises to nothing."""
+    return uuid + os.path.splitext(s3_key or "")[1]
+
+
 def _media_entries(
     user_id: int, images: list[Image], videos: list[Video]
 ) -> list[tuple[str, str, str]]:
@@ -249,7 +266,9 @@ def _media_entries(
     """
     media: list[tuple[str, str, str]] = []
     for img in images:
-        filename = _member_basename(img.original_filename, img.uuid)
+        filename = _member_basename(
+            img.original_filename, _fallback_name(img.uuid, img.s3_key)
+        )
         for variant in IMAGE_VARIANTS:
             media.append(
                 (
@@ -259,7 +278,9 @@ def _media_entries(
                 )
             )
     for video in videos:
-        filename = _member_basename(video.original_filename, video.uuid)
+        filename = _member_basename(
+            video.original_filename, _fallback_name(video.uuid, video.s3_key)
+        )
         media.append(
             (
                 f"videos/{video.library_id}/originals/{filename}",
@@ -282,20 +303,27 @@ def _media_entries(
 def run_gdpr_export(user_id: int, admin_id: int, s3_key: str) -> None:
     """Build the export of ``user_id``, upload it to ``s3_key`` and audit log it.
 
-    A failing upload or an object failing mid-read raises (the job is retried);
-    the audit row is only written after the archive is stored.
+    A failing upload or object read raises (the job is retried); a user that
+    no longer exists raises ``GdprExportUserMissing`` (not retried, the job
+    ends failed and shows on /admin/workers). The audit row is only written
+    after the archive is stored.
     """
     # db.session.get() returns soft-deleted users — intentional for GDPR
     user = db.session.get(User, user_id)
     if user is None:
-        logger.warning("GDPR export: user %d no longer exists, nothing exported", user_id)
-        return
+        raise GdprExportUserMissing(f"user {user_id} no longer exists")
 
     data = collect_export_data(user)
     # End the read transaction before the (long) upload: it would otherwise
     # sit idle in transaction, holding ACCESS SHARE locks that block a
     # migration's ALTER TABLE (and every query queued behind it) and vacuum.
     db.session.rollback()
+    # A run killed hard (SIGKILL, OOM) never aborts its multipart upload, and
+    # the bucket has no lifecycle rule: drop such leftovers of this key first.
+    try:
+        storage.abort_multipart_uploads(s3_key)
+    except Exception:
+        logger.warning("GDPR export: could not clean up unfinished uploads of user %d", user_id)
     storage.upload_stream(stream_zip(_entries(data)), s3_key, "application/zip")
 
     write_audit_log(

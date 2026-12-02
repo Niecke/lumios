@@ -52,7 +52,20 @@ COVER_RETRY = RetryStrategy(max_attempts=COVER_MAX_RUNS - 1, wait=5, exponential
 
 # Total runs of a GDPR export job, the first one included
 GDPR_EXPORT_MAX_RUNS = 3
-GDPR_EXPORT_RETRY = RetryStrategy(
+
+
+class GdprExportRetryStrategy(RetryStrategy):
+    """Backoff for GDPR exports, except when the user is gone for good."""
+
+    def get_retry_decision(self, *, exception, job):
+        from services.gdpr_export import GdprExportUserMissing
+
+        if isinstance(exception, GdprExportUserMissing):
+            return None
+        return super().get_retry_decision(exception=exception, job=job)
+
+
+GDPR_EXPORT_RETRY = GdprExportRetryStrategy(
     max_attempts=GDPR_EXPORT_MAX_RUNS - 1, wait=5, exponential_wait=2
 )
 
