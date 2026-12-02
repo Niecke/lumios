@@ -67,6 +67,7 @@ input:focus { outline: none; border-color: #1a73e8; box-shadow: 0 0 0 2px rgba(2
 .btn-sm { padding: 0.25rem 0.75rem; font-size: 0.875rem; }
 .roles { display: inline-flex; flex-wrap: wrap; gap: 0.25rem; }
 .text-muted { color: #5f6368; font-style: italic; }
+.nowrap { white-space: nowrap; }
 
 .form-group { margin-bottom: 1.5rem; }
 .form-control { 

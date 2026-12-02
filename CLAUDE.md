@@ -56,6 +56,7 @@ lumios/
 │   │   │   ├── images.py     # Pillow processing: watermarked preview + thumbnail
 │   │   │   ├── mail.py       # Brevo email sending
 │   │   │   ├── mail_texts.py # Per-language text catalogue of the user-facing mails (de/en)
+│   │   │   ├── metrics.py    # Prometheus counters, queue gauge collector, /metrics server (see Metrics)
 │   │   │   ├── redis_client.py # Shared Redis client
 │   │   │   ├── schema.py     # Is the DB schema at/past this code's Alembic head? (readiness checks)
 │   │   │   ├── storage.py    # S3-compatible storage operations
@@ -78,6 +79,7 @@ lumios/
 │   │   ├── security.py       # @login_required, @require_role, @require_api_auth, @require_api_role
 │   │   ├── worker.py         # Procrastinate app, queues (default/video/photo), tasks, schema wait + probe state
 │   │   ├── tracing.py        # @traced decorator for OpenTelemetry spans
+│   │   ├── gunicorn_conf.py # Gunicorn hooks: /metrics server in the master, multiprocess cleanup
 │   │   └── gunicorn_logging.conf
 │   ├── Dockerfile            # Multi-stage: builder + python-slim runtime
 │   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
@@ -150,7 +152,7 @@ python3 /entrypoint.py worker --queue video --concurrency 1   # run a pipeline's
 python -m procrastinate --app=worker.worker_app shell         # inspect/retry jobs (from app/)
 
 # CLI commands (registered in main.py)
-flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 1 year, and pending accounts whose 72 h activation token expired
+flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 30 days (`ACCOUNT_RETENTION_DAYS` in config.py), and pending accounts whose 72 h activation token expired
 flask purge-audit-logs                   # Purge audit logs older than 90 days
 flask purge-notifications                # Purge notifications seen more than NOTIFICATION_RETENTION_DAYS (90) days ago
 flask apply-agb-acceptance               # Apply AGB acceptance after effective date (manual run; the default worker does it daily at 03:00 UTC)
@@ -242,6 +244,8 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `VIDEO_JOB_TIMEOUT_SECONDS` | `600` | Upper bound for one ffmpeg call of a video job; a hung process is killed and the job retried |
 | `NOTIFICATION_RETENTION_DAYS` | `90` | Notifications seen (`seen_at`) longer ago than this are deleted by the daily `flask purge-notifications` CronJob; unseen ones are kept (Helm: `backend.notificationRetentionDays`) |
 | `WORKER_JOB_RETENTION_DAYS` | `30` | Finished Procrastinate jobs (`succeeded`, `failed`, `cancelled`, `aborted`) and their events are deleted by the daily `clean_old_jobs` task once the job finished this many days ago (Helm: `backend.jobRetentionDays`) |
+| `METRICS_PORT` | `9090` | Port of the Prometheus `/metrics` server of the backend (Gunicorn master) and of every worker pod; never routed by an Ingress (Helm: `metrics.port`) |
+| `PROMETHEUS_MULTIPROC_DIR` | `/dev/shm/prometheus` | Set and emptied by `entrypoint.py` before Gunicorn starts; the Gunicorn workers write their counters there. Unset for the worker pods (one process each) |
 | `INIT_ADMIN_PASSWORD` | random | Password of the seeded admin; generated (16 chars, letters, digits and `!@#\$%&*`) if empty |
 | `MIN_PASSWORD_LENGTH` | `8` | Minimum password length |
 | `PASSWORD_HASHER_TIME_COST` | `2` | Argon2id time cost |
@@ -334,7 +338,7 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 **agb_updates** — `id, version, summary, notified_at (indexed), effective_at, applied_at`
 
 ### Rules
-- `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 1 year via `flask purge-deleted-accounts`.
+- `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 30 days (`ACCOUNT_RETENTION_DAYS`, `config.py`) via `flask purge-deleted-accounts`; until then `/admin/users` lists soft-deleted users with a `Deleted` badge and their purge date (only the GDPR export is offered for them).
 - A pending account (`activation_pending`, not `is_system`) whose activation token is older than 72 h does not count toward `MAX_USERS` and is hard-deleted by the same nightly `flask purge-deleted-accounts`, which frees its address. Pending rows without `activation_token_created_at` (legacy) never expire. `POST /api/v1/auth/register` refuses a malformed address with 400 `Invalid email address`.
 - `archived_at` on libraries is currently not set by any lifecycle job (the column exists, nothing populates it; issue #435 was closed as not planned). The object storage provider has no storage tiers, so there is no lifecycle rule either; the column stays unused.
 - Audit logs retain for 90 days then are purged via `flask purge-audit-logs` (IP address is personal data under GDPR).
@@ -478,6 +482,18 @@ The user-facing mails (registration, activation, gallery finished, account cance
 `services/covers.py` builds the small cover shown on the photographer's library list. The `generate_library_cover(library_id)` job (queue `photo`) reads only `previews/` objects (watermarked, never originals) of the newest non-deleted images (`created_at DESC, id DESC`): 4 or more usable previews give a 640×400 JPEG as 2×2 grid (centre-cropped cells), 1–3 give the newest one full size. Each preview is shrunk to 640×400 while it is decoded, so memory stays small on the 256Mi pod. A missing or undecodable preview is skipped; a library without any image gets `cover_key = NULL` (the SPA shows the icon placeholder) and the old object is deleted, while a library whose candidates are all unusable keeps its current cover (warning logged). Each run writes a fresh key `covers/cover-<8 hex>.jpg`, commits `libraries.cover_key`, then deletes the previous object, so a cached URL never shows a half-written file. `cover_url` (presigned) is returned by `GET /api/v1/libraries` and `GET /api/v1/public/libraries/<uuid>`; the key itself is never exposed.
 
 The job is enqueued by `enqueue_library_cover()` (best effort, never fails the request, call it after the commit) after an image upload (photographer or customer), an image delete and `POST .../watermark/apply` (when at least one preview was rewritten). `lock` and `queueing_lock` are `library-cover-<id>` and `schedule_in` is 30 s, so a burst of changes gives one job. Retries and the `/admin/workers` error line work like the video job (3 runs, `COVER_MAX_RUNS`); the admin target is the library id. `flask purge-deleted-accounts` deletes the cover object.
+
+### Metrics
+
+Prometheus metrics (`services/metrics.py`, `prometheus_client`) are served on `METRICS_PORT` (9090), never on 8080: the Flask app has no `/metrics` route. The backend runs Gunicorn with `-c /app/gunicorn_conf.py`; its `when_ready` hook serves the counters of all workers, summed from `PROMETHEUS_MULTIPROC_DIR`, from the master, `child_exit` marks a dead worker. Only Counters are used in the request path (Info and Enum do not work in multiprocess mode). Every worker pod serves its own registry (`entrypoint.py worker`). The chart exposes the port as `metrics` on the backend Service and on the headless `<release>-workers-metrics` Service (selects the pod label `lumios.at/metrics: worker`).
+
+- `lumios_logins_total{result=success|failure|locked}`: password and Google logins (API and template routes); `locked` = refused while the client IP is blocked. `lumios_login_lockouts_total`: IPs that reached `FAILED_LOGIN_MAX_ATTEMPTS`
+- `lumios_uploads_total{kind=image|video,source=photographer|customer}` and `lumios_upload_bytes_total{kind,source}`: stored image uploads, finalized video uploads (video bytes are the size declared at init; a concurrent second finalize is not counted)
+- `lumios_share_link_views_total`: first page of `GET /api/v1/public/libraries/<uuid>`
+- `lumios_job_failures_total{queue,task}` (every worker pod): job runs that raised (not stalled recoveries)
+- `worker-default` pod only, read from the database at most every 15 s (`QueueCollector`, `services/workers.py::queue_metrics`): `lumios_jobs{queue,state}`, `lumios_job_oldest_queued_age_seconds{queue}` (0 when nothing waits), `lumios_worker_pods_alive{queue}`
+
+No label carries personal data (IP, email, library uuid, user id). Add a counter in `services/metrics.py` with a never-raising `record_*` helper and call it once the action succeeded (after the commit where the action writes to the database). Every known label combination starts at 0 (`init_series()` at import for logins and uploads; each worker pod creates its queue's `lumios_job_failures_total` series via `worker.init_failure_metrics`, list in `FAILURE_COUNTED_TASKS`), so `increase()` alerts see the first event after a restart: add the labels of a new counter there.
 
 ### Backups on the admin pages
 
@@ -667,6 +683,7 @@ tests/
 ├── test_login_protection.py
 ├── test_mail.py
 ├── test_mail_texts.py        # mail catalogue parity (every mail/field in every language, same placeholders)
+├── test_metrics.py           # counters at their call sites, QueueCollector, gunicorn_conf hooks, no /metrics on 8080
 ├── test_migrations.py
 ├── test_models.py
 ├── test_procrastinate_schema.py
@@ -769,7 +786,7 @@ lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumio
 - Application data (database, object storage) lives on Hetzner in the EU
 - Audit logs contain IP address → personal data → purge after 90 days
 - Customer sessions are anonymous — no name or email collected
-- Photographer right-to-erasure: soft-delete → hard-delete after 1 year
+- Photographer right-to-erasure: soft-delete → hard-delete after 30 days
 - AGB (Terms of Service) acceptance tracked per user (`agb_accepted_at`, `agb_version`)
 - DPAs required with the processors in use: Hetzner, Cloudflare, Brevo, Sentry, and Google Cloud for the off-site backups (#411). All are listed in `landingpage/src/datenschutz.html` and `avv.html`; keep them in step when a processor changes
 - Privacy policy + Impressum pages required before go-live

@@ -29,19 +29,22 @@ from models import (
     AuditLogType,
 )
 import services.storage as storage
-from config import MIN_PASSWORD_LENGTH, NOTIFICATION_RETENTION_DAYS
+from config import (
+    ACCOUNT_RETENTION_DAYS,
+    MIN_PASSWORD_LENGTH,
+    NOTIFICATION_RETENTION_DAYS,
+)
 from services.audit import write_audit_log
 from services.auth import expired_pending_users_filter
 
-ACCOUNT_RETENTION_DAYS = 30
 AUDIT_LOG_RETENTION_DAYS = 90
 
 
 @click.command("purge-deleted-accounts")
 @with_appcontext
 def purge_deleted_accounts() -> None:
-    """Hard-delete accounts soft-deleted more than 30 days ago, and pending accounts
-    whose activation token expired without being used.
+    """Hard-delete accounts soft-deleted more than ACCOUNT_RETENTION_DAYS days ago, and
+    pending accounts whose activation token expired without being used.
 
     For each qualifying user, removes all associated DB rows and object storage objects
     (photos, previews, thumbnails). Object storage failures are logged and skipped so that
@@ -62,7 +65,11 @@ def purge_deleted_accounts() -> None:
         )
         expired_pending = (
             db.session.execute(
-                select(User).where(*expired_pending_users_filter(ran_at))
+                # Lock the rows until the purge commits and skip rows another
+                # transaction holds: a resend refreshing the token is not purged.
+                select(User)
+                .where(*expired_pending_users_filter(ran_at))
+                .with_for_update(skip_locked=True)
             )
             .scalars()
             .all()

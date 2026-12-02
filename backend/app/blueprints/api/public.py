@@ -29,6 +29,7 @@ from services.zip_stream import stream_zip
 from services.mail import notify_gallery_finished, add_to_brevo_waitlist
 from config import MAX_USERS, BREVO_WAITLIST_LIST_ID, VIDEO_UPLOADS_ENABLED
 from services.covers import cover_url
+from services.metrics import record_share_link_view
 from services.redis_client import get_redis, cache_get, cache_set, cache_delete_pattern
 from services.images import validate_upload, process_and_store_image
 from services.videos import (
@@ -235,11 +236,15 @@ def get_public_library(library_uuid: str):
     cached = cache_get(cache_key)
     if cached is not None:
         db.session.commit()
+        if page == 1:
+            record_share_link_view()
         return jsonify(cached)
 
     media_dicts, total = _public_media_page(library, page, page_size)
 
     db.session.commit()
+    if page == 1:
+        record_share_link_view()
 
     result = {
         "library": {
