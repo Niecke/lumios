@@ -17,6 +17,7 @@ def _not_found():
 def fake_client(app, monkeypatch):
     client = MagicMock()
     monkeypatch.setattr(storage, "_client", client)
+    monkeypatch.setattr(storage, "_check_client", client)
     return client
 
 
@@ -61,6 +62,16 @@ def test_check_bucket_raises_when_endpoint_unreachable(fake_client, monkeypatch)
 
     with pytest.raises(BotoCoreError):
         storage.check_bucket()
+
+
+def test_check_client_has_short_timeouts_and_no_retries():
+    config = storage._check_client.meta.config
+
+    assert config.connect_timeout == storage.CHECK_TIMEOUT_SECONDS == 10
+    assert config.read_timeout == 10
+    assert config.retries["total_max_attempts"] == 1
+    # The regular client keeps botocore's defaults.
+    assert storage._client.meta.config.connect_timeout == 60
 
 
 def test_check_bucket_sets_dev_cors_only_in_debug(fake_client, monkeypatch):

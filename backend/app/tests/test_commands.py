@@ -713,8 +713,23 @@ class TestSeedTestData:
 # ---------------------------------------------------------------------------
 
 def _missing_bucket():
+    # A real HeadBucket 404 has no body: botocore reports the status as code.
     return ClientError(
-        {"Error": {"Code": "NoSuchBucket", "Message": "secret-ish detail"}}, "HeadBucket"
+        {
+            "Error": {"Code": "404", "Message": "Not Found"},
+            "ResponseMetadata": {"HTTPStatusCode": 404},
+        },
+        "HeadBucket",
+    )
+
+
+def _unavailable():
+    return ClientError(
+        {
+            "Error": {"Code": "503", "Message": "secret-ish detail"},
+            "ResponseMetadata": {"HTTPStatusCode": 503},
+        },
+        "HeadBucket",
     )
 
 
@@ -722,6 +737,7 @@ def _missing_bucket():
 def storage_client(app, monkeypatch):
     client = MagicMock()
     monkeypatch.setattr(storage_module, "_client", client)
+    monkeypatch.setattr(storage_module, "_check_client", client)
     monkeypatch.setattr(storage_module, "DEBUG", False)
     monkeypatch.setattr(commands_module.time, "sleep", lambda _s: None)
     monkeypatch.setattr(commands_module, "S3_ENDPOINT_URL", "https://nbg1.example-objectstorage.com")
@@ -742,24 +758,58 @@ class TestCheckStorage:
         storage_client.head_bucket.assert_called_once_with(Bucket="lumios-prod")
         storage_client.create_bucket.assert_not_called()
 
-    def test_exits_one_after_retries_naming_bucket_and_endpoint(
-        self, app, storage_client, monkeypatch
+    def test_missing_bucket_exits_one_at_once_naming_bucket_and_endpoint(
+        self, app, storage_client
     ):
-        monkeypatch.setattr(storage_module, "S3_ACCESS_KEY", "AKIA-access-key-value")
-        monkeypatch.setattr(storage_module, "S3_SECRET_KEY", "super-secret-key-value")
         storage_client.head_bucket.side_effect = _missing_bucket()
 
         result = _check_storage(app)
 
         assert result.exit_code == 1
-        assert storage_client.head_bucket.call_count == commands_module.STORAGE_CHECK_ATTEMPTS
+        storage_client.head_bucket.assert_called_once()
         storage_client.create_bucket.assert_not_called()
         assert "lumios-prod" in result.output
         assert "https://nbg1.example-objectstorage.com" in result.output
-        assert "NoSuchBucket" in result.output
-        assert "AKIA-access-key-value" not in result.output
-        assert "super-secret-key-value" not in result.output
+        assert "(404)" in result.output
+
+    @pytest.mark.parametrize("code,status", [("403", 403), ("AccessDenied", 403), ("400", 400)])
+    def test_client_errors_are_not_retried(self, app, storage_client, code, status):
+        storage_client.head_bucket.side_effect = ClientError(
+            {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
+            "HeadBucket",
+        )
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        storage_client.head_bucket.assert_called_once()
+
+    def test_server_errors_exit_one_after_retries_without_message(
+        self, app, storage_client
+    ):
+        storage_client.head_bucket.side_effect = _unavailable()
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        assert storage_client.head_bucket.call_count == commands_module.STORAGE_CHECK_ATTEMPTS
+        assert "lumios-prod" in result.output
+        assert "(503)" in result.output
         assert "secret-ish detail" not in result.output
+
+    def test_throttling_is_retried(self, app, storage_client):
+        storage_client.head_bucket.side_effect = [
+            ClientError(
+                {"Error": {"Code": "SlowDown"}, "ResponseMetadata": {"HTTPStatusCode": 503}},
+                "HeadBucket",
+            ),
+            {},
+        ]
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 0, result.output
+        assert storage_client.head_bucket.call_count == 2
 
     def test_unreachable_endpoint_fails_with_error_class(self, app, storage_client):
         storage_client.head_bucket.side_effect = EndpointConnectionError(
@@ -769,10 +819,11 @@ class TestCheckStorage:
         result = _check_storage(app)
 
         assert result.exit_code == 1
+        assert storage_client.head_bucket.call_count == commands_module.STORAGE_CHECK_ATTEMPTS
         assert "EndpointConnectionError" in result.output
 
     def test_recovers_when_bucket_answers_on_retry(self, app, storage_client):
-        storage_client.head_bucket.side_effect = [_missing_bucket(), {}]
+        storage_client.head_bucket.side_effect = [_unavailable(), {}]
 
         result = _check_storage(app)
 

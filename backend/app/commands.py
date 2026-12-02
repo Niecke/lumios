@@ -257,13 +257,31 @@ def _storage_error_reason(exc: Exception) -> str:
     return type(exc).__name__
 
 
+_RETRYABLE_STORAGE_CODES = {"SlowDown", "Throttling", "ThrottlingException", "RequestTimeout"}
+
+
+def _storage_error_is_retryable(exc: Exception) -> bool:
+    """Connection errors, 5xx and throttling may pass; a 4xx (missing bucket,
+    wrong key, wrong region) will not, so retrying it only delays the exit."""
+    if not isinstance(exc, ClientError):
+        return True
+    code = str(exc.response.get("Error", {}).get("Code", ""))
+    if code in _RETRYABLE_STORAGE_CODES:
+        return True
+    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if status is None and code.isdigit():
+        status = int(code)
+    return status is None or status >= 500
+
+
 @click.command("check-storage")
 @with_appcontext
 def check_storage() -> None:
     """Check that the configured S3 bucket exists and is reachable.
 
-    Run by entrypoint.py before Gunicorn starts. Retries briefly so a slow
-    object store does not fail a rollout, then exits 1. Never creates a bucket.
+    Run by entrypoint.py before Gunicorn starts. Retries connection errors,
+    5xx and throttling briefly so a slow object store does not fail a rollout,
+    then exits 1; a 4xx answer exits 1 at once. Never creates a bucket.
     """
     reason = ""
     for attempt in range(1, STORAGE_CHECK_ATTEMPTS + 1):
@@ -271,6 +289,8 @@ def check_storage() -> None:
             storage.check_bucket()
         except (ClientError, BotoCoreError) as exc:
             reason = _storage_error_reason(exc)
+            if not _storage_error_is_retryable(exc):
+                break
             if attempt < STORAGE_CHECK_ATTEMPTS:
                 click.echo(
                     f"Object storage not ready ({reason}, attempt {attempt}/"

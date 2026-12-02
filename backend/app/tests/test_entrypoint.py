@@ -192,7 +192,7 @@ def test_start_skips_storage_check_when_disabled(entrypoint, calls, monkeypatch,
     assert len(calls["execv"]) == 1
 
 
-def test_migrate_and_worker_commands_do_not_check_storage(entrypoint, calls, monkeypatch):
+def test_migrate_command_does_not_check_storage(entrypoint, calls, monkeypatch):
     monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py", "migrate"])
 
     with pytest.raises(SystemExit):
@@ -267,6 +267,16 @@ def test_worker_command_waits_for_database_then_runs_worker(
     # the connection pool is closed on shutdown
     assert fake_worker.closed == [True]
     assert calls["execv"] == []
+
+
+def test_worker_command_does_not_check_storage(entrypoint, calls, fake_worker, monkeypatch):
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py", "worker", "--queue", "photo"])
+
+    with pytest.raises(SystemExit):
+        entrypoint.main()
+
+    assert ["check-storage"] not in calls["run"]
+    assert fake_worker.runs
 
 
 def test_worker_command_defaults_to_one_job_at_a_time(

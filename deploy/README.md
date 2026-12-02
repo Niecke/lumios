@@ -101,18 +101,24 @@ namespace `lumios` and the GitRepository `lumios` belong to
 
 Create the bucket, its access key and pick its location before the first
 deploy. The backend never creates a bucket: at startup `entrypoint.py` runs
-`flask check-storage`, a `HeadBucket` on `s3.bucket` (six attempts, five
-seconds apart), and the container exits before Gunicorn starts when the bucket
-is missing or the endpoint or key cannot reach it. The log line names the
-bucket and the endpoint, never the keys. Such a pod never becomes ready, so a
+`flask check-storage`, a `HeadBucket` on `s3.bucket`, and the container exits
+before Gunicorn starts when the bucket is missing or the endpoint or key cannot
+reach it. Each attempt gives up after 10 seconds (connect and read). A 4xx
+answer (missing bucket, wrong key, wrong region) fails at once; connection
+errors, 5xx and throttling are retried, six attempts five seconds apart, so the
+check ends within about two and a half minutes, inside the startup probe
+(300 s). The log line names the bucket and the endpoint, never the keys. Such a pod never becomes ready, so a
 rollout with a wrong bucket name, endpoint, region or key leaves the old pods
 serving and Flux rolls the release back. `STORAGE_STARTUP_CHECK=false` skips
-the check (local use only).
+the check (local use only). With `DEBUG=true` the check also sets the dev CORS
+rule on the bucket that the browser's presigned video PUT needs, so skipping it
+locally skips that rule too.
 
 Set `s3.region` (rendered as `S3_REGION` for the backend, workers and
 CronJobs) to the bucket's location: requests are signed for that region, and
 Hetzner Object Storage expects `nbg1`, `fsn1` or `hel1`, not the chart default
-`auto`. Production sets `nbg1` in `prod/helmrelease.yaml`.
+`auto`. All environments use `nbg1`, set in `prod/helmrelease.yaml` and
+`staging/helmrelease.yaml`.
 
 ### The credentials Secret
 
@@ -213,9 +219,8 @@ runs at a negative priority so the kubelet evicts it before production, and is
 sized small. It runs the same images as production; the frontend's Google
 client id, landing-page links and app URL are set per environment at runtime
 (`/config.js`, written from the container's environment). It uses the bucket
-`lumios-staging`, with a key that cannot reach the production bucket. Set
-`s3.region` in `staging/helmrelease.yaml` to that bucket's location (see "The
-bucket"); until then it is signed with `auto`.
+`lumios-staging` (location `nbg1`), with a key that cannot reach the
+production bucket.
 
 ## Staging (Talos, private)
 

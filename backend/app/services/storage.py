@@ -24,7 +24,7 @@ from config import (
 )
 
 
-def _make_client(endpoint_url: str):
+def _make_client(endpoint_url: str, **config_overrides):
     return boto3.client(
         "s3",
         endpoint_url=endpoint_url,
@@ -36,6 +36,7 @@ def _make_client(endpoint_url: str):
             s3={"addressing_style": "path"},
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
+            **config_overrides,
         ),
     )
 
@@ -43,14 +44,27 @@ def _make_client(endpoint_url: str):
 _client = _make_client(S3_ENDPOINT_URL)
 _public_client = _make_client(S3_PUBLIC_ENDPOINT_URL)
 
+# The startup check must give up quickly on an endpoint that drops packets:
+# botocore's defaults (60 s connect timeout, several retries) would outlast the
+# backend's startup probe before the error is logged. check-storage retries
+# itself, so botocore does not.
+CHECK_TIMEOUT_SECONDS = 10
+_check_client = _make_client(
+    S3_ENDPOINT_URL,
+    connect_timeout=CHECK_TIMEOUT_SECONDS,
+    read_timeout=CHECK_TIMEOUT_SECONDS,
+    retries={"total_max_attempts": 1},
+)
+
 
 def check_bucket() -> None:
     """Check that the configured bucket exists and is reachable with our key.
 
     Never creates a bucket: the bucket, its key and its region are set up by
     the operator. Errors (``ClientError``, ``BotoCoreError``) propagate to the
-    caller; the ``check-storage`` CLI command runs this at startup."""
-    _client.head_bucket(Bucket=S3_BUCKET)
+    caller; the ``check-storage`` CLI command runs this at startup. Uses a
+    client with short timeouts and no botocore retries."""
+    _check_client.head_bucket(Bucket=S3_BUCKET)
     if DEBUG:
         _set_bucket_cors_for_dev()
 
