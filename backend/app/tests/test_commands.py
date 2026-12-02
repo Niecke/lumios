@@ -134,6 +134,99 @@ class TestRetentionBoundary:
 
 
 # ---------------------------------------------------------------------------
+# Expired pending accounts
+# ---------------------------------------------------------------------------
+
+
+def _pending_user(
+    email: str, created_hours_ago: float | None, is_system: bool = False
+) -> User:
+    user = User(
+        email=email,
+        active=False,
+        activation_pending=True,
+        activation_token=f"token-{email}",
+        activation_token_created_at=(
+            None
+            if created_hours_ago is None
+            else datetime.now(timezone.utc) - timedelta(hours=created_hours_ago)
+        ),
+        is_system=is_system,
+    )
+    user.set_password("TestPass123!")
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+def _last_job_run() -> JobRun:
+    return db.session.execute(
+        select(JobRun)
+        .where(JobRun.job_name == "purge-deleted-accounts")
+        .order_by(JobRun.id.desc())
+    ).scalars().first()
+
+
+class TestExpiredPendingAccounts:
+    def test_purges_expired_pending_user_and_roles(self, app):
+        role = Role(name="photographer", description="Photographer")
+        db.session.add(role)
+        db.session.commit()
+        user = _pending_user("expired@test.com", created_hours_ago=73)
+        user.roles = [role]
+        db.session.commit()
+        user_id = user.id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        assert db.session.get(User, user_id) is None
+        assert (
+            db.session.execute(
+                select(roles_users).where(roles_users.c.user_id == user_id)
+            ).first()
+            is None
+        )
+        assert _last_job_run().records_affected == 1
+
+    def test_keeps_fresh_legacy_active_and_system_users(self, app):
+        kept = [
+            _pending_user("fresh@test.com", created_hours_ago=71).id,
+            _pending_user("legacy@test.com", created_hours_ago=None).id,
+            _pending_user("system@test.com", created_hours_ago=500, is_system=True).id,
+            _active_user("active@test.com").id,
+        ]
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        for user_id in kept:
+            assert db.session.get(User, user_id) is not None
+        run = _last_job_run()
+        assert run.status == "success"
+        assert run.records_affected == 0
+
+    def test_counts_soft_deleted_and_expired_pending_once(self, app):
+        deleted = _soft_deleted_user("gone@test.com", deleted_days_ago=40)
+        expired = _pending_user("expired@test.com", created_hours_ago=100)
+        # Soft-deleted and expired pending at once: purged once, counted once
+        both = _pending_user("both@test.com", created_hours_ago=100)
+        both.deleted_at = datetime.now(timezone.utc) - timedelta(days=40)
+        db.session.commit()
+        ids = [deleted.id, expired.id, both.id]
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0
+        db.session.expire_all()
+        for user_id in ids:
+            assert db.session.get(User, user_id) is None
+        assert _last_job_run().records_affected == 3
+
+
+# ---------------------------------------------------------------------------
 # DB cascade deletion
 # ---------------------------------------------------------------------------
 

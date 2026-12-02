@@ -31,6 +31,7 @@ from models import (
 import services.storage as storage
 from config import MIN_PASSWORD_LENGTH, NOTIFICATION_RETENTION_DAYS
 from services.audit import write_audit_log
+from services.auth import expired_pending_users_filter
 
 ACCOUNT_RETENTION_DAYS = 30
 AUDIT_LOG_RETENTION_DAYS = 90
@@ -39,7 +40,8 @@ AUDIT_LOG_RETENTION_DAYS = 90
 @click.command("purge-deleted-accounts")
 @with_appcontext
 def purge_deleted_accounts() -> None:
-    """Hard-delete accounts soft-deleted more than 30 days ago.
+    """Hard-delete accounts soft-deleted more than 30 days ago, and pending accounts
+    whose activation token expired without being used.
 
     For each qualifying user, removes all associated DB rows and object storage objects
     (photos, previews, thumbnails). Object storage failures are logged and skipped so that
@@ -49,7 +51,7 @@ def purge_deleted_accounts() -> None:
     ran_at = datetime.now(timezone.utc)
 
     try:
-        users = (
+        deleted_users = (
             db.session.execute(
                 select(User).where(
                     User.deleted_at.isnot(None), User.deleted_at <= cutoff
@@ -58,6 +60,16 @@ def purge_deleted_accounts() -> None:
             .scalars()
             .all()
         )
+        expired_pending = (
+            db.session.execute(
+                select(User).where(*expired_pending_users_filter(ran_at))
+            )
+            .scalars()
+            .all()
+        )
+        seen_ids = {user.id for user in deleted_users}
+        expired_pending = [u for u in expired_pending if u.id not in seen_ids]
+        users = [*deleted_users, *expired_pending]
 
         if not users:
             current_app.logger.info(
@@ -75,12 +87,19 @@ def purge_deleted_accounts() -> None:
             db.session.commit()
             return
 
-        current_app.logger.info(
-            "purge-deleted-accounts: purging %d account(s) deleted before %s",
-            len(users),
-            cutoff.date(),
-            extra={"log_type": "cleanup"},
-        )
+        if deleted_users:
+            current_app.logger.info(
+                "purge-deleted-accounts: purging %d account(s) deleted before %s",
+                len(deleted_users),
+                cutoff.date(),
+                extra={"log_type": "cleanup"},
+            )
+        if expired_pending:
+            current_app.logger.info(
+                "purge-deleted-accounts: purging %d expired pending account(s)",
+                len(expired_pending),
+                extra={"log_type": "cleanup"},
+            )
 
         for user in users:
             _purge_user(user)
