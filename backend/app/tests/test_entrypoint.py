@@ -18,6 +18,7 @@ def entrypoint(monkeypatch):
     monkeypatch.delenv("RUN_MIGRATIONS", raising=False)
     monkeypatch.delenv("SEED_TEST_DATA", raising=False)
     monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.delenv("STORAGE_STARTUP_CHECK", raising=False)
     return module
 
 
@@ -111,7 +112,7 @@ def test_start_runs_migrations(entrypoint, calls, monkeypatch, value):
 
     entrypoint.main()
 
-    assert calls["run"] == [["db", "current"], ["db", "upgrade"]]
+    assert calls["run"] == [["db", "current"], ["db", "upgrade"], ["check-storage"]]
     assert len(calls["execv"]) == 1
 
 
@@ -124,7 +125,7 @@ def test_start_skips_migrations_but_waits_for_database(
 
     entrypoint.main()
 
-    assert calls["run"] == [["db", "current"]]
+    assert calls["run"] == [["db", "current"], ["check-storage"]]
     assert len(calls["execv"]) == 1
 
 
@@ -143,6 +144,61 @@ def test_start_fails_when_upgrade_fails(entrypoint, monkeypatch):
         entrypoint.main()
 
     assert execv == []
+
+
+def test_start_checks_storage_after_migrations_and_before_gunicorn(
+    entrypoint, monkeypatch
+):
+    order = []
+
+    def fake_run(cmd, **kwargs):
+        order.append(cmd[3:])
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(entrypoint.subprocess, "run", fake_run)
+    monkeypatch.setattr(entrypoint.os, "execv", lambda *a: order.append("gunicorn"))
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py"])
+
+    entrypoint.main()
+
+    assert order == [["db", "current"], ["db", "upgrade"], ["check-storage"], "gunicorn"]
+
+
+def test_start_exits_without_gunicorn_when_storage_check_fails(entrypoint, monkeypatch):
+    def fake_run(cmd, **kwargs):
+        code = 1 if cmd[3:] == ["check-storage"] else 0
+        return subprocess.CompletedProcess(cmd, code, stdout=b"", stderr=b"")
+
+    execv = []
+    monkeypatch.setattr(entrypoint.subprocess, "run", fake_run)
+    monkeypatch.setattr(entrypoint.os, "execv", lambda *a: execv.append(a))
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py"])
+
+    with pytest.raises(SystemExit) as exc:
+        entrypoint.main()
+
+    assert exc.value.code == 1
+    assert execv == []
+
+
+@pytest.mark.parametrize("value", ["false", "0", "no"])
+def test_start_skips_storage_check_when_disabled(entrypoint, calls, monkeypatch, value):
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py"])
+    monkeypatch.setenv("STORAGE_STARTUP_CHECK", value)
+
+    entrypoint.main()
+
+    assert ["check-storage"] not in calls["run"]
+    assert len(calls["execv"]) == 1
+
+
+def test_migrate_and_worker_commands_do_not_check_storage(entrypoint, calls, monkeypatch):
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py", "migrate"])
+
+    with pytest.raises(SystemExit):
+        entrypoint.main()
+
+    assert ["check-storage"] not in calls["run"]
 
 
 @pytest.fixture

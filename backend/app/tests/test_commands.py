@@ -12,7 +12,9 @@ Covers the purge-deleted-accounts command (purge-notifications further below):
 
 import pytest
 from datetime import datetime, timezone, timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from models import (
     db,
@@ -31,6 +33,9 @@ from models import (
     JobRun,
 )
 from sqlalchemy import select
+
+import commands as commands_module
+from services import storage as storage_module
 
 
 # ---------------------------------------------------------------------------
@@ -701,3 +706,75 @@ class TestSeedTestData:
             for u in db.session.execute(select(User).where(User.is_system.is_(False))).scalars()
         }
         assert emails == {"photographer@test.com", "admin@test.com"}
+
+
+# ---------------------------------------------------------------------------
+# check-storage
+# ---------------------------------------------------------------------------
+
+def _missing_bucket():
+    return ClientError(
+        {"Error": {"Code": "NoSuchBucket", "Message": "secret-ish detail"}}, "HeadBucket"
+    )
+
+
+@pytest.fixture
+def storage_client(app, monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(storage_module, "_client", client)
+    monkeypatch.setattr(storage_module, "DEBUG", False)
+    monkeypatch.setattr(commands_module.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(commands_module, "S3_ENDPOINT_URL", "https://nbg1.example-objectstorage.com")
+    monkeypatch.setattr(commands_module, "S3_BUCKET", "lumios-prod")
+    monkeypatch.setattr(storage_module, "S3_BUCKET", "lumios-prod")
+    return client
+
+
+def _check_storage(app):
+    return app.test_cli_runner().invoke(args=["check-storage"])
+
+
+class TestCheckStorage:
+    def test_exits_zero_when_bucket_exists(self, app, storage_client):
+        result = _check_storage(app)
+
+        assert result.exit_code == 0, result.output
+        storage_client.head_bucket.assert_called_once_with(Bucket="lumios-prod")
+        storage_client.create_bucket.assert_not_called()
+
+    def test_exits_one_after_retries_naming_bucket_and_endpoint(
+        self, app, storage_client, monkeypatch
+    ):
+        monkeypatch.setattr(storage_module, "S3_ACCESS_KEY", "AKIA-access-key-value")
+        monkeypatch.setattr(storage_module, "S3_SECRET_KEY", "super-secret-key-value")
+        storage_client.head_bucket.side_effect = _missing_bucket()
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        assert storage_client.head_bucket.call_count == commands_module.STORAGE_CHECK_ATTEMPTS
+        storage_client.create_bucket.assert_not_called()
+        assert "lumios-prod" in result.output
+        assert "https://nbg1.example-objectstorage.com" in result.output
+        assert "NoSuchBucket" in result.output
+        assert "AKIA-access-key-value" not in result.output
+        assert "super-secret-key-value" not in result.output
+        assert "secret-ish detail" not in result.output
+
+    def test_unreachable_endpoint_fails_with_error_class(self, app, storage_client):
+        storage_client.head_bucket.side_effect = EndpointConnectionError(
+            endpoint_url="https://nbg1.example-objectstorage.com"
+        )
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        assert "EndpointConnectionError" in result.output
+
+    def test_recovers_when_bucket_answers_on_retry(self, app, storage_client):
+        storage_client.head_bucket.side_effect = [_missing_bucket(), {}]
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 0, result.output
+        assert storage_client.head_bucket.call_count == 2
