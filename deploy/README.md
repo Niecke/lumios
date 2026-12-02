@@ -293,6 +293,17 @@ so without them the production HelmRelease fails and the app release with it.
 `deploy/flux/prod/helmrelease.yaml` has no `backup.image.tag` until then;
 `release.yml` adds it with the other tags.
 
+**Before the release that first ships `worker-export`:** GDPR exports move from
+the `photo` queue to the new `export` queue, but Procrastinate keeps the queue
+name in the job row, so an export queued (or waiting for a retry) before the
+rollout would still run on `worker-photo` and hold back photo processing for
+its whole length. Check that none waits, or move them, in the database:
+
+```sql
+UPDATE procrastinate_jobs SET queue_name = 'export'
+ WHERE task_name = 'gdpr_export' AND status = 'todo';
+```
+
 ### Rolling back
 
 ```bash

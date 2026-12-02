@@ -181,8 +181,8 @@ landingpage:
 #   default  short jobs; the stalled-job recovery runs here, keep it enabled
 #   video    ffmpeg thumbnail extraction, one job at a time
 #   photo    photo thumbnails + watermarked previews (process_photo), watermark
-#            runs over a library (apply_library_watermark), library covers and
-#            GDPR exports
+#            runs over a library (apply_library_watermark) and library covers
+#   export   GDPR exports (gdpr_export), one job at a time, for up to hours
 # priorityClassName falls back to the chart-wide one.
 # ---------------------------------------------------------------------------
 workers:

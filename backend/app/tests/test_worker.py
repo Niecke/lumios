@@ -1453,6 +1453,83 @@ class TestPhotoJob:
         state = db.session.get(Library, photo_library.id).watermark_run_state()
         assert state == {"total": 1, "done": 0, "failed": 1, "active": False}
 
+    def _failed_run_job(self, photo_library, photo_storage, email):
+        from models import ImageProcessingStatus
+        from services.images import enqueue_process_photo, start_library_watermark_run
+
+        image_id = _add_photo(photo_library, status=ImageProcessingStatus.ready)
+        start_library_watermark_run(photo_library)
+        run_id = db.session.get(Library, photo_library.id).watermark_run_id
+        enqueue_process_photo(image_id, run_id=run_id, library_id=photo_library.id)
+        photo_storage.get_object_bytes.side_effect = OSError("storage down")
+        _run_worker("photo")
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _make_due()
+            _run_worker("photo")
+        (job,) = _photo_jobs()
+        assert job["status"] == "failed"
+        admin = User(email=email, active=True)
+        db.session.add(admin)
+        db.session.commit()
+        return image_id, job, admin
+
+    def test_admin_retry_of_a_run_job_moves_the_photo_from_failed_to_done(
+        self, photo_library, photo_storage
+    ):
+        from models import ImageProcessingStatus
+        from services import workers
+
+        image_id, job, admin = self._failed_run_job(
+            photo_library, photo_storage, "admin-run-retry@test.com"
+        )
+        assert workers.retry_failed_job(job["id"], admin.id) is True
+
+        db.session.expire_all()
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 1, "done": 0, "failed": 0, "active": True}
+        # A run job never touches the image status
+        assert _image_status(image_id) == ImageProcessingStatus.ready
+
+        photo_storage.get_object_bytes.side_effect = lambda key: _preview_jpeg()
+        _make_due()
+        _run_worker("photo")
+        db.session.expire_all()
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 1, "done": 1, "failed": 0, "active": False}
+
+    def test_admin_retry_of_a_run_job_that_fails_again_counts_one_failure(
+        self, photo_library, photo_storage
+    ):
+        from services import workers
+
+        _image_id, job, admin = self._failed_run_job(
+            photo_library, photo_storage, "admin-run-refail@test.com"
+        )
+        assert workers.retry_failed_job(job["id"], admin.id) is True
+        _make_due()
+        _run_worker("photo")
+        db.session.expire_all()
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 1, "done": 0, "failed": 1, "active": False}
+
+    def test_admin_retry_of_a_run_job_restores_the_count_when_queueing_fails(
+        self, photo_library, photo_storage
+    ):
+        from services import workers
+
+        _image_id, job, admin = self._failed_run_job(
+            photo_library, photo_storage, "admin-run-boom@test.com"
+        )
+        with patch.object(
+            worker.worker_app.job_manager, "retry_job_by_id", side_effect=RuntimeError("boom")
+        ):
+            with pytest.raises(RuntimeError):
+                workers.retry_failed_job(job["id"], admin.id)
+
+        db.session.expire_all()
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 1, "done": 0, "failed": 1, "active": False}
+
     def test_fan_out_defers_one_photo_job_per_image_and_finishes_the_run(
         self, photo_library, photo_storage
     ):

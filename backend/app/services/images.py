@@ -833,6 +833,27 @@ def record_watermark_run_result(library_id: int, run_id: str, ok: bool) -> None:
     db.session.commit()
 
 
+def uncount_watermark_run_failure(library_id: int, run_id: str) -> bool:
+    """Take back one counted failure of a run whose failed job is retried.
+
+    The retried job counts again at its new final outcome, so a photo that
+    failed and then succeeds moves from ``failed`` to ``done`` instead of
+    counting twice, and the run stays active until the job ends. Returns False
+    when nothing was taken back (another run, or no failure counted).
+    """
+    result = db.session.execute(
+        update(Library)
+        .where(
+            Library.id == library_id,
+            Library.watermark_run_id == run_id,
+            Library.watermark_run_failed > 0,
+        )
+        .values(watermark_run_failed=Library.watermark_run_failed - 1)
+    )
+    db.session.commit()
+    return result.rowcount > 0
+
+
 def _image_count(library_id: int) -> int:
     return db.session.scalar(
         select(func.count(Image.id)).where(

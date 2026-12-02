@@ -54,7 +54,30 @@ test("gives up after the grace period and returns the processing state", async (
     }
     const result = await pending;
     assert.equal(result.processing_status, "processing");
-    assert.equal(calls, 4);
+    // Checks at 750, 1500 and 2250 ms; none starts at the deadline with no time left
+    assert.equal(calls, 3);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a request still pending at the deadline is aborted and the last state returned", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    let signal: AbortSignal | undefined;
+    const pending = awaitPhotoPreview(1, photo("processing"), (_lib, _id, s) => {
+      signal = s;
+      return new Promise<Image>(() => {}); // a stalled request that ignores the signal
+    }, 3000);
+    let settled = false;
+    pending.then(() => (settled = true));
+    for (let i = 0; i < 5; i++) {
+      mock.timers.tick(750);
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(settled, true);
+    assert.equal((await pending).processing_status, "processing");
+    assert.equal(signal?.aborted, true);
   } finally {
     mock.timers.reset();
   }
