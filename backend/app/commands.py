@@ -30,7 +30,14 @@ from models import (
     AuditLogType,
 )
 import services.storage as storage
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 from config import (
     MIN_PASSWORD_LENGTH,
     NOTIFICATION_RETENTION_DAYS,
@@ -257,21 +264,35 @@ def _storage_error_reason(exc: Exception) -> str:
     return type(exc).__name__
 
 
-_RETRYABLE_STORAGE_CODES = {"SlowDown", "Throttling", "ThrottlingException", "RequestTimeout"}
+_RETRYABLE_STORAGE_CODES = {
+    "SlowDown",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequests",
+    "RequestTimeout",
+}
+_RETRYABLE_STORAGE_EXCEPTIONS = (
+    EndpointConnectionError,
+    ConnectTimeoutError,
+    ReadTimeoutError,
+    ConnectionClosedError,
+)
 
 
 def _storage_error_is_retryable(exc: Exception) -> bool:
     """Connection errors, 5xx and throttling may pass; a 4xx (missing bucket,
-    wrong key, wrong region) will not, so retrying it only delays the exit."""
+    wrong key, wrong region) will not, so retrying it only delays the exit.
+    Other botocore errors (missing credentials, invalid bucket name) are
+    configuration errors and are not retried either."""
     if not isinstance(exc, ClientError):
-        return True
+        return isinstance(exc, _RETRYABLE_STORAGE_EXCEPTIONS)
     code = str(exc.response.get("Error", {}).get("Code", ""))
     if code in _RETRYABLE_STORAGE_CODES:
         return True
     status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
     if status is None and code.isdigit():
         status = int(code)
-    return status is None or status >= 500
+    return status is None or status == 429 or status >= 500
 
 
 @click.command("check-storage")

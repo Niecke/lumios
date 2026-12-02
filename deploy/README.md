@@ -104,8 +104,9 @@ deploy. The backend never creates a bucket: at startup `entrypoint.py` runs
 `flask check-storage`, a `HeadBucket` on `s3.bucket`, and the container exits
 before Gunicorn starts when the bucket is missing or the endpoint or key cannot
 reach it. Each attempt gives up after 10 seconds (connect and read). A 4xx
-answer (missing bucket, wrong key, wrong region) fails at once; connection
-errors, 5xx and throttling are retried, six attempts five seconds apart, so the
+answer (missing bucket, wrong key, wrong region) and a configuration error
+such as missing credentials fail at once; connection errors, timeouts,
+5xx and throttling (including 429) are retried, six attempts five seconds apart, so the
 check ends within about two and a half minutes, inside the startup probe
 (300 s). The log line names the bucket and the endpoint, never the keys. Such a pod never becomes ready, so a
 rollout with a wrong bucket name, endpoint, region or key leaves the old pods

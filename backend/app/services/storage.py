@@ -70,10 +70,13 @@ def check_bucket() -> None:
 
 
 def _set_bucket_cors_for_dev() -> None:
-    """Configure CORS on the local dev bucket so the browser can PUT directly via presigned URL."""
+    """Configure CORS on the local dev bucket so the browser can PUT directly via presigned URL.
+
+    Best effort, on the short-timeout check client so a stalled request does
+    not hold up startup."""
     logger = logging.getLogger(__name__)
     try:
-        _client.put_bucket_cors(
+        _check_client.put_bucket_cors(
             Bucket=S3_BUCKET,
             CORSConfiguration={
                 "CORSRules": [

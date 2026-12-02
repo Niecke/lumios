@@ -152,13 +152,14 @@ def main() -> None:
         subprocess.run([PYTHON, "-m", "flask", "seed-test-data"], check=True)
         _log("Test data seeded.")
 
-    if os.environ.get("STORAGE_STARTUP_CHECK", "true").lower() in ("true", "1", "yes"):
+    # Only an explicit opt-out skips the check: an empty value or a typo runs it.
+    if os.environ.get("STORAGE_STARTUP_CHECK", "true").strip().lower() in ("false", "0", "no"):
+        _log("Skipping object storage check (STORAGE_STARTUP_CHECK is false).")
+    else:
         if not check_storage():
             _log("Object storage check failed - not starting", level="error")
             sys.exit(1)
         _log("Object storage check passed.")
-    else:
-        _log("Skipping object storage check (STORAGE_STARTUP_CHECK is not true).")
 
     _log("Starting Gunicorn...")
     workers = os.environ.get(

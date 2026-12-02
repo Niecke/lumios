@@ -181,7 +181,19 @@ def test_start_exits_without_gunicorn_when_storage_check_fails(entrypoint, monke
     assert execv == []
 
 
-@pytest.mark.parametrize("value", ["false", "0", "no"])
+@pytest.mark.parametrize("value", ["", "ture", "TRUE", "1"])
+def test_start_runs_storage_check_unless_explicitly_disabled(
+    entrypoint, calls, monkeypatch, value
+):
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py"])
+    monkeypatch.setenv("STORAGE_STARTUP_CHECK", value)
+
+    entrypoint.main()
+
+    assert ["check-storage"] in calls["run"]
+
+
+@pytest.mark.parametrize("value", ["false", "0", "no", "FALSE"])
 def test_start_skips_storage_check_when_disabled(entrypoint, calls, monkeypatch, value):
     monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py"])
     monkeypatch.setenv("STORAGE_STARTUP_CHECK", value)

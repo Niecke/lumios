@@ -14,7 +14,14 @@ import pytest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock, patch
 
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import (
+    ClientError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    ParamValidationError,
+    ReadTimeoutError,
+)
 
 from models import (
     db,
@@ -797,10 +804,14 @@ class TestCheckStorage:
         assert "(503)" in result.output
         assert "secret-ish detail" not in result.output
 
-    def test_throttling_is_retried(self, app, storage_client):
+    @pytest.mark.parametrize(
+        "code,status",
+        [("SlowDown", 503), ("429", 429), ("TooManyRequests", 429)],
+    )
+    def test_throttling_is_retried(self, app, storage_client, code, status):
         storage_client.head_bucket.side_effect = [
             ClientError(
-                {"Error": {"Code": "SlowDown"}, "ResponseMetadata": {"HTTPStatusCode": 503}},
+                {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
                 "HeadBucket",
             ),
             {},
@@ -821,6 +832,35 @@ class TestCheckStorage:
         assert result.exit_code == 1
         assert storage_client.head_bucket.call_count == commands_module.STORAGE_CHECK_ATTEMPTS
         assert "EndpointConnectionError" in result.output
+
+    @pytest.mark.parametrize(
+        "exc",
+        [NoCredentialsError(), ParamValidationError(report="Invalid bucket name")],
+    )
+    def test_configuration_errors_are_not_retried(self, app, storage_client, exc):
+        storage_client.head_bucket.side_effect = exc
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 1
+        storage_client.head_bucket.assert_called_once()
+        assert "retrying" not in result.output
+        assert type(exc).__name__ in result.output
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            ConnectTimeoutError(endpoint_url="https://nbg1.example-objectstorage.com"),
+            ReadTimeoutError(endpoint_url="https://nbg1.example-objectstorage.com"),
+        ],
+    )
+    def test_timeouts_are_retried(self, app, storage_client, exc):
+        storage_client.head_bucket.side_effect = [exc, {}]
+
+        result = _check_storage(app)
+
+        assert result.exit_code == 0, result.output
+        assert storage_client.head_bucket.call_count == 2
 
     def test_recovers_when_bucket_answers_on_retry(self, app, storage_client):
         storage_client.head_bucket.side_effect = [_unavailable(), {}]
