@@ -578,6 +578,20 @@ class TestWorkerDashboardSupport:
         db.session.expire_all()
         assert db.session.get(WorkerJobError, 7) is None
 
+    def test_failed_run_counts_a_job_failure(self, video, storage, probe):
+        from prometheus_client import REGISTRY
+
+        labels = {"queue": "video", "task": "process_video"}
+        before = REGISTRY.get_sample_value("lumios_job_failures_total", labels) or 0
+        job = type("J", (), {"id": 8, "attempts": 0})()
+        context = type("C", (), {"job": job})()
+        storage.iter_object_chunks.side_effect = OSError("down")
+
+        with pytest.raises(OSError):
+            worker.process_video_task.func(context, VIDEO_UUID)
+
+        assert REGISTRY.get_sample_value("lumios_job_failures_total", labels) == before + 1
+
     def test_process_video_reports_steps_and_clears_them(self, video, storage, probe):
         from services import videos as video_service
 

@@ -28,6 +28,7 @@ from services.zip_stream import stream_zip
 from services.mail import notify_gallery_finished, add_to_brevo_waitlist
 from config import MAX_USERS, BREVO_WAITLIST_LIST_ID, VIDEO_UPLOADS_ENABLED
 from services.covers import cover_url
+from services.metrics import record_share_link_view
 from services.redis_client import get_redis, cache_get, cache_set, cache_delete_pattern
 from services.images import validate_upload, process_and_store_image
 from services.videos import (
@@ -229,6 +230,7 @@ def get_public_library(library_uuid: str):
 
     if page == 1:
         _record_library_view(library)
+        record_share_link_view()
 
     cache_key = f"public:library:{library_uuid}:p{page}:s{page_size}"
     cached = cache_get(cache_key)

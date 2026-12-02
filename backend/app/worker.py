@@ -19,6 +19,7 @@ import time
 
 from datetime import datetime, timedelta, timezone
 
+from services.metrics import record_job_failure
 from services.schema import schema_status
 from services.worker_probe import ProbeState, start_probe_server  # noqa: F401  (entrypoint.py uses worker.start_probe_server)
 from procrastinate import App, PsycopgConnector, RetryStrategy
@@ -256,6 +257,7 @@ def process_video_task(context, video_uuid: str) -> None:
             record_job_error(
                 context.job.id, QUEUE_VIDEO, "process_video", summarize_error(exc)
             )
+            record_job_failure(QUEUE_VIDEO, "process_video")
             if context.job.attempts >= VIDEO_MAX_RUNS - 1:
                 video = db.session.execute(
                     select(Video).where(Video.uuid == video_uuid)
@@ -293,6 +295,7 @@ def generate_library_cover_task(context, library_id: int) -> None:
             record_job_error(
                 context.job.id, QUEUE_PHOTO, "generate_library_cover", summarize_error(exc)
             )
+            record_job_failure(QUEUE_PHOTO, "generate_library_cover")
             logger.error(
                 "Cover job for library %s failed in run %d: %s",
                 library_id,
@@ -317,6 +320,7 @@ def _run_mail_job(context, task_name: str, fn, **kwargs) -> None:
             record_job_error(
                 context.job.id, QUEUE_DEFAULT, task_name, summarize_error(exc)
             )
+            record_job_failure(QUEUE_DEFAULT, task_name)
             logger.error(
                 "Mail job %s (%s) failed in run %d: %s",
                 context.job.id,

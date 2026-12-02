@@ -22,6 +22,7 @@ from config import (
 from models import db, Video, VideoProcessingStatus, AuditLogType
 from services.audit import write_audit_log
 from services import storage
+from services.metrics import record_upload
 from services.redis_client import cache_delete, cache_delete_pattern, cache_get, cache_set, get_redis
 
 if TYPE_CHECKING:
@@ -144,6 +145,7 @@ def finalize_video_upload(video: "Video") -> None:
         video.processing_status = VideoProcessingStatus.uploading
         db.session.commit()
         raise
+    record_upload("video", "customer" if video.is_external else "photographer", video.size)
 
 
 def process_video(video_uuid: str) -> None:
