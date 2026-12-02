@@ -177,7 +177,9 @@ def fake_worker(entrypoint, monkeypatch):
         start_schema_monitor=start_schema_monitor,
         start_heartbeat=start_heartbeat,
         close_worker_app=lambda: closed.append(True),
+        init_failure_metrics=lambda queue: failure_series.append(queue),
     )
+    failure_series = []
     runs = []
     closed = []
     beats = []
@@ -200,6 +202,7 @@ def fake_worker(entrypoint, monkeypatch):
     )
     monkeypatch.setattr(entrypoint, "_import_metrics", lambda: metrics)
     module.metrics_events = metrics_events
+    module.failure_series = failure_series
     module.runs = runs
     module.beats = beats
     module.closed = closed
@@ -321,6 +324,7 @@ def test_worker_starts_and_stops_metrics_server(entrypoint, calls, fake_worker, 
         entrypoint.main()
 
     assert fake_worker.metrics_events == [("start", 9090), ("shutdown",)]
+    assert fake_worker.failure_series == ["video"]
     # a worker pod is one process and uses the default registry
     assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
 

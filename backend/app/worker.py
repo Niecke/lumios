@@ -19,7 +19,7 @@ import time
 
 from datetime import datetime, timedelta, timezone
 
-from services.metrics import record_job_failure
+from services.metrics import init_job_failure_series, record_job_failure
 from services.schema import schema_status
 from services.worker_probe import ProbeState, start_probe_server  # noqa: F401  (entrypoint.py uses worker.start_probe_server)
 from procrastinate import App, PsycopgConnector, RetryStrategy
@@ -337,7 +337,22 @@ def _run_mail_job(context, task_name: str, fn, **kwargs) -> None:
             db.session.remove()
 
 
+# Tasks whose raised runs count in lumios_job_failures_total, per queue; the mail
+# tasks are added by _mail_task. init_failure_metrics() creates their series at 0.
+FAILURE_COUNTED_TASKS: dict[str, list[str]] = {
+    QUEUE_DEFAULT: [],
+    QUEUE_VIDEO: ["process_video"],
+    QUEUE_PHOTO: ["generate_library_cover"],
+}
+
+
+def init_failure_metrics(queue: str) -> None:
+    """Create this pod's lumios_job_failures_total series at 0 (called by entrypoint.py)."""
+    init_job_failure_series(queue, FAILURE_COUNTED_TASKS.get(queue, ()))
+
+
 def _mail_task(name: str):
+    FAILURE_COUNTED_TASKS[QUEUE_DEFAULT].append(name)
     return worker_app.task(
         queue=QUEUE_DEFAULT, name=name, retry=MAIL_RETRY, pass_context=True
     )

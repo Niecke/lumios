@@ -492,7 +492,7 @@ Prometheus metrics (`services/metrics.py`, `prometheus_client`) are served on `M
 - `lumios_job_failures_total{queue,task}` (every worker pod): job runs that raised (not stalled recoveries)
 - `worker-default` pod only, read from the database at most every 15 s (`QueueCollector`, `services/workers.py::queue_metrics`): `lumios_jobs{queue,state}`, `lumios_job_oldest_queued_age_seconds{queue}` (0 when nothing waits), `lumios_worker_pods_alive{queue}`
 
-No label carries personal data (IP, email, library uuid, user id). Add a counter in `services/metrics.py` with a never-raising `record_*` helper and call it once the action succeeded (after the commit where the action writes to the database).
+No label carries personal data (IP, email, library uuid, user id). Add a counter in `services/metrics.py` with a never-raising `record_*` helper and call it once the action succeeded (after the commit where the action writes to the database). Every known label combination starts at 0 (`init_series()` at import for logins and uploads; each worker pod creates its queue's `lumios_job_failures_total` series via `worker.init_failure_metrics`, list in `FAILURE_COUNTED_TASKS`), so `increase()` alerts see the first event after a restart: add the labels of a new counter there.
 
 ### Backups on the admin pages
 

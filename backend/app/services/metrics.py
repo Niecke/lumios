@@ -23,7 +23,6 @@ from datetime import datetime, timezone
 
 from prometheus_client import (
     REGISTRY,
-    CollectorRegistry,
     Counter,
     start_http_server,
 )
@@ -67,6 +66,24 @@ JOB_FAILURES = Counter(
 )
 
 
+def init_series() -> None:
+    """Create every known login and upload series at 0 (run at import).
+
+    Labelled series exist only after their first ``.labels()`` call, so without this
+    the first event after a restart has no earlier sample and ``increase()`` /
+    ``rate()`` alerts miss it. In multiprocess mode this writes zero samples.
+    """
+    for result in LOGIN_RESULTS:
+        LOGINS.labels(result)
+    for kind in UPLOAD_KINDS:
+        for source in UPLOAD_SOURCES:
+            UPLOADS.labels(kind, source)
+            UPLOAD_BYTES.labels(kind, source)
+
+
+init_series()
+
+
 def record_login(result: str) -> None:
     """Count one login attempt; never raises."""
     try:
@@ -106,13 +123,14 @@ def record_job_failure(queue: str, task: str) -> None:
         logger.warning("Could not count a failure of %s", task, exc_info=True)
 
 
-def multiprocess_registry() -> CollectorRegistry:
-    """Registry that sums the counters every Gunicorn worker wrote to PROMETHEUS_MULTIPROC_DIR."""
-    from prometheus_client import multiprocess
+def init_job_failure_series(queue: str, tasks) -> None:
+    """Create the ``lumios_job_failures_total{queue,task}`` series of ``tasks`` at 0.
 
-    registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry)
-    return registry
+    Called once by a worker pod for its own queue, so the first failure after a
+    restart is an increase from 0 that ``increase()`` / ``rate()`` can see.
+    """
+    for task in tasks:
+        JOB_FAILURES.labels(queue, task)
 
 
 def start_metrics_server(port: int = METRICS_PORT, registry=None):

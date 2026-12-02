@@ -132,6 +132,7 @@ def run_worker(argv: list[str]) -> int:
     state = worker.ProbeState()
     probe_server = worker.start_probe_server(state, worker.WORKER_PROBE_PORT)
     metrics = _import_metrics()
+    worker.init_failure_metrics(args.queue)
     if args.queue == "default":
         # Queue gauges come from one pipeline only, so there are no duplicate series.
         metrics.REGISTRY.register(metrics.QueueCollector())

@@ -71,6 +71,49 @@ def library(photographer):
 # ---------------------------------------------------------------------------
 
 
+class TestSeriesStartAtZero:
+    """Labelled series exist from the start, so increase() sees the first event."""
+
+    def test_login_and_upload_series_exist_before_any_event(self):
+        assert REGISTRY.get_sample_value("lumios_logins_total", {"result": "locked"}) is not None
+        for kind in metrics.UPLOAD_KINDS:
+            for source in metrics.UPLOAD_SOURCES:
+                labels = {"kind": kind, "source": source}
+                assert REGISTRY.get_sample_value("lumios_uploads_total", labels) is not None
+                assert REGISTRY.get_sample_value("lumios_upload_bytes_total", labels) is not None
+
+    def test_fresh_registry_exposes_locked_logins_at_zero(self):
+        from prometheus_client import Counter, generate_latest
+
+        registry = CollectorRegistry()
+        fresh = {
+            "LOGINS": Counter("lumios_logins", "h", ["result"], registry=registry),
+            "UPLOADS": Counter("lumios_uploads", "h", ["kind", "source"], registry=registry),
+            "UPLOAD_BYTES": Counter("lumios_upload_bytes", "h", ["kind", "source"], registry=registry),
+        }
+        with patch.multiple(metrics, **fresh):
+            metrics.init_series()
+        text = generate_latest(registry).decode()
+        assert 'lumios_logins_total{result="locked"} 0.0' in text
+        assert 'lumios_uploads_total{kind="video",source="customer"} 0.0' in text
+        assert 'lumios_upload_bytes_total{kind="image",source="photographer"} 0.0' in text
+
+    def test_worker_creates_its_queue_failure_series(self):
+        import worker
+
+        worker.init_failure_metrics("photo")
+        labels = {"queue": "photo", "task": "generate_library_cover"}
+        assert REGISTRY.get_sample_value("lumios_job_failures_total", labels) is not None
+
+    def test_default_queue_failure_series_cover_the_mail_tasks(self):
+        import worker
+
+        assert "send_registration_email" in worker.FAILURE_COUNTED_TASKS["default"]
+        worker.init_failure_metrics("default")
+        labels = {"queue": "default", "task": "send_registration_email"}
+        assert REGISTRY.get_sample_value("lumios_job_failures_total", labels) is not None
+
+
 class TestLogins:
     def test_api_login_success(self, client, regular_user):
         before = _value("lumios_logins_total", result="success")
