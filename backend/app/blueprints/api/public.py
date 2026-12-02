@@ -21,6 +21,7 @@ from models import (
     AuditLogType,
 )
 from services.audit import write_audit_log
+from services.login_protection import get_client_ip
 from sqlalchemy import select, func, or_, literal, union_all
 from services import storage
 from services.quota import check_upload_allowed
@@ -54,8 +55,7 @@ def _record_library_view(library: Library) -> None:
     if r is None:
         return
 
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    ip = forwarded.split(",")[0].strip() if forwarded else (request.remote_addr or "")
+    ip = get_client_ip()
     today = date.today().isoformat()
     visitor_hash = hashlib.sha256(f"{ip}:{today}".encode()).hexdigest()[:16]
     redis_key = f"library:viewed:{library.id}:{visitor_hash}"
