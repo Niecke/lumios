@@ -183,12 +183,12 @@ function DeactivateAccountCard() {
   }
 
   return (
-    <div className="account-card" style={{ borderColor: "#dc2626" }}>
+    <div className="account-card" style={{ borderColor: "var(--clr-danger)" }}>
       <div style={{ padding: "1.25rem 1.5rem" }}>
-        <h2 style={{ fontSize: "1.1rem", fontWeight: 500, marginBottom: "0.5rem", color: "#dc2626" }}>
+        <h2 style={{ fontSize: "1.1rem", fontWeight: 500, marginBottom: "0.5rem", color: "var(--clr-danger)" }}>
           {t("account.dangerZone")}
         </h2>
-        <p style={{ marginBottom: "1rem", color: "#555", fontSize: "0.9rem" }}>
+        <p style={{ marginBottom: "1rem", color: "var(--clr-on-surface-var)", fontSize: "0.9rem" }}>
           <Trans i18nKey="account.deactivateWarning" components={{ strong: <strong /> }} />
         </p>
 
@@ -202,21 +202,21 @@ function DeactivateAccountCard() {
           <button
             type="button"
             className="btn btn-contained"
-            style={{ background: "#dc2626", borderColor: "#dc2626" }}
+            style={{ background: "var(--clr-danger)", borderColor: "var(--clr-danger)" }}
             onClick={() => setConfirming(true)}
           >
             {t("account.deactivate")}
           </button>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-            <p style={{ fontWeight: 500, color: "#dc2626", margin: 0 }}>
+            <p style={{ fontWeight: 500, color: "var(--clr-danger)", margin: 0 }}>
               {t("account.deactivateConfirm")}
             </p>
             <div style={{ display: "flex", gap: "0.75rem" }}>
               <button
                 type="button"
                 className="btn btn-contained"
-                style={{ background: "#dc2626", borderColor: "#dc2626" }}
+                style={{ background: "var(--clr-danger)", borderColor: "var(--clr-danger)" }}
                 disabled={pending}
                 onClick={handleDeactivate}
               >

@@ -178,7 +178,7 @@ function Lightbox({ image, onClose }: { image: Image; onClose: () => void }) {
         {isVideo ? (
           <div className="lightbox__side" style={{ flex: 1 }}>
             {image.hevc_warning && (
-              <p className="lightbox__label" style={{ color: "var(--clr-warning, #f59e0b)" }}>
+              <p className="lightbox__label" style={{ color: "var(--clr-warning-on-dark)" }}>
                 ⚠ {t("library.hevcOwner")}
               </p>
             )}
@@ -297,7 +297,7 @@ function PublicLightbox({
         {isVideo ? (
           <>
             {image.hevc_warning && (
-              <p style={{ color: "var(--clr-warning, #f59e0b)", marginBottom: "0.5rem", fontSize: "0.85rem" }}>
+              <p style={{ color: "var(--clr-warning-on-dark)", marginBottom: "0.5rem", fontSize: "0.85rem" }}>
                 ⚠ {t("library.hevcPublic")}
               </p>
             )}
@@ -1345,52 +1345,65 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
 
   return (
     <>
-      <header className="app-bar">
-        <span className="app-bar__brand">Lumios</span>
-        <div className="app-bar__title">
-          {library?.name ?? t("library.fallbackName")}
+      <header className="app-bar app-bar--public">
+        <div className="app-bar__row app-bar__row--top">
+          <span className="app-bar__brand">Lumios</span>
+          <div className="app-bar__lang">
+            <LanguageSwitcher />
+          </div>
         </div>
-        {isFinished && (
-          <span className="reviewed-chip">
-            <span className="material-icons">check_circle</span>
-            {t("libraries.reviewed")}
-          </span>
-        )}
-        {(likedCount > 0 || showLikedOnly) && (
-          <button
-            className={`btn ${showLikedOnly ? "btn-tonal" : "btn-outlined"}`}
-            onClick={() => setShowLikedOnly((v) => !v)}
-          >
-            <span className="material-icons" style={{ fontSize: 18, color: showLikedOnly ? "var(--clr-error)" : undefined }}>favorite</span>
-            {likedCount}
-          </button>
-        )}
-        {!isFinished && likedCount > 0 && (
-          <button
-            className="btn btn-contained"
-            onClick={handleFinish}
-            disabled={finishing}
-            title={t("public.doneTitle")}
-          >
-            <span className="material-icons">done_all</span>
-            {finishing ? t("common.sending") : t("public.done")}
-          </button>
-        )}
-        {library?.download_enabled && allImages.length > 0 && (
-          <a
-            className="btn btn-outlined"
-            href={`/api/v1/public/libraries/${libraryUuid}/download`}
-            title={t("public.downloadAllTitle")}
-          >
-            <span className="material-icons">download</span>
-            {t("public.downloadAll")}
-          </a>
-        )}
-        <a className="btn btn-text" href="/login" target="_blank" rel="noopener noreferrer">
-          <span className="material-icons">login</span>
-          {t("public.login")}
-        </a>
-        <LanguageSwitcher />
+        <div className="app-bar__row app-bar__row--main">
+          <div className="app-bar__title">
+            {library?.name ?? t("library.fallbackName")}
+          </div>
+          {isFinished && (
+            <span className="reviewed-chip" title={t("libraries.reviewed")}>
+              <span className="material-icons" aria-hidden="true">check_circle</span>
+              <span className="reviewed-chip__text">{t("libraries.reviewed")}</span>
+            </span>
+          )}
+          {(likedCount > 0 || showLikedOnly) && (
+            <button
+              className={`btn ${showLikedOnly ? "btn-tonal" : "btn-outlined"}`}
+              onClick={() => setShowLikedOnly((v) => !v)}
+            >
+              <span className="material-icons" style={{ fontSize: 18, color: showLikedOnly ? "var(--clr-error)" : undefined }}>favorite</span>
+              {likedCount}
+            </button>
+          )}
+          {!isFinished && likedCount > 0 && (
+            <button
+              className="btn btn-contained"
+              onClick={handleFinish}
+              disabled={finishing}
+              title={t("public.doneTitle")}
+              aria-label={finishing ? t("common.sending") : t("public.done")}
+            >
+              <span className="material-icons">done_all</span>
+              {finishing ? (
+                t("common.sending")
+              ) : (
+                <>
+                  <span className="app-bar__label-long">{t("public.done")}</span>
+                  <span className="app-bar__label-short">
+                    {t("public.doneShort", { count: likedCount })}
+                  </span>
+                </>
+              )}
+            </button>
+          )}
+          {library?.download_enabled && allImages.length > 0 && (
+            <a
+              className="btn btn-outlined"
+              href={`/api/v1/public/libraries/${libraryUuid}/download`}
+              title={t("public.downloadAllTitle")}
+              aria-label={t("public.downloadAllTitle")}
+            >
+              <span className="material-icons">download</span>
+              <span className="app-bar__label-long">{t("public.downloadAll")}</span>
+            </a>
+          )}
+        </div>
       </header>
       {finishError && (
         <div className="alert alert--error" style={{ margin: "0.5rem 1.5rem" }}>

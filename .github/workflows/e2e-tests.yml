@@ -25,12 +25,13 @@ jobs:
           GOOGLE_FRONTEND_CLIENT_ID=
           EOF
 
-      - name: Build and start backend + dependencies
+      - name: Build and start backend, frontend + dependencies
         run: |
           docker compose \
             -f docker-compose.yml \
             -f docker-compose.test.yml \
-            up --build -d postgres redis backend
+            --profile frontend \
+            up --build -d postgres redis backend frontend
 
       - name: Wait for backend to become healthy
         run: |
@@ -61,10 +62,28 @@ jobs:
         working-directory: e2e
         run: npm ci
 
+      - name: Install Chromium for the browser tests
+        working-directory: e2e
+        run: npx playwright install --with-deps chromium
+
+      - name: Wait for frontend
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null http://localhost:8081/; then
+              echo "Frontend is up."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Frontend did not come up in time."
+          docker compose -f docker-compose.yml -f docker-compose.test.yml --profile frontend logs frontend
+          exit 1
+
       - name: Run integration tests
         working-directory: e2e
         env:
           BACKEND_URL: http://localhost:8080
+          FRONTEND_URL: http://localhost:8081
         run: npx playwright test
 
       - name: Upload test report on failure
@@ -78,9 +97,9 @@ jobs:
       - name: Show backend logs on failure
         if: failure()
         run: |
-          docker compose -f docker-compose.yml -f docker-compose.test.yml logs backend
+          docker compose -f docker-compose.yml -f docker-compose.test.yml --profile frontend logs backend frontend
 
       - name: Tear down
         if: always()
         run: |
-          docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
+          docker compose -f docker-compose.yml -f docker-compose.test.yml --profile frontend down -v
