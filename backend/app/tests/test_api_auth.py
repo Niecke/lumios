@@ -375,6 +375,27 @@ class TestApiGoogleCallback:
         res, jwks = self._post(client, cookie="abc", form_token="xyz")
         self._assert_rejected(res, jwks)
 
+    def test_non_ascii_form_value_is_rejected(self, client, google_user):
+        res, jwks = self._post(client, cookie="abc", form_token="abc\u00e4")
+        self._assert_rejected(res, jwks)
+
+    @pytest.mark.parametrize(
+        "cookie,form_token,reason",
+        [
+            (None, "abc", "missing_cookie"),
+            ("abc", None, "missing_field"),
+            ("abc", "xyz", "mismatch"),
+        ],
+    )
+    def test_rejection_logs_reason_not_token(
+        self, app, client, google_user, cookie, form_token, reason
+    ):
+        with patch.object(app.logger, "warning") as warning:
+            self._post(client, cookie=cookie, form_token=form_token)
+        messages = [c.args[0] % c.args[1:] for c in warning.call_args_list]
+        assert any(m.endswith(f": {reason}") for m in messages)
+        assert not any("abc" in m or "xyz" in m for m in messages)
+
     def test_matching_pair_logs_in(self, client, google_user):
         res, jwks = self._post(client, cookie="abc", form_token="abc")
         assert res.status_code == 302

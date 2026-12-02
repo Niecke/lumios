@@ -214,12 +214,20 @@ def google_callback():
 
     cookie_token = request.cookies.get("g_csrf_token", "")
     body_token = request.form.get("g_csrf_token", "")
-    if (
-        not cookie_token
-        or not body_token
-        or not secrets.compare_digest(cookie_token, body_token)
-    ):
-        current_app.logger.warning("g_csrf_token check failed in Google callback")
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str values
+    if not cookie_token:
+        csrf_failure = "missing_cookie"
+    elif not body_token:
+        csrf_failure = "missing_field"
+    elif not secrets.compare_digest(cookie_token.encode(), body_token.encode()):
+        csrf_failure = "mismatch"
+    else:
+        csrf_failure = None
+    if csrf_failure:
+        # never log the token values themselves
+        current_app.logger.warning(
+            "g_csrf_token check failed in Google callback: %s", csrf_failure
+        )
         return redirect("/login?" + urlencode({"error": "Invalid sign-in request"}))
 
     credential = request.form.get("credential", "")
