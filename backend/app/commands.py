@@ -12,7 +12,7 @@ import sentry_sdk
 from datetime import datetime, timezone, timedelta
 from flask import current_app
 from flask.cli import with_appcontext
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, text
 
 from models import (
     db,
@@ -51,7 +51,8 @@ def purge_deleted_accounts() -> None:
     storage failures are logged and skipped so that DB cleanup always completes.
 
     Each account is committed separately: a failing account is rolled back, logged and
-    reported, the others are still purged, and the command then exits 1.
+    reported, the others are still purged, and the command then exits 1. An account
+    with a queued or running GDPR export is skipped until a later run.
     """
     cutoff = datetime.now(timezone.utc) - timedelta(days=ACCOUNT_RETENTION_DAYS)
     ran_at = datetime.now(timezone.utc)
@@ -109,11 +110,22 @@ def purge_deleted_accounts() -> None:
 
     purged = 0
     failed = 0
+    skipped = 0
     first_error: Exception | None = None
     for uid in user_ids:
         try:
             user = db.session.get(User, uid)
             if user is None:
+                continue
+            if _gdpr_export_pending(uid):
+                # The export would write its ZIPs after the purge deleted the
+                # prefix; the next daily run picks the account up again.
+                current_app.logger.info(
+                    "purge-deleted-accounts: skipped user id %s, a GDPR export is queued or running",
+                    uid,
+                    extra={"log_type": "cleanup"},
+                )
+                skipped += 1
                 continue
             _purge_user(user)
             db.session.commit()
@@ -130,6 +142,27 @@ def purge_deleted_accounts() -> None:
             if first_error is None:
                 first_error = exc
 
+    try:
+        _record_purge_result(ran_at, purged, failed, skipped, first_error)
+    except Exception as exc:
+        current_app.logger.exception(
+            "purge-deleted-accounts: recording the result failed",
+            extra={"log_type": "cleanup"},
+        )
+        db.session.rollback()
+        sentry_sdk.capture_exception(exc)
+        sentry_sdk.flush(timeout=2.0)
+        raise SystemExit(1) from exc
+
+
+def _record_purge_result(
+    ran_at: datetime,
+    purged: int,
+    failed: int,
+    skipped: int,
+    first_error: Exception | None,
+) -> None:
+    """Write the JobRun row of a purge run; exits 1 when an account failed."""
     if failed:
         sentry_sdk.flush(timeout=2.0)
         db.session.add(
@@ -143,9 +176,10 @@ def purge_deleted_accounts() -> None:
         )
         db.session.commit()
         current_app.logger.error(
-            "purge-deleted-accounts: %d purged, %d failed",
+            "purge-deleted-accounts: %d purged, %d failed, %d skipped",
             purged,
             failed,
+            skipped,
             extra={"log_type": "cleanup"},
         )
         raise SystemExit(1) from first_error
@@ -161,8 +195,24 @@ def purge_deleted_accounts() -> None:
     db.session.commit()
 
     current_app.logger.info(
-        "purge-deleted-accounts: complete",
+        "purge-deleted-accounts: complete, %d purged, %d skipped",
+        purged,
+        skipped,
         extra={"log_type": "cleanup"},
+    )
+
+
+def _gdpr_export_pending(user_id: int) -> bool:
+    """True while a gdpr_export job of this user is queued or running."""
+    return (
+        db.session.execute(
+            text(
+                "SELECT 1 FROM procrastinate_jobs "
+                "WHERE lock = :lock AND status IN ('todo', 'doing') LIMIT 1"
+            ),
+            {"lock": f"gdpr-export-{user_id}"},
+        ).first()
+        is not None
     )
 
 
@@ -361,16 +411,21 @@ def _purge_user(user: User) -> None:
 
     db.session.execute(delete(roles_users).where(roles_users.c.user_id == user.id))
 
+    # Parts of an export run killed mid-upload are not listed as objects.
     export_prefix = f"gdpr-exports/{user.id}/"
     try:
-        storage.delete_prefix(export_prefix)
+        storage.abort_multipart_uploads(export_prefix)
     except Exception as exc:
         current_app.logger.warning(
-            "purge-deleted-accounts: object storage delete failed for prefix %s: %s",
+            "purge-deleted-accounts: aborting multipart uploads failed for prefix %s: %s",
             export_prefix,
             exc,
             extra={"log_type": "cleanup"},
         )
+    # Also catches objects no row points to any more (e.g. a replaced watermark or
+    # cover whose earlier best-effort delete failed).
+    for prefix in (export_prefix, f"photos/{user.id}/", f"watermarks/{user.id}/"):
+        _delete_prefix(prefix)
 
     db.session.delete(user)
 
@@ -379,6 +434,19 @@ def _purge_user(user: User) -> None:
         user.email,
         extra={"log_type": "audit"},
     )
+
+
+def _delete_prefix(prefix: str) -> None:
+    """Delete every object under prefix; a failure is logged as a warning only."""
+    try:
+        storage.delete_prefix(prefix)
+    except Exception as exc:
+        current_app.logger.warning(
+            "purge-deleted-accounts: object storage delete failed for prefix %s: %s",
+            prefix,
+            exc,
+            extra={"log_type": "cleanup"},
+        )
 
 
 def _delete_key(key: str) -> None:

@@ -106,6 +106,36 @@ def _no_s3_prefix_delete():
         yield mock
 
 
+@pytest.fixture(autouse=True)
+def _no_s3_multipart_abort():
+    """No test in this module talks to S3 through abort_multipart_uploads."""
+    with patch("services.storage.abort_multipart_uploads", return_value=0) as mock:
+        yield mock
+
+
+def _add_gdpr_export_job(user_id: int, status: str = "todo") -> None:
+    from sqlalchemy import text
+
+    job_id = db.session.execute(
+        text(
+            "INSERT INTO procrastinate_jobs (queue_name, task_name, lock, args) "
+            "VALUES ('photo', 'gdpr_export', :lock, '{}'::jsonb) RETURNING id"
+        ),
+        {"lock": f"gdpr-export-{user_id}"},
+    ).scalar_one()
+    if status != "todo":
+        db.session.execute(
+            text("UPDATE procrastinate_jobs SET status = 'doing' WHERE id = :id"),
+            {"id": job_id},
+        )
+    if status in ("failed", "succeeded"):
+        db.session.execute(
+            text("UPDATE procrastinate_jobs SET status = :s WHERE id = :id"),
+            {"s": status, "id": job_id},
+        )
+    db.session.commit()
+
+
 def _run_command(app):
     with patch("services.storage.delete_object"):
         runner = app.test_cli_runner()
@@ -394,7 +424,37 @@ class TestPurgeOtherUserData:
         result = _run_command(app)
 
         assert result.exit_code == 0, result.output
-        _no_s3_prefix_delete.assert_called_once_with(f"gdpr-exports/{user_id}/")
+        assert [c.args[0] for c in _no_s3_prefix_delete.call_args_list] == [
+            f"gdpr-exports/{user_id}/",
+            f"photos/{user_id}/",
+            f"watermarks/{user_id}/",
+        ]
+
+    def test_aborts_unfinished_gdpr_export_uploads(
+        self, app, _no_s3_multipart_abort
+    ):
+        user = _soft_deleted_user("multipart@test.com", deleted_days_ago=31)
+        user_id = user.id
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        _no_s3_multipart_abort.assert_called_once_with(f"gdpr-exports/{user_id}/")
+
+    def test_multipart_abort_failure_does_not_abort_purge(
+        self, app, _no_s3_multipart_abort, _no_s3_prefix_delete
+    ):
+        user = _soft_deleted_user("abortfail@test.com", deleted_days_ago=31)
+        user_id = user.id
+        _no_s3_multipart_abort.side_effect = Exception("S3 error")
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(User, user_id) is None
+        assert f"gdpr-exports/{user_id}/" in {
+            c.args[0] for c in _no_s3_prefix_delete.call_args_list
+        }
 
     def test_gdpr_export_delete_failure_does_not_abort_purge(
         self, app, _no_s3_prefix_delete
@@ -454,6 +514,55 @@ class TestPerUserCommit:
         assert run.records_affected == 1
         assert run.error_message == "1 account(s) failed: boom"
         sentry.capture_exception.assert_called_once()
+        sentry.flush.assert_called_once_with(timeout=2.0)
+
+    @pytest.mark.parametrize("status", ["todo", "doing"])
+    def test_skips_account_with_pending_gdpr_export(
+        self, app, status, _no_s3_prefix_delete
+    ):
+        busy = _soft_deleted_user("busy@test.com", deleted_days_ago=31)
+        other = _soft_deleted_user("other@test.com", deleted_days_ago=31)
+        busy_id, other_id = busy.id, other.id
+        _add_gdpr_export_job(busy_id, status)
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        db.session.expire_all()
+        assert db.session.get(User, busy_id) is not None
+        assert db.session.get(User, other_id) is None
+        assert f"gdpr-exports/{busy_id}/" not in {
+            c.args[0] for c in _no_s3_prefix_delete.call_args_list
+        }
+        run = db.session.execute(
+            select(JobRun).where(JobRun.job_name == "purge-deleted-accounts")
+        ).scalar_one()
+        assert run.status == "success"
+        assert run.records_affected == 1
+
+    @pytest.mark.parametrize("status", ["succeeded", "failed"])
+    def test_finished_gdpr_export_does_not_block_purge(self, app, status):
+        user = _soft_deleted_user("done@test.com", deleted_days_ago=31)
+        user_id = user.id
+        _add_gdpr_export_job(user_id, status)
+
+        result = _run_command(app)
+
+        assert result.exit_code == 0, result.output
+        assert db.session.get(User, user_id) is None
+
+    def test_job_run_write_failure_exits_1_and_reports(self, app):
+        _soft_deleted_user("bookkeeping@test.com", deleted_days_ago=31)
+        boom = RuntimeError("db gone")
+
+        with (
+            patch("commands._record_purge_result", side_effect=boom),
+            patch("commands.sentry_sdk") as sentry,
+        ):
+            result = _run_command(app)
+
+        assert result.exit_code == 1
+        sentry.capture_exception.assert_called_once_with(boom)
         sentry.flush.assert_called_once_with(timeout=2.0)
 
     def test_success_records_job_run_with_count(self, app):

@@ -173,6 +173,46 @@ def test_delete_prefix_counts_only_deleted_keys(fake_client):
     assert storage.delete_prefix("gdpr-exports/12/") == 1
 
 
+def test_delete_prefix_logs_every_failed_key(fake_client, caplog):
+    _paginate(
+        fake_client,
+        [{"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]}],
+    )
+    fake_client.delete_objects.return_value = {
+        "Errors": [
+            {"Key": "gdpr-exports/12/a.zip", "Code": "AccessDenied"},
+            {"Key": "gdpr-exports/12/b.zip", "Code": "InternalError"},
+        ]
+    }
+
+    with caplog.at_level("WARNING"):
+        assert storage.delete_prefix("gdpr-exports/12/") == 0
+
+    assert "gdpr-exports/12/a.zip" in caplog.text
+    assert "gdpr-exports/12/b.zip" in caplog.text
+
+
+def test_delete_prefix_falls_back_to_single_deletes(fake_client):
+    _paginate(
+        fake_client,
+        [{"Contents": [{"Key": "gdpr-exports/12/a.zip"}, {"Key": "gdpr-exports/12/b.zip"}]}],
+    )
+    fake_client.delete_objects.side_effect = ClientError(
+        {"Error": {"Code": "NotImplemented"}}, "DeleteObjects"
+    )
+    fake_client.delete_object.side_effect = [
+        None,
+        ClientError({"Error": {"Code": "AccessDenied"}}, "DeleteObject"),
+    ]
+
+    assert storage.delete_prefix("gdpr-exports/12/") == 1
+
+    assert [c.kwargs["Key"] for c in fake_client.delete_object.call_args_list] == [
+        "gdpr-exports/12/a.zip",
+        "gdpr-exports/12/b.zip",
+    ]
+
+
 @pytest.mark.parametrize("prefix", ["", "/", "gdpr-exports/12"])
 def test_delete_prefix_rejects_unsafe_prefix(fake_client, prefix):
     with pytest.raises(ValueError):
