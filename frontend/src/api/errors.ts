@@ -35,6 +35,7 @@ const EXACT: Record<string, string> = {
   "No file selected": "errors.noFile",
   "No file provided": "errors.noFile",
   "File content does not match its declared type": "errors.fileTypeMismatch",
+  "Uploaded file does not match the declared size": "errors.fileSizeMismatch",
   "File is not a valid PNG image": "errors.watermarkMustBePng",
   "Unable to submit ticket. Please try again later.": "errors.ticketSubmitFailed",
   "Unable to submit feedback. Please try again later.": "errors.feedbackSubmitFailed",
@@ -81,6 +82,9 @@ export function getApiErrorMessage(error: unknown, t: TFunction): string {
 
   const failed = message.match(/^(Request|Upload) failed \((\d+)\)$/);
   if (failed) return t("errors.requestFailed", { status: failed[2] });
+
+  const tooLarge = message.match(/^File too large \(max (\d+) MB\)$/);
+  if (tooLarge) return t("errors.fileTooLarge", { max: Number(tooLarge[1]) });
 
   const maxLength = message.match(/(?:name|body|subject) must be (\d+) characters or fewer/i);
   if (maxLength) return t("errors.maxLength", { max: Number(maxLength[1]) });

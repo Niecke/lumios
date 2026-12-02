@@ -157,6 +157,43 @@ def test_get_presigned_download_url_formats_disposition(app, monkeypatch):
     assert params["ResponseContentDisposition"] == storage.format_content_disposition('a "b".jpg')
 
 
+def test_presigned_put_url_signs_content_length(app, monkeypatch):
+    # A real client: the point is that botocore puts content-length into the
+    # signed headers, so storage refuses a body of another size.
+    import boto3
+    from botocore.config import Config
+
+    public = boto3.client(
+        "s3",
+        endpoint_url="http://s3.invalid:7070",
+        aws_access_key_id="key",
+        aws_secret_access_key="secret",
+        region_name="auto",
+        config=Config(signature_version="s3v4"),
+    )
+    monkeypatch.setattr(storage, "_public_client", public)
+
+    url = storage.create_presigned_put_url("photos/1/2/originals/v.mp4", "video/mp4", 4321)
+
+    signed = url.split("X-Amz-SignedHeaders=", 1)[1].split("&", 1)[0]
+    assert signed.split("%3B") == ["content-length", "content-type", "host"]
+
+
+def test_get_object_size_returns_content_length(fake_client):
+    fake_client.head_object.return_value = {"ContentLength": 12345}
+
+    assert storage.get_object_size("photos/1/2/originals/v.mp4") == 12345
+    fake_client.head_object.assert_called_once_with(
+        Bucket=storage.S3_BUCKET, Key="photos/1/2/originals/v.mp4"
+    )
+
+
+def test_get_object_size_returns_none_for_missing_object(fake_client):
+    fake_client.head_object.side_effect = _not_found()
+
+    assert storage.get_object_size("photos/1/2/originals/v.mp4") is None
+
+
 def _paginate(fake_client, pages):
     paginator = MagicMock()
     paginator.paginate.return_value = pages

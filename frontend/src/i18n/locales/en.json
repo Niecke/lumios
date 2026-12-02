@@ -276,6 +276,8 @@
     "invalidActivationToken": "Invalid activation token",
     "noFile": "No file selected",
     "fileTypeMismatch": "File content does not match its declared type",
+    "fileTooLarge": "File too large (max {{max}} MB)",
+    "fileSizeMismatch": "The uploaded file does not match the declared size",
     "ticketSubmitFailed": "Unable to submit ticket. Please try again later.",
     "feedbackSubmitFailed": "Unable to submit feedback. Please try again later.",
     "videoTimeout": "Video processing timed out",

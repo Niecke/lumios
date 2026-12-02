@@ -51,7 +51,7 @@ def video():
 @pytest.fixture
 def storage():
     with patch("services.videos.storage") as st:
-        st.object_exists.return_value = True
+        st.get_object_size.return_value = 1000
         st.iter_object_chunks.return_value = iter([b"fake video bytes"])
         yield st
 
@@ -140,7 +140,7 @@ class TestEnqueue:
         assert len(_jobs()) == 1
 
     def test_finalize_missing_object_enqueues_nothing(self, video, storage):
-        storage.object_exists.return_value = False
+        storage.get_object_size.return_value = None
         with pytest.raises(ValueError):
             finalize_video_upload(video)
 

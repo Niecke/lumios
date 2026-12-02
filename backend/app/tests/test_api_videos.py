@@ -355,7 +355,7 @@ class TestVideoInit:
 def finalize_storage():
     """Object storage as seen by finalize_video_upload."""
     with patch("services.videos.storage") as st:
-        st.object_exists.return_value = True
+        st.get_object_size.return_value = 1000
         yield st
 
 
@@ -395,7 +395,7 @@ class TestVideoFinalize:
         self, client, photographer, library, finalize_storage
     ):
         _make_video(library)
-        finalize_storage.object_exists.return_value = False
+        finalize_storage.get_object_size.return_value = None
 
         res = _finalize(client, photographer, library.id)
 
@@ -403,11 +403,28 @@ class TestVideoFinalize:
         video = db.session.execute(select(Video)).scalar_one()
         assert video.processing_status == VideoProcessingStatus.uploading
 
+    def test_object_larger_than_declared_returns_422_and_drops_video(
+        self, client, photographer, library, finalize_storage
+    ):
+        _make_video(library)
+        finalize_storage.get_object_size.return_value = 5000
+
+        res = _finalize(client, photographer, library.id)
+
+        assert res.status_code == 422
+        assert res.get_json() == {"error": "Uploaded file does not match the declared size"}
+        video = db.session.execute(select(Video)).scalar_one()
+        finalize_storage.delete_object.assert_called_once_with(
+            video.storage_path("originals")
+        )
+        assert video.deleted_at is not None
+        assert _get(client, photographer, library.id).status_code == 404
+
     def test_storage_error_returns_502(
         self, client, photographer, library, finalize_storage
     ):
         _make_video(library)
-        finalize_storage.object_exists.side_effect = RuntimeError("s3 down")
+        finalize_storage.get_object_size.side_effect = RuntimeError("s3 down")
         assert _finalize(client, photographer, library.id).status_code == 502
 
     def test_defer_error_returns_502_and_allows_retry(
@@ -480,7 +497,7 @@ class TestVideoFinalizeAfterUrlExpiry:
         assert "Storage limit reached" in res.get_json()["error"]
         video = db.session.execute(select(Video)).scalar_one()
         assert video.processing_status == VideoProcessingStatus.uploading
-        finalize_storage.object_exists.assert_not_called()
+        finalize_storage.get_object_size.assert_not_called()
 
     def test_stale_upload_over_media_limit_is_rejected(
         self, client, photographer, library, finalize_storage
@@ -511,7 +528,7 @@ class TestVideoFinalizeAfterUrlExpiry:
         assert res.status_code == 404
         video = db.session.execute(select(Video)).scalar_one()
         assert video.processing_status == VideoProcessingStatus.uploading
-        finalize_storage.object_exists.assert_not_called()
+        finalize_storage.get_object_size.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -265,7 +265,7 @@ class TestUploads:
         size = _value("lumios_upload_bytes_total", **labels)
 
         with patch("services.videos.storage") as st:
-            st.object_exists.return_value = True
+            st.get_object_size.return_value = 4096
             finalize_video_upload(video)
 
         assert _value("lumios_uploads_total", **labels) == uploads + 1
@@ -286,7 +286,7 @@ class TestUploads:
         before = _value("lumios_uploads_total", kind="video", source="photographer")
 
         with patch("services.videos.storage") as st:
-            st.object_exists.return_value = False
+            st.get_object_size.return_value = None
             with pytest.raises(ValueError):
                 finalize_video_upload(video)
 
@@ -315,7 +315,7 @@ class TestUploads:
             patch("services.videos.storage") as st,
             patch("worker.process_video_task.configure") as configure,
         ):
-            st.object_exists.return_value = True
+            st.get_object_size.return_value = 4096
             configure.return_value.defer.side_effect = AlreadyEnqueued("queued")
             finalize_video_upload(video)
 

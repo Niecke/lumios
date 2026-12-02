@@ -131,8 +131,7 @@ def validate_video_init(content_type: str, size: int, filename: str) -> None:
     if content_type not in ALLOWED_VIDEO_TYPES:
         raise ValueError("Only MP4, MOV, WebM, and M4V videos are allowed")
     if size > MAX_VIDEO_FILE_SIZE:
-        limit_mb = MAX_VIDEO_FILE_SIZE // (1024 * 1024)
-        raise ValueError(f"File too large (max {limit_mb} MB)")
+        raise ValueError(_too_large_message())
     if not filename:
         raise ValueError("Filename is required")
 
@@ -152,7 +151,7 @@ def init_video_upload(
     original_path = f"photos/{owner.id}/{library.id}/originals/{s3_key}"
 
     upload_url = storage.create_presigned_put_url(
-        original_path, content_type, expires_in=VIDEO_UPLOAD_URL_TTL_SECONDS
+        original_path, content_type, size, expires_in=VIDEO_UPLOAD_URL_TTL_SECONDS
     )
 
     video = Video(
@@ -242,12 +241,43 @@ def expire_unfinalized_uploads(now: datetime | None = None) -> int:
     return deleted
 
 
+def _too_large_message() -> str:
+    limit_mb = MAX_VIDEO_FILE_SIZE // (1024 * 1024)
+    return f"File too large (max {limit_mb} MB)"
+
+
 def finalize_video_upload(video: "Video") -> None:
-    """Verify the object exists in storage then enqueue processing."""
+    """Verify the uploaded object and its real size, then enqueue processing.
+
+    The presigned PUT URL signs the declared Content-Length, but the size is
+    still read from storage here so the check does not depend on the storage
+    provider enforcing that header. An object
+    larger than declared or than MAX_VIDEO_FILE_SIZE is deleted and the video row
+    soft-deleted (so the still valid PUT URL cannot be reused for this row).
+    """
     original_path = video.storage_path("originals")
-    if not storage.object_exists(original_path):
+    real_size = storage.get_object_size(original_path)
+    if real_size is None:
         raise ValueError("Video not found in storage — upload may have failed")
 
+    if real_size > video.size or real_size > MAX_VIDEO_FILE_SIZE:
+        logger.warning(
+            "Rejecting video %s: stored size %d, declared %d, max %d",
+            video.uuid, real_size, video.size, MAX_VIDEO_FILE_SIZE,
+        )
+        try:
+            storage.delete_object(original_path)
+        except Exception:
+            logger.exception("Could not delete oversized video object of %s", video.uuid)
+        video.deleted_at = datetime.now(timezone.utc)
+        db.session.commit()
+        cache_delete_pattern(f"public:library:{video.library.uuid}:*")
+        cache_delete(f"user:storage:{video.library.user_id}")
+        if real_size > MAX_VIDEO_FILE_SIZE:
+            raise ValueError(_too_large_message())
+        raise ValueError("Uploaded file does not match the declared size")
+
+    video.size = real_size
     video.processing_status = VideoProcessingStatus.processing
     db.session.commit()
 
@@ -311,8 +341,15 @@ def _process_video(video: "Video") -> None:
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=f".{ext}")
     try:
         # Download full video to temp file
+        # Never take more than the size checked on finalize: the presigned PUT
+        # URL stays valid for a while and could replace the object afterwards.
+        max_bytes = min(video.size, MAX_VIDEO_FILE_SIZE)
+        written = 0
         with os.fdopen(tmp_fd, "wb") as tmp:
             for chunk in storage.iter_object_chunks(original_path):
+                written += len(chunk)
+                if written > max_bytes:
+                    raise ValueError("Video object larger than its recorded size")
                 tmp.write(chunk)
 
         # Extract frame and probe metadata
