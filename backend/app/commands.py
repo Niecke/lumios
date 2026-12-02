@@ -42,7 +42,7 @@ AUDIT_LOG_RETENTION_DAYS = 90
 @click.command("purge-deleted-accounts")
 @with_appcontext
 def purge_deleted_accounts() -> None:
-    """Hard-delete accounts soft-deleted more than 30 days ago.
+    """Hard-delete accounts soft-deleted more than ACCOUNT_RETENTION_DAYS days ago.
 
     For each qualifying user, removes all associated DB rows and object storage objects
     (photos, previews, thumbnails). Object storage failures are logged and skipped so that

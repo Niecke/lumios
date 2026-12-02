@@ -42,7 +42,8 @@
                     <td>
                         {% if user.deleted_at %}
                             <span class="badge badge-error">Deleted</span><br>
-                            <span class="text-muted">{{ user.deleted_at.strftime('%Y-%m-%d') }} · purged after {{ purge_dates[user.id].strftime('%Y-%m-%d') }}</span>
+                            <span class="text-muted nowrap">deleted {{ user.deleted_at.strftime('%Y-%m-%d') }}</span><br>
+                            <span class="text-muted nowrap">purged after {{ purge_dates[user.id].strftime('%Y-%m-%d') }}</span>
                         {% elif user.activation_pending %}
                             <span class="badge badge-warning">Pending</span>
                         {% else %}
