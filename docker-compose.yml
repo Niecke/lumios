@@ -158,7 +158,7 @@ services:
     build: backend/.
     container_name: lumios-worker-photo
     env_file: .env
-    command: ["worker", "--queue", "photo", "--concurrency", "2"]
+    command: ["worker", "--queue", "photo", "--concurrency", "1"]
     environment:
       RUN_MIGRATIONS: "false"
     depends_on:
