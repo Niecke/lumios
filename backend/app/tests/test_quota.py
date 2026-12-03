@@ -1,11 +1,11 @@
 """Unit tests for services.quota.check_upload_allowed."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import PropertyMock, patch
 
 import pytest
 
-from models import db, User, Library, Image, Video
+from models import db, User, Library, Image, Video, VideoProcessingStatus
 from services.quota import check_upload_allowed
 
 STORAGE_LIMIT = 10_000
@@ -55,17 +55,20 @@ def add_image(library, size, deleted=False):
     db.session.commit()
 
 
-def add_video(library, size, deleted=False):
-    db.session.add(
-        Video(
-            library_id=library.id,
-            s3_key="k.mp4",
-            original_filename="k.mp4",
-            content_type="video/mp4",
-            size=size,
-            deleted_at=datetime.now(timezone.utc) if deleted else None,
-        )
+def add_video(library, size, deleted=False, status=None, age=None):
+    video = Video(
+        library_id=library.id,
+        s3_key="k.mp4",
+        original_filename="k.mp4",
+        content_type="video/mp4",
+        size=size,
+        deleted_at=datetime.now(timezone.utc) if deleted else None,
     )
+    if status is not None:
+        video.processing_status = status
+    if age is not None:
+        video.created_at = datetime.now(timezone.utc) - age
+    db.session.add(video)
     db.session.commit()
 
 
@@ -156,3 +159,55 @@ class TestSoftDeletes:
         add_image(gone, STORAGE_LIMIT)
         add_video(gone, STORAGE_LIMIT)
         assert check_upload_allowed(owner, library, STORAGE_LIMIT) is None
+
+
+class TestUnfinalizedVideos:
+    """An `uploading` row stops counting once its upload URL (1 h) has expired."""
+
+    STALE = timedelta(hours=2)
+    FRESH = timedelta(minutes=10)
+
+    def test_stale_uploading_video_not_in_storage(self, owner, library):
+        add_video(library, STORAGE_LIMIT, status=VideoProcessingStatus.uploading, age=self.STALE)
+        assert check_upload_allowed(owner, library, STORAGE_LIMIT) is None
+
+    def test_stale_uploading_videos_not_in_media_count(self, owner, library):
+        for _ in range(MEDIA_LIMIT):
+            add_video(library, 1, status=VideoProcessingStatus.uploading, age=self.STALE)
+        assert check_upload_allowed(owner, library, 1) is None
+
+    def test_fresh_uploading_video_still_counts_in_storage(self, owner, library):
+        add_video(library, STORAGE_LIMIT, status=VideoProcessingStatus.uploading, age=self.FRESH)
+        res, status = check_upload_allowed(owner, library, 1)
+        assert status == 422
+        assert "Storage limit reached" in res.get_json()["error"]
+
+    def test_fresh_uploading_videos_still_count_in_media(self, owner, library):
+        for _ in range(MEDIA_LIMIT):
+            add_video(library, 1, status=VideoProcessingStatus.uploading, age=self.FRESH)
+        res, status = check_upload_allowed(owner, library, 1)
+        assert status == 422
+        assert "Media limit reached" in res.get_json()["error"]
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            VideoProcessingStatus.processing,
+            VideoProcessingStatus.ready,
+            VideoProcessingStatus.failed,
+        ],
+    )
+    def test_old_finalized_video_still_counts(self, owner, library, state):
+        add_video(library, STORAGE_LIMIT, status=state, age=self.STALE)
+        _, status = check_upload_allowed(owner, library, 1)
+        assert status == 422
+
+    @pytest.mark.parametrize(
+        "state", [VideoProcessingStatus.processing, VideoProcessingStatus.ready]
+    )
+    def test_old_finalized_videos_still_count_in_media(self, owner, library, state):
+        for _ in range(MEDIA_LIMIT):
+            add_video(library, 1, status=state, age=self.STALE)
+        res, status = check_upload_allowed(owner, library, 1)
+        assert status == 422
+        assert "Media limit reached" in res.get_json()["error"]

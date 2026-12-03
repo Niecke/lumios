@@ -62,6 +62,12 @@ def require_api_auth(f):
         if not user or not user.is_authenticated:
             return jsonify({"error": "Account deactivated"}), 401
 
+        # A password change revokes every token issued before it (iat has
+        # whole-second precision, so a token from the same second stays valid)
+        changed = user.password_changed_at_epoch
+        if changed is not None and int(g.token_payload.get("iat", 0)) < changed:
+            return jsonify({"error": "Session expired"}), 401
+
         # Refresh roles from the database so require_api_role checks live state
         g.token_payload["roles"] = [r.name for r in user.roles]
 
