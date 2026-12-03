@@ -56,6 +56,7 @@ const EXACT: Record<string, string> = {
   "Token expired": "errors.sessionExpired",
   "Session expired": "errors.sessionExpired",
   "A watermark run is already in progress": "errors.watermarkRunActive",
+  "File is still being checked": "errors.fileBeingChecked",
   "Could not start the watermark run. Please try again.": "errors.watermarkRunNotStarted",
 };
 

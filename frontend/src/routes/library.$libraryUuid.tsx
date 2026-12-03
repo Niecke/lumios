@@ -91,6 +91,12 @@ function ImageTile({ image, libraryId, onDeleted, onView }: ImageTileProps) {
   const isProcessing = isVideo
     ? image.processing_status !== "ready"
     : image.processing_status !== undefined && image.processing_status !== "ready";
+  // Rejected by the upload check: the file is hidden from customers and only
+  // the reason is shown here (the photographer can delete it).
+  const isRejected = image.scan_status === "rejected";
+  const rejectedReason = isRejected
+    ? t(`media.rejected.${image.scan_reason ?? "unknown"}`)
+    : null;
 
   return (
     <div className="photo-tile">
@@ -121,9 +127,22 @@ function ImageTile({ image, libraryId, onDeleted, onView }: ImageTileProps) {
           onClick={isVideo ? onView : undefined}
           style={{ cursor: "default", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--clr-surface-var)" }}
         >
-          <span className="material-icons" style={{ fontSize: 36, color: "var(--clr-on-surface-var)", animation: image.processing_status === "failed" ? undefined : "spin 1.5s linear infinite" }}>
-            {image.processing_status === "failed" ? "error_outline" : "hourglass_top"}
-          </span>
+          {isRejected ? (
+            <div
+              className="photo-tile__rejected"
+              role="note"
+              title={`${t("media.rejected.title")}: ${rejectedReason}`}
+              style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4, padding: 8, textAlign: "center", fontSize: 12, color: "var(--clr-error)" }}
+            >
+              <span className="material-icons" style={{ fontSize: 36 }}>report</span>
+              <strong>{t("media.rejected.title")}</strong>
+              <span>{rejectedReason}</span>
+            </div>
+          ) : (
+            <span className="material-icons" style={{ fontSize: 36, color: "var(--clr-on-surface-var)", animation: image.processing_status === "failed" ? undefined : "spin 1.5s linear infinite" }}>
+              {image.processing_status === "failed" ? "error_outline" : "hourglass_top"}
+            </span>
+          )}
         </div>
       ) : (
         <img

@@ -45,6 +45,7 @@
     "libraryMarked": "Die Galerie „{{name}}“ wurde vom Kunden als abgeschlossen markiert",
     "libraryViewed": "Die Galerie „{{name}}“ wurde von einem Kunden angesehen",
     "ticketComment": "Neue Antwort auf Ihr Ticket „{{subject}}“",
+    "uploadRejected": "Eine Datei in der Galerie \"{{name}}\" wurde bei der Upload-Prüfung abgelehnt",
     "generic": "Neue Benachrichtigung"
   },
   "cookie": {
@@ -302,7 +303,8 @@
     "accountDeactivated": "Konto deaktiviert",
     "sessionExpired": "Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.",
     "watermarkRunActive": "Die Wasserzeichen werden bereits aktualisiert",
-    "watermarkRunNotStarted": "Die Aktualisierung der Wasserzeichen konnte nicht gestartet werden. Bitte versuchen Sie es erneut."
+    "watermarkRunNotStarted": "Die Aktualisierung der Wasserzeichen konnte nicht gestartet werden. Bitte versuchen Sie es erneut.",
+    "fileBeingChecked": "Diese Datei wird noch geprüft. Bitte versuchen Sie es später erneut."
   },
   "uploads": {
     "widgetLabel": "Uploads",
@@ -314,5 +316,17 @@
     "clearFinished": "Erledigte entfernen",
     "currentProgress": "Fortschritt von {{name}}",
     "toggle": "Upload-Details anzeigen"
+  },
+  "media": {
+    "rejected": {
+      "title": "Datei abgelehnt",
+      "type_mismatch": "Der Inhalt passt nicht zum Dateityp",
+      "too_many_pixels": "Das Foto hat zu viele Pixel",
+      "decompression_bomb": "Das Foto würde sich auf eine unsichere Größe entpacken",
+      "undecodable": "Die Datei ist beschädigt und kann nicht gelesen werden",
+      "format_not_allowed": "Das Videoformat wird nicht unterstützt",
+      "no_video_stream": "Die Datei enthält kein Video",
+      "unknown": "Die Datei hat die Upload-Prüfung nicht bestanden"
+    }
   }
 }
