@@ -20,6 +20,7 @@ import { RouterProvider, createRouter } from "@tanstack/react-router";
 import { QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { routeTree } from "./routeTree.gen";
 import { imagesApi, type ImagePage } from "./api/images";
+import { awaitPhotoPreview } from "./uploads/photoPreview";
 import { uploadVideo, pollVideoStatus, videosApi } from "./api/videos";
 import { appendUploaded } from "./uploads/appendMedia";
 import { createUploadStore } from "./uploads/uploadStore";
@@ -34,6 +35,7 @@ const uploadStore = createUploadStore({
   uploadVideo,
   pollVideoStatus,
   fetchVideo: (id, uuid) => videosApi.get(id, uuid),
+  awaitPhotoPreview: (id, image) => awaitPhotoPreview(id, image, imagesApi.get),
   // Append the finished file locally; no refetch, so the visible grid stays put.
   onFileDone: (id, item) => {
     if (item) {

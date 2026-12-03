@@ -232,7 +232,8 @@
     "save": "Position und Größe speichern",
     "updateExisting": "Vorhandene Fotos aktualisieren",
     "updating": "Wasserzeichen werden aktualisiert…",
-    "updated": "{{updated}} von {{total}} Fotos aktualisiert.",
+    "runActive": "Wasserzeichen werden im Hintergrund aktualisiert…",
+    "runProgress": "{{done}} von {{total}} Fotos aktualisiert, {{failed}} fehlgeschlagen.",
     "previewAlt": "Vorschau des Wasserzeichens",
     "previewFailed": "Die Vorschau konnte nicht geladen werden",
     "uploadFailed": "Hochladen fehlgeschlagen"
@@ -278,6 +279,8 @@
     "invalidActivationToken": "Ungültiger Aktivierungslink",
     "noFile": "Keine Datei ausgewählt",
     "fileTypeMismatch": "Der Dateiinhalt passt nicht zum angegebenen Dateityp",
+    "fileTooLarge": "Die Datei ist zu groß (max. {{max}} MB)",
+    "fileSizeMismatch": "Dateigröße stimmt nicht mit der Angabe überein",
     "ticketSubmitFailed": "Das Ticket konnte nicht gesendet werden. Bitte versuchen Sie es später erneut.",
     "feedbackSubmitFailed": "Das Feedback konnte nicht gesendet werden. Bitte versuchen Sie es später erneut.",
     "videoTimeout": "Zeitüberschreitung bei der Videoverarbeitung",
@@ -286,6 +289,7 @@
     "requestFailed": "Anfrage fehlgeschlagen ({{status}})",
     "maxLength": "Maximal {{max}} Zeichen erlaubt",
     "missingCredential": "Google-Anmeldung fehlgeschlagen: keine Anmeldedaten erhalten",
+    "invalidSignInRequest": "Google-Anmeldung fehlgeschlagen: ungültige Anfrage, bitte versuchen Sie es erneut",
     "googleVerifyFailed": "Das Google-Token konnte nicht geprüft werden. Bitte versuchen Sie es später erneut.",
     "emailPasswordRequired": "E-Mail und Passwort sind erforderlich",
     "emailRequired": "E-Mail ist erforderlich",
@@ -296,7 +300,9 @@
     "bodyRequired": "Nachricht ist erforderlich",
     "ratingRequired": "Bitte wählen Sie eine Bewertung",
     "accountDeactivated": "Konto deaktiviert",
-    "sessionExpired": "Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an."
+    "sessionExpired": "Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.",
+    "watermarkRunActive": "Die Wasserzeichen werden bereits aktualisiert",
+    "watermarkRunNotStarted": "Die Aktualisierung der Wasserzeichen konnte nicht gestartet werden. Bitte versuchen Sie es erneut."
   },
   "uploads": {
     "widgetLabel": "Uploads",

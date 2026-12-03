@@ -12,7 +12,7 @@ Also covers:
 """
 
 import io
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -20,7 +20,7 @@ from PIL import Image as PilImage
 
 from sqlalchemy import text
 
-from models import db, User, Role, Library, Image, SubscriptionType
+from models import db, User, Role, Library, Image, ImageProcessingStatus, SubscriptionType
 from services.token import create_token
 
 
@@ -329,6 +329,38 @@ class TestWatermarkPreview:
         assert res.content_type == "image/jpeg"
         assert len(res.data) > 0
 
+    @patch("services.images.storage")
+    @patch("blueprints.api.libraries.storage")
+    def test_sample_is_the_newest_ready_photo(
+        self, mock_lib_storage, mock_img_storage, client, photographer, library_with_image
+    ):
+        library = library_with_image
+        library.watermark_gcs_key = f"watermarks/{photographer.id}/{library.id}/watermark.png"
+        db.session.add(
+            Image(
+                library_id=library.id,
+                s3_key="busy.jpg",
+                original_filename="busy.jpg",
+                content_type="image/jpeg",
+                size=1000,
+                processing_status=ImageProcessingStatus.processing,
+            )
+        )
+        db.session.commit()
+
+        def get_bytes(key: str) -> bytes:
+            return make_png_bytes() if "watermarks" in key else make_jpeg_bytes()
+
+        mock_lib_storage.get_object_bytes.side_effect = get_bytes
+        mock_img_storage.get_object_bytes.side_effect = get_bytes
+        res = client.get(
+            f"/api/v1/libraries/{library.id}/watermark/preview",
+            headers=auth_header(make_token(photographer)),
+        )
+        assert res.status_code == 200
+        (call,) = mock_lib_storage.get_object_bytes.call_args_list
+        assert call.args[0].endswith("/originals/test-uuid.jpg")
+
     @patch("blueprints.api.libraries.storage")
     def test_rejects_invalid_position(self, mock_storage, client, photographer, library_with_image):
         library_with_image.watermark_gcs_key = "watermarks/x/y/watermark.png"
@@ -612,6 +644,24 @@ class TestCreateWatermarkedPreview:
         buf.seek(0, 2)
         assert buf.tell() <= PREVIEW_MAX_BYTES
 
+    def test_text_watermark_marks_the_photo_and_keeps_the_caller_image(self):
+        from services.images import _create_watermarked_preview
+
+        pil_img = PilImage.new("RGB", (600, 400), color=(0, 0, 0))
+        buf = _create_watermarked_preview(pil_img, original_file_size=100)
+        preview = PilImage.open(buf).convert("L")
+        assert preview.getextrema()[1] > 40  # white text blended in
+        assert pil_img.getextrema() == ((0, 0), (0, 0), (0, 0))  # not consumed
+
+    def test_consume_watermarks_rgb_in_place_and_converts_other_modes(self):
+        from services.images import _create_watermarked_preview
+
+        rgb = PilImage.new("RGB", (300, 200), color=(0, 0, 0))
+        _create_watermarked_preview(rgb, original_file_size=100, consume=True)
+        rgba = PilImage.new("RGBA", (300, 200), color=(0, 0, 0, 255))
+        buf = _create_watermarked_preview(rgba, original_file_size=100, consume=True)
+        assert PilImage.open(buf).mode == "RGB"
+
     def test_logo_composited_at_all_positions(self):
         from services.images import _create_watermarked_preview
 
@@ -629,119 +679,156 @@ class TestCreateWatermarkedPreview:
 # ---------------------------------------------------------------------------
 
 
+def _jobs(task_name):
+    return db.session.execute(
+        text(
+            "SELECT queue_name, lock, queueing_lock, args FROM procrastinate_jobs "
+            "WHERE task_name = :task ORDER BY id"
+        ),
+        {"task": task_name},
+    ).mappings().all()
+
+
+def _add_images(library, n, **kw):
+    images = [
+        Image(
+            library_id=library.id,
+            s3_key=f"img{i}.jpg",
+            original_filename=f"photo{i}.jpg",
+            content_type="image/jpeg",
+            size=1000,
+            width=8,
+            height=6,
+            **kw,
+        )
+        for i in range(n)
+    ]
+    db.session.add_all(images)
+    db.session.commit()
+    return images
+
+
 class TestApplyWatermark:
+    """POST /watermark/apply starts a background run and returns at once."""
 
-    @patch("services.images.storage")
-    @patch("blueprints.api.libraries.storage")
-    def test_applies_watermark_to_all_images(
-        self, mock_lib_storage, mock_img_storage, client, photographer, library
-    ):
-        library.watermark_gcs_key = f"watermarks/{photographer.id}/{library.id}/watermark.png"
-        library.watermark_scale = 0.2
-        library.watermark_position = "bottom_right"
-        img1 = Image(
-            library_id=library.id,
-            s3_key="img1.jpg",
-            original_filename="photo1.jpg",
-            content_type="image/jpeg",
-            size=1000,
-            width=8,
-            height=6,
-        )
-        img2 = Image(
-            library_id=library.id,
-            s3_key="img2.jpg",
-            original_filename="photo2.jpg",
-            content_type="image/jpeg",
-            size=1000,
-            width=8,
-            height=6,
-        )
-        db.session.add_all([img1, img2])
-        db.session.commit()
-
-        mock_img_storage.get_object_bytes.return_value = make_png_bytes()
-        mock_lib_storage.get_object_bytes.return_value = make_jpeg_bytes()
-        token = make_token(photographer)
-        res = client.post(
-            f"/api/v1/libraries/{library.id}/watermark/apply",
-            headers=auth_header(token),
-        )
-        assert res.status_code == 200
-        data = res.get_json()
-        assert data["updated"] == 2
-        assert data["failed"] == 0
-        assert data["total"] == 2
-        assert mock_lib_storage.upload_fileobj.call_count == 2
-
-    @patch("services.images.storage")
-    @patch("blueprints.api.libraries.storage")
-    def test_applies_watermark_to_webp_image(
-        self, mock_lib_storage, mock_img_storage, client, photographer, library
-    ):
-        library.watermark_gcs_key = f"watermarks/{photographer.id}/{library.id}/watermark.png"
-        db.session.add(
-            Image(
-                library_id=library.id,
-                s3_key="img.webp",
-                original_filename="photo.webp",
-                content_type="image/webp",
-                size=1000,
-                width=8,
-                height=6,
-            )
-        )
-        db.session.commit()
-        webp = io.BytesIO()
-        PilImage.new("RGB", (8, 6), color="green").save(webp, format="WEBP")
-
-        mock_img_storage.get_object_bytes.return_value = make_png_bytes()
-        mock_lib_storage.get_object_bytes.return_value = webp.getvalue()
-        res = client.post(
-            f"/api/v1/libraries/{library.id}/watermark/apply",
+    def _apply(self, client, photographer, library_id):
+        return client.post(
+            f"/api/v1/libraries/{library_id}/watermark/apply",
             headers=auth_header(make_token(photographer)),
         )
-        assert res.status_code == 200
-        data = res.get_json()
-        assert data["updated"] == 1
-        assert data["failed"] == 0
 
     @patch("services.images.storage")
     @patch("blueprints.api.libraries.storage")
-    def test_apply_enqueues_cover_job(
+    def test_apply_starts_a_run_and_queues_the_fan_out_once(
         self, mock_lib_storage, mock_img_storage, client, photographer, library
     ):
-        db.session.add(
-            Image(
-                library_id=library.id,
-                s3_key="img1.jpg",
-                original_filename="photo1.jpg",
-                content_type="image/jpeg",
-                size=1000,
-                width=8,
-                height=6,
-            )
-        )
-        db.session.commit()
-        mock_lib_storage.get_object_bytes.return_value = make_jpeg_bytes()
-        res = client.post(
-            f"/api/v1/libraries/{library.id}/watermark/apply",
-            headers=auth_header(make_token(photographer)),
-        )
-        assert res.get_json()["updated"] == 1
-        (job,) = _cover_jobs()
+        _add_images(library, 2)
+        res = self._apply(client, photographer, library.id)
+
+        assert res.status_code == 202
+        assert res.get_json() == {
+            "watermark_run": {"total": 2, "done": 0, "failed": 0, "active": True}
+        }
+        (job,) = _jobs("apply_library_watermark")
+        lib = db.session.get(Library, library.id)
         assert job["queue_name"] == "photo"
-        assert job["queueing_lock"] == f"library-cover-{library.id}"
+        assert job["queueing_lock"] == f"library-watermark-{library.id}"
+        assert job["args"] == {"library_id": library.id, "run_id": lib.watermark_run_id}
+        # nothing is decoded or written in the request
+        mock_lib_storage.upload_fileobj.assert_not_called()
+        mock_img_storage.upload_fileobj.assert_not_called()
+        mock_img_storage.get_object_bytes.assert_not_called()
+        assert _jobs("process_photo") == []
 
-    def test_apply_without_updated_images_enqueues_nothing(
+    def test_second_apply_while_active_is_409_and_queues_nothing(
         self, client, photographer, library
     ):
-        res = client.post(
-            f"/api/v1/libraries/{library.id}/watermark/apply",
-            headers=auth_header(make_token(photographer)),
-        )
-        assert res.get_json()["updated"] == 0
-        assert _cover_jobs() == []
+        _add_images(library, 3)
+        assert self._apply(client, photographer, library.id).status_code == 202
+        run_id = db.session.get(Library, library.id).watermark_run_id
+
+        res = self._apply(client, photographer, library.id)
+
+        assert res.status_code == 409
+        body = res.get_json()
+        assert body["error"] == "A watermark run is already in progress"
+        assert body["watermark_run"] == {"total": 3, "done": 0, "failed": 0, "active": True}
+        assert len(_jobs("apply_library_watermark")) == 1
+        assert db.session.get(Library, library.id).watermark_run_id == run_id
+
+    def test_finished_run_can_be_started_again(self, client, photographer, library):
+        _add_images(library, 1)
+        library.watermark_run_id = "old-run"
+        library.watermark_run_total = 1
+        library.watermark_run_done = 1
+        library.watermark_run_started_at = datetime.now(timezone.utc)
+        db.session.commit()
+
+        res = self._apply(client, photographer, library.id)
+
+        assert res.status_code == 202
+        assert db.session.get(Library, library.id).watermark_run_id != "old-run"
+
+    def test_stale_active_run_can_be_restarted(self, client, photographer, library):
+        _add_images(library, 2)
+        library.watermark_run_id = "lost-run"
+        library.watermark_run_total = 2
+        library.watermark_run_done = 1
+        library.watermark_run_started_at = datetime.now(timezone.utc) - timedelta(hours=7)
+        db.session.commit()
+
+        res = self._apply(client, photographer, library.id)
+
+        assert res.status_code == 202
+        assert res.get_json()["watermark_run"] == {
+            "total": 2, "done": 0, "failed": 0, "active": True,
+        }
+
+    def test_queue_failure_ends_the_run_and_returns_503(self, client, photographer, library):
+        _add_images(library, 2)
+        with patch("worker.open_for_defer", side_effect=RuntimeError("queue down")):
+            res = self._apply(client, photographer, library.id)
+
+        assert res.status_code == 503
+        state = db.session.get(Library, library.id).watermark_run_state()
+        assert state["active"] is False
+        # the photographer can try again right away
+        assert self._apply(client, photographer, library.id).status_code == 202
+
+    def test_empty_library_run_is_not_active(self, client, photographer, library):
+        res = self._apply(client, photographer, library.id)
+        assert res.status_code == 202
+        assert res.get_json()["watermark_run"] == {
+            "total": 0, "done": 0, "failed": 0, "active": False,
+        }
+
+    def test_total_skips_deleted_images(self, client, photographer, library):
+        _add_images(library, 1)
+        _add_images(library, 1, deleted_at=datetime(2025, 1, 1))
+        res = self._apply(client, photographer, library.id)
+        assert res.get_json()["watermark_run"]["total"] == 1
+
+    @patch("blueprints.api.libraries.invalidate_watermark_previews")
+    def test_apply_invalidates_watermark_previews(
+        self, mock_invalidate, client, photographer, library
+    ):
+        self._apply(client, photographer, library.id)
+        mock_invalidate.assert_called_once_with(library.id)
+
+    def test_watermark_run_in_library_detail_and_list(self, client, photographer, library):
+        headers = auth_header(make_token(photographer))
+        detail = client.get(f"/api/v1/libraries/uuid/{library.uuid}", headers=headers)
+        assert detail.get_json()["watermark_run"] is None
+
+        _add_images(library, 2)
+        self._apply(client, photographer, library.id)
+
+        detail = client.get(f"/api/v1/libraries/uuid/{library.uuid}", headers=headers)
+        assert detail.get_json()["watermark_run"] == {
+            "total": 2, "done": 0, "failed": 0, "active": True,
+        }
+        listed = client.get("/api/v1/libraries", headers=headers).get_json()["libraries"]
+        assert listed[0]["watermark_run"]["total"] == 2
 
     def test_requires_auth(self, client, library):
         res = client.post(
@@ -758,60 +845,15 @@ class TestApplyWatermark:
         )
         assert res.status_code == 404
 
-    @patch("blueprints.api.libraries.storage")
-    def test_returns_zero_for_empty_library(
-        self, mock_storage, client, photographer, library
+    def test_returns_404_for_other_photographers_library(
+        self, client, photographer, photographer_role
     ):
-        library.watermark_gcs_key = f"watermarks/{photographer.id}/{library.id}/watermark.png"
+        other = User(email="other@test.com", active=True)
+        other.roles.append(photographer_role)
+        db.session.add(other)
         db.session.commit()
-        token = make_token(photographer)
-        res = client.post(
-            f"/api/v1/libraries/{library.id}/watermark/apply",
-            headers=auth_header(token),
-        )
-        assert res.status_code == 200
-        data = res.get_json()
-        assert data["updated"] == 0
-        assert data["failed"] == 0
-        assert data["total"] == 0
-
-    @patch("services.images.storage")
-    @patch("blueprints.api.libraries.storage")
-    def test_skips_deleted_images(
-        self, mock_lib_storage, mock_img_storage, client, photographer, library
-    ):
-        library.watermark_gcs_key = f"watermarks/{photographer.id}/{library.id}/watermark.png"
-        active_img = Image(
-            library_id=library.id,
-            s3_key="active.jpg",
-            original_filename="active.jpg",
-            content_type="image/jpeg",
-            size=1000,
-            width=8,
-            height=6,
-        )
-        deleted_img = Image(
-            library_id=library.id,
-            s3_key="deleted.jpg",
-            original_filename="deleted.jpg",
-            content_type="image/jpeg",
-            size=1000,
-            width=8,
-            height=6,
-            deleted_at=datetime(2025, 1, 1),
-        )
-        db.session.add_all([active_img, deleted_img])
+        lib = Library(user_id=other.id, name="Other")
+        db.session.add(lib)
         db.session.commit()
-
-        mock_img_storage.get_object_bytes.return_value = make_png_bytes()
-        mock_lib_storage.get_object_bytes.return_value = make_jpeg_bytes()
-        token = make_token(photographer)
-        res = client.post(
-            f"/api/v1/libraries/{library.id}/watermark/apply",
-            headers=auth_header(token),
-        )
-        assert res.status_code == 200
-        data = res.get_json()
-        assert data["updated"] == 1
-        assert data["failed"] == 0
-        assert data["total"] == 1
+        assert self._apply(client, photographer, lib.id).status_code == 404
+        assert _jobs("apply_library_watermark") == []

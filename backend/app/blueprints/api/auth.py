@@ -11,7 +11,13 @@ from config import (
     CURRENT_AGB_VERSION,
 )
 from services.redis_client import get_redis, cache_get, cache_set, cache_delete
-from services.auth import login_google, login_password, AuthError
+from services.auth import (
+    ACTIVATION_TOKEN_LIFETIME,
+    AuthError,
+    login_google,
+    login_password,
+    occupies_registration_slot,
+)
 from services.login_protection import get_client_ip
 from services.token import create_token
 from services.mail import (
@@ -23,12 +29,11 @@ from services.mail import (
 from services.audit import write_audit_log
 from security import require_api_auth, require_api_role
 from models import db, User, Role, Library, Image, AuditLogType
-from sqlalchemy import select, func, or_
-from datetime import datetime, timedelta, timezone
+from sqlalchemy import select, func
+from datetime import datetime, timezone
 
-ACTIVATION_TOKEN_LIFETIME = timedelta(hours=72)
-
-# Loose shape check before a resend job is queued; the worker only mails real accounts
+# Loose shape check of an address: refuses a registration before an account or mail
+# is created, and a resend job before it is queued (the worker only mails real accounts)
 _EMAIL_RE = re.compile(r"[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}")
 
 auth_api = Blueprint("auth_api", __name__, url_prefix="/auth")
@@ -206,9 +211,29 @@ def google_callback():
     Google POSTs the credential as a form field. We verify it, create a JWT,
     store it under a short-lived one-time code, and redirect back to the
     frontend with ?code=... so the SPA can exchange it for the JWT via POST.
+    The g_csrf_token cookie and form field (double submit, set by GIS) must
+    both be present and equal, otherwise the request is rejected (login CSRF).
     """
     if not GOOGLE_FRONTEND_CLIENT_ID:
         return jsonify({"error": "Google login is not configured"}), 501
+
+    cookie_token = request.cookies.get("g_csrf_token", "")
+    body_token = request.form.get("g_csrf_token", "")
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str values
+    if not cookie_token:
+        csrf_failure = "missing_cookie"
+    elif not body_token:
+        csrf_failure = "missing_field"
+    elif not secrets.compare_digest(cookie_token.encode(), body_token.encode()):
+        csrf_failure = "mismatch"
+    else:
+        csrf_failure = None
+    if csrf_failure:
+        # never log the token values themselves
+        current_app.logger.warning(
+            "g_csrf_token check failed in Google callback: %s", csrf_failure
+        )
+        return redirect("/login?" + urlencode({"error": "Invalid sign-in request"}))
 
     credential = request.form.get("credential", "")
     if not credential:
@@ -347,11 +372,12 @@ def _check_registration_open() -> tuple[bool, str]:
 
     Counts both active users and activation-pending users so that a pending
     slot cannot be stolen: if user A registers and hasn't activated yet,
-    user B cannot push them out by filling the last slot.
+    user B cannot push them out by filling the last slot. A pending account
+    whose activation token has expired releases its slot.
     """
     slot_count = db.session.execute(
         select(func.count(User.id)).where(
-            or_(User.active.is_(True), User.activation_pending.is_(True)),
+            occupies_registration_slot(),
             User.deleted_at.is_(None),
         )
     ).scalar()
@@ -422,6 +448,9 @@ def register():
 
     if not email or not password:
         return jsonify({"error": "Email and password are required"}), 400
+
+    if len(email) > 254 or not _EMAIL_RE.fullmatch(email):
+        return jsonify({"error": "Invalid email address"}), 400
 
     if db.session.execute(
         select(User).where(User.email == email, User.deleted_at.is_(None))

@@ -29,12 +29,17 @@ server {
     add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://accounts.google.com 'sha256-gC+Lq+aSUf7/B7bXjhoLOl7bar2RUmxKsQ6Dlzn9byQ='; style-src 'self' 'unsafe-inline' https://accounts.google.com; font-src 'self'; img-src 'self' blob: https://*.googleusercontent.com ${S3_ENDPOINT_URL}; connect-src 'self' https://accounts.google.com https://*.ingest.sentry.io https://*.ingest.de.sentry.io ${S3_ENDPOINT_URL}; frame-src https://accounts.google.com https://challenges.cloudflare.com; media-src ${S3_ENDPOINT_URL}" always;
 
     # Proxy API requests to the backend
+    # X-Forwarded-For: the backend trusts exactly TRUSTED_PROXY_COUNT (1)
+    # appending hop. Locally nginx is that hop ($proxy_add_x_forwarded_for, the
+    # Dockerfile default). In the cluster Traefik already appended the client
+    # address, so the chart sets $http_x_forwarded_for and nginx passes the
+    # header on unchanged: one hop on app.lumios.at/api/ as on api.lumios.at.
     location /api/ {
         proxy_pass ${BACKEND_URL};
         proxy_ssl_server_name on;
         proxy_set_header Host ${BACKEND_HOST};
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For ${BACKEND_FORWARDED_FOR};
     }
 
     # Runtime config written at container start: never cache it, so a changed
