@@ -340,6 +340,7 @@ class TestApiPasswordLogin:
             self.ENDPOINT, json={"email": "nobody@test.com", "password": "pass"}
         )
         assert res.status_code == 401
+        assert res.get_json() == {"error": "Invalid email or password"}
 
     def test_inactive_user_returns_403(self, client, inactive_user):
         res = client.post(
@@ -347,6 +348,77 @@ class TestApiPasswordLogin:
             json={"email": "inactive@test.com", "password": "InactivePass123!"},
         )
         assert res.status_code == 403
+        assert res.get_json()["error"] == "Account is inactive"
+
+    @pytest.fixture
+    def pending_user(self, photographer_role):
+        user = User(
+            email="pending-login@test.com",
+            active=False,
+            activation_pending=True,
+            activation_token="pending-login-token",
+            activation_token_created_at=datetime.now(timezone.utc),
+        )
+        user.set_password("PendingPass123!")
+        user.roles.append(photographer_role)
+        db.session.add(user)
+        db.session.commit()
+        return user
+
+    def _unknown_email_body(self, client):
+        return client.post(
+            self.ENDPOINT, json={"email": "nobody@test.com", "password": "wrong"}
+        ).get_json()
+
+    def test_pending_user_wrong_password_returns_generic_401(
+        self, client, pending_user
+    ):
+        res = client.post(
+            self.ENDPOINT,
+            json={"email": "pending-login@test.com", "password": "WrongPass!"},
+        )
+        assert res.status_code == 401
+        assert res.get_json() == {"error": "Invalid email or password"}
+        assert res.get_json() == self._unknown_email_body(client)
+
+    def test_inactive_user_wrong_password_returns_generic_401(
+        self, client, inactive_user
+    ):
+        res = client.post(
+            self.ENDPOINT,
+            json={"email": "inactive@test.com", "password": "WrongPass!"},
+        )
+        assert res.status_code == 401
+        assert res.get_json() == {"error": "Invalid email or password"}
+        assert res.get_json() == self._unknown_email_body(client)
+
+    def test_pending_user_correct_password_returns_403(self, client, pending_user):
+        res = client.post(
+            self.ENDPOINT,
+            json={"email": "pending-login@test.com", "password": "PendingPass123!"},
+        )
+        assert res.status_code == 403
+        assert res.get_json()["error"] == (
+            "Your account is not yet activated. "
+            "Please check your email for the activation link."
+        )
+        assert "token" not in res.get_json()
+
+    @pytest.mark.parametrize(
+        "email", ["pending-login@test.com", "inactive@test.com"]
+    )
+    def test_wrong_password_on_pending_or_inactive_counts_as_failure(
+        self, client, pending_user, inactive_user, email
+    ):
+        from config import FAILED_LOGIN_MAX_ATTEMPTS
+
+        for _ in range(FAILED_LOGIN_MAX_ATTEMPTS):
+            res = client.post(
+                self.ENDPOINT, json={"email": email, "password": "wrong"}
+            )
+            assert res.status_code == 401
+        res = client.post(self.ENDPOINT, json={"email": email, "password": "wrong"})
+        assert res.status_code == 429
 
     def test_google_account_returns_401(self, client, google_user):
         res = client.post(
