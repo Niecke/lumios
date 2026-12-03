@@ -351,6 +351,17 @@ class TestVideoInit:
 # ---------------------------------------------------------------------------
 
 
+
+    @pytest.mark.parametrize(
+        "filename, expected",
+        [("../../v.mp4", "v.mp4"), ("..\\v.mp4", "v.mp4"), ("../", "upload.mp4")],
+    )
+    def test_filename_is_sanitised(self, client, photographer, library, filename, expected):
+        res = _init(client, photographer, library.id, filename=filename)
+        assert res.status_code == 201
+        video = db.session.execute(select(Video)).scalar_one()
+        assert video.original_filename == expected
+
 @pytest.fixture
 def finalize_storage():
     """Object storage as seen by finalize_video_upload."""

@@ -376,6 +376,17 @@ class TestPublicUpload:
             res = self._post_jpeg(client, disabled_library.uuid)
         assert res.status_code == 403
 
+    def test_upload_filename_is_sanitised(self, client, upload_library):
+        with _patch("services.images.storage"):
+            res = client.post(
+                f"{BASE}/libraries/{upload_library.uuid}/images",
+                data={"file": (_io.BytesIO(_make_jpeg_bytes()), "../../a.jpg", "image/jpeg")},
+                content_type="multipart/form-data",
+            )
+        assert res.status_code == 201
+        image = db.session.execute(select(Image)).scalar_one()
+        assert image.original_filename == "a.jpg"
+
     def test_upload_enabled_accepts_jpeg(self, client, upload_library):
         with _patch("services.images.storage"):
             res = self._post_jpeg(client, upload_library.uuid)
@@ -588,6 +599,32 @@ class TestDownloadLibraryZip:
 
         zf = _zipfile.ZipFile(_io.BytesIO(body))
         assert sorted(zf.namelist()) == ["same (1).jpg", "same (2).jpg", "same.jpg"]
+
+    def test_member_names_of_stored_paths_are_sanitised(self, client, public_library):
+        """Rows stored before filenames were sanitised must not put paths into the ZIP."""
+        public_library.download_enabled = True
+        for i, name in enumerate(["../../evil.jpg", "..\\..\\evil.jpg", "..", "ok\x01.jpg"]):
+            db.session.add(
+                Image(
+                    library_id=public_library.id,
+                    s3_key=f"old-{i}.jpg",
+                    original_filename=name,
+                    content_type="image/jpeg",
+                    size=10,
+                    width=1,
+                    height=1,
+                )
+            )
+        db.session.commit()
+
+        with _patch("services.storage.iter_object_chunks", side_effect=lambda k: [b"x"]):
+            res = client.get(f"{BASE}/libraries/{public_library.uuid}/download")
+            body = b"".join(res.response)
+
+        names = _zipfile.ZipFile(_io.BytesIO(body)).namelist()
+        assert sorted(names) == ["evil (1).jpg", "evil.jpg", "file", "ok.jpg"]
+        for name in names:
+            assert "/" not in name and "\\" not in name and ".." not in name
 
     def test_uses_originals_variant_when_configured(self, client, public_library, image_in_library):
         public_library.download_enabled = True
@@ -941,6 +978,14 @@ class TestPublicVideoInit:
             res = self._post(client, upload_library.uuid)
         assert res.status_code == 502
         assert db.session.execute(select(Video)).scalars().all() == []
+
+    def test_filename_is_sanitised(self, client, upload_library):
+        with _patch("services.videos.storage") as st:
+            st.create_presigned_put_url.return_value = "http://example.com/put"
+            res = self._post(client, upload_library.uuid, filename="../../v.mp4")
+        assert res.status_code == 201
+        video = db.session.execute(select(Video)).scalar_one()
+        assert video.original_filename == "v.mp4"
 
     def test_success_creates_external_video_without_creator(
         self, client, upload_library

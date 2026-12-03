@@ -117,3 +117,37 @@ def test_get_presigned_download_url_formats_disposition(app, monkeypatch):
     assert storage.get_presigned_download_url("k", 'a "b".jpg') == "https://signed"
     params = public.generate_presigned_url.call_args.kwargs["Params"]
     assert params["ResponseContentDisposition"] == storage.format_content_disposition('a "b".jpg')
+
+
+# ---------------------------------------------------------------------------
+# sanitize_filename
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["../../a.jpg", "..\\a.jpg", "a\x00.jpg", "C:\\x\\a.jpg", "sub/dir/a.jpg", "  a.jpg  ", "a\n.jpg"],
+)
+def test_sanitize_filename_reduces_to_plain_name(name):
+    assert storage.sanitize_filename(name) == "a.jpg"
+
+
+@pytest.mark.parametrize("name", ["", None, "..", "../", "...", "\x00", "a/..", " . "])
+def test_sanitize_filename_falls_back_when_empty(name):
+    assert storage.sanitize_filename(name, fallback="upload.jpg") == "upload.jpg"
+    assert storage.sanitize_filename(name) == "file"
+
+
+def test_sanitize_filename_truncates_keeping_extension():
+    result = storage.sanitize_filename("a" * 300 + ".jpg")
+    assert len(result) == 255
+    assert result.endswith(".jpg")
+
+
+def test_sanitize_filename_hard_cuts_overlong_extension():
+    result = storage.sanitize_filename("a." + "b" * 300)
+    assert len(result) == 255
+
+
+def test_sanitize_filename_keeps_unicode():
+    assert storage.sanitize_filename("Hochzeit Müller 😀.jpg") == "Hochzeit Müller 😀.jpg"
