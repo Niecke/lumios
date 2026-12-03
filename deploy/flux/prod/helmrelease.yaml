@@ -34,6 +34,9 @@ spec:
       valuesKey: values.yaml
   # Inline values win over valuesFrom, so this is the deployment's own config.
   values:
+    # The bucket lumios-prod is in nbg1; requests must be signed for it.
+    s3:
+      region: nbg1
     monitoring:
       exporterUser:
         # Secret postgres-exporter (key password) made by Terraform, Niecke/infrastructure#227.

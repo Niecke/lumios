@@ -150,6 +150,13 @@ jobs:
             [ "$(yq -N 'select(.kind == "Secret" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook"]' "$f")" = pre-upgrade ]
             [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .spec.template.spec.containers[0].command[2]' "$f")" = migrate ]
             [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .spec.template.spec.containers[0].envFrom[0].secretRef.name' "$f")" = lumios-migrate ]
+            # The hook has its own hook ServiceAccount, created ahead of it (see
+            # migrate-job.yaml): the shared one does not exist yet on the first
+            # upgrade that adds it.
+            [ "$(yq -N 'select(.kind == "ServiceAccount" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook"]' "$f")" = pre-upgrade ]
+            [ "$(yq -N 'select(.kind == "ServiceAccount" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook-weight"]' "$f")" = -10 ]
+            [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .metadata.annotations["helm.sh/hook-weight"]' "$f")" = -5 ]
+            [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate") | .spec.template.spec.serviceAccountName' "$f")" = lumios-migrate ]
             install_jobs=$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .metadata.name' "$f" | wc -l)
             if [ "$2" = install ]; then
               # First install: a regular Job (no hook) that runs while Helm waits.
@@ -157,6 +164,7 @@ jobs:
               [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .metadata.annotations["helm.sh/hook"] // "none"' "$f")" = none ]
               [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .spec.template.spec.containers[0].command[2]' "$f")" = migrate ]
               [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .spec.template.spec.containers[0].envFrom[0].secretRef.name' "$f")" = lumios-backend ]
+              [ "$(yq -N 'select(.kind == "Job" and .metadata.name == "lumios-migrate-install") | .spec.template.spec.serviceAccountName' "$f")" = lumios ]
             else
               [ "$install_jobs" -eq 0 ]
             fi
@@ -168,7 +176,7 @@ jobs:
             [ "$(probe backend startupProbe.httpGet.path)" = /health ]
             [ "$(probe backend livenessProbe.tcpSocket.port)" = http ]
             # Workers: HTTP probes only (no exec), liveness never looks at the schema.
-            for w in worker-default worker-video worker-photo; do
+            for w in worker-default worker-video worker-photo worker-export; do
               [ "$(probe $w readinessProbe.httpGet.path)" = /ready ]
               [ "$(probe $w startupProbe.httpGet.path)" = /live ]
               [ "$(probe $w livenessProbe.httpGet.path)" = /live ]
@@ -179,6 +187,29 @@ jobs:
           }
           assert_migration_and_probes default install
           assert_migration_and_probes upgrade upgrade
+
+          # No pod gets a Kubernetes API token or runs as the namespace's
+          # default ServiceAccount, and the chart grants no RBAC. $1 is the render.
+          assert_no_sa_token() {
+            local f="$RUNNER_TEMP/$1.yaml" kinds_spec kinds spec
+            # Every pod template: Deployments, StatefulSets and Jobs carry it
+            # under .spec.template, CronJobs one level deeper.
+            for kinds_spec in \
+              '.kind == "Deployment" or .kind == "StatefulSet" or .kind == "Job"|.spec.template.spec' \
+              '.kind == "CronJob"|.spec.jobTemplate.spec.template.spec'; do
+              kinds=${kinds_spec%%|*}
+              spec=${kinds_spec#*|}
+              [ "$(yq -N "select($kinds) | (select($spec.automountServiceAccountToken != false)) | .metadata.name" "$f" | wc -l)" -eq 0 ]
+              [ "$(yq -N "select($kinds) | (select(($spec.serviceAccountName // \"default\") == \"default\")) | .metadata.name" "$f" | wc -l)" -eq 0 ]
+            done
+            # A broken selector must not pass by matching nothing.
+            [ "$(yq -N 'select(.kind == "Deployment" or .kind == "StatefulSet" or .kind == "Job" or .kind == "CronJob") | .metadata.name' "$f" | wc -l)" -gt 0 ]
+            [ "$(yq -N 'select(.kind == "ServiceAccount") | .metadata.name' "$f" | wc -l)" -gt 0 ]
+            [ "$(yq -N 'select(.kind == "ServiceAccount" and .automountServiceAccountToken != false) | .metadata.name' "$f" | wc -l)" -eq 0 ]
+            [ "$(yq -N 'select(.kind == "Role" or .kind == "RoleBinding" or .kind == "ClusterRole" or .kind == "ClusterRoleBinding") | .metadata.name' "$f" | wc -l)" -eq 0 ]
+          }
+          assert_no_sa_token default
+          assert_no_sa_token upgrade
           # No storage class by default: the PVC takes the cluster's default
           # StorageClass. An empty storageClassName would disable provisioning.
           [ "$(yq -N 'select(.kind == "StatefulSet") | .spec.volumeClaimTemplates[0].spec.storageClassName // "none"' "$RUNNER_TEMP/default.yaml")" = none ]
@@ -250,6 +281,19 @@ jobs:
           done
           for env in staging prod-talos staging-talos; do
             assert_migration_and_probes "$env" install
+            assert_no_sa_token "$env"
+          done
+
+          # Hop count: the SPA's /api/ on the frontend host goes through the
+          # frontend's nginx (it buffers uploads and downloads for the sync
+          # Gunicorn workers), which must pass X-Forwarded-For on unchanged, so
+          # Traefik is the only appending hop on both hosts and
+          # TRUSTED_PROXY_COUNT=1 holds (while Cloudflare does not proxy, see #492).
+          # No Ingress sends the frontend host straight to the backend.
+          for env in default staging prod-talos staging-talos; do
+            [ "$(yq -N 'select(.kind == "Deployment" and .metadata.name == "lumios-frontend") | .spec.template.spec.containers[0].env[] | select(.name == "BACKEND_FORWARDED_FOR") | .value' "$RUNNER_TEMP/$env.yaml")" = '$http_x_forwarded_for' ]
+            frontend_host="$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend") | .spec.rules[0].host' "$RUNNER_TEMP/$env.yaml")"
+            [ "$(yq -N "select(.kind == \"Ingress\") | .spec.rules[] | select(.host == \"$frontend_host\") | .http.paths[].backend.service.name" "$RUNNER_TEMP/$env.yaml" | sort -u)" = lumios-frontend ]
           done
 
           # The postgres_exporter role Job (see postgres-exporter-role-job.yaml):
@@ -265,6 +309,8 @@ jobs:
           for env in exporter exporter-upgrade staging staging-talos prod-talos; do
             [ "$(exporter_jobs "$env")" -eq 1 ]
           done
+          assert_no_sa_token exporter
+          assert_no_sa_token exporter-upgrade
           exporter_job() {
             yq -N "select(.kind == \"Job\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"postgres-exporter-role\") | $2" "$RUNNER_TEMP/$1.yaml"
           }
@@ -316,6 +362,12 @@ jobs:
           [ "$(video_env staging backend VIDEO_UPLOADS_ENABLED)" = true ]
           [ "$(video_env prod-talos backend VIDEO_UPLOADS_ENABLED)" = true ]
           [ "$(video_env staging-talos backend S3_BUCKET)" = lumios-staging ]
+          # Signing region: the chart default, and Hetzner's nbg1 for production
+          # and staging, on the backend and the workers alike.
+          [ "$(video_env default backend S3_REGION)" = auto ]
+          [ "$(video_env prod-talos backend S3_REGION)" = nbg1 ]
+          [ "$(video_env prod-talos worker-video S3_REGION)" = nbg1 ]
+          [ "$(video_env staging-talos backend S3_REGION)" = nbg1 ]
           [ "$(video_env staging-talos backend PUBLIC_BASE_URL)" = https://lumios-api-staging.niecke-it.de ]
           [ "$(grep -c 'kind: CronJob' "$RUNNER_TEMP/prod-talos.yaml")" -eq 5 ]
 
@@ -329,12 +381,12 @@ jobs:
             pod_ok='(.containers[0].securityContext.readOnlyRootFilesystem == true
               and (.containers[0].volumeMounts | any_c(.name == "tmp" and .mountPath == "/tmp"))
               and (.volumes | any_c(.name == "tmp" and .emptyDir.sizeLimit != null)))'
-            for comp in backend worker-default worker-video worker-photo; do
+            for comp in backend worker-default worker-video worker-photo worker-export; do
               ok=$(yq -e "select(.kind == \"Deployment\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"$comp\")
                 | (.spec.template.spec | $pod_ok)" "$f")
               [ "$ok" = true ]
             done
-            for comp in worker-default worker-video worker-photo; do
+            for comp in worker-default worker-video worker-photo worker-export; do
               [ "$(yq -N "select(.kind == \"Deployment\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"$comp\") | .spec.template.spec.containers[0].envFrom[0].secretRef.name" "$f")" = lumios-worker ]
             done
             [ "$(yq -N 'select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/component"] == "backend") | .spec.template.spec.containers[0].envFrom[0].secretRef.name' "$f")" = lumios-backend ]
@@ -379,11 +431,13 @@ jobs:
           # renders it when neither is enabled.
           helm template lumios charts/lumios "${args[@]}" \
             --set workers.default.enabled=false --set workers.video.enabled=false \
-            --set workers.photo.enabled=false > "$RUNNER_TEMP/no-workers.yaml"
+            --set workers.photo.enabled=false --set workers.export.enabled=false \
+            > "$RUNNER_TEMP/no-workers.yaml"
           [ "$(worker_secret no-workers .metadata.name)" = lumios-worker ]
           helm template lumios charts/lumios "${args[@]}" \
             --set workers.default.enabled=false --set workers.video.enabled=false \
-            --set workers.photo.enabled=false --set cleanup.enabled=false > "$RUNNER_TEMP/no-jobs.yaml"
+            --set workers.photo.enabled=false --set workers.export.enabled=false \
+            --set cleanup.enabled=false > "$RUNNER_TEMP/no-jobs.yaml"
           [ "$(worker_secret no-jobs .metadata.name | wc -l)" -eq 0 ]
 
           # High availability: only Deployments with more than one replica get

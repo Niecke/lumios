@@ -17,7 +17,7 @@ Domain: **lumios.at** (landing page), **app.lumios.at** (app), **api.lumios.at**
 | Database | PostgreSQL 19 (StatefulSet in the Talos cluster, PVC on `hcloud-volumes`) |
 | Cache / Sessions | Redis 8 (Deployment in the Talos cluster, no persistence) |
 | File storage | S3-compatible object storage (Versity Gateway locally, Hetzner object storage in production) via boto3 |
-| Image processing | Pillow — inline in Flask for images; videos (ffmpeg) run on the `video` worker |
+| Image processing | Pillow on the `photo` worker (thumbnail + watermarked preview, `process_photo`); videos (ffmpeg) run on the `video` worker |
 | Background jobs | Procrastinate (PostgreSQL-backed queue), worker pods on the backend image — see Background Worker |
 | Auth | Google OAuth 2.0 (photographers + admins); JWT tokens for API; UUID share links (customers) |
 | Email | Brevo (formerly Sendinblue) transactional API |
@@ -53,9 +53,11 @@ lumios/
 │   │   │   ├── audit.py      # Audit log creation helpers
 │   │   │   ├── auth.py       # Auth service logic
 │   │   │   ├── covers.py     # Library cover: enqueue, generate from previews, presigned cover_url
+│   │   │   ├── gdpr_export.py # GDPR export job: collect the account data, stream the ZIP to gdpr-exports/
 │   │   │   ├── images.py     # Pillow processing: watermarked preview + thumbnail
 │   │   │   ├── mail.py       # Brevo email sending
 │   │   │   ├── mail_texts.py # Per-language text catalogue of the user-facing mails (de/en)
+│   │   │   ├── metrics.py    # Prometheus counters, queue gauge collector, /metrics server (see Metrics)
 │   │   │   ├── redis_client.py # Shared Redis client
 │   │   │   ├── schema.py     # Is the DB schema at/past this code's Alembic head? (readiness checks)
 │   │   │   ├── storage.py    # S3-compatible storage operations
@@ -68,7 +70,7 @@ lumios/
 │   │   ├── static/
 │   │   ├── templates/
 │   │   ├── tests/
-│   │   ├── commands.py       # CLI commands: purge_deleted_accounts, purge_audit_logs, purge_notifications, apply_agb_acceptance, seed_test_data, create_admin_user, set_admin_password
+│   │   ├── commands.py       # CLI commands: check_storage, purge_deleted_accounts, purge_audit_logs, purge_notifications, apply_agb_acceptance, seed_test_data, create_admin_user, set_admin_password
 │   │   ├── config.py         # All env vars loaded here — fail-fast on missing
 │   │   ├── current_user.py   # Thread-local current user helper
 │   │   ├── log.py            # Structured JSON logging
@@ -76,11 +78,12 @@ lumios/
 │   │   ├── models.py         # SQLAlchemy models
 │   │   ├── password_handler.py # Argon2id config
 │   │   ├── security.py       # @login_required, @require_role, @require_api_auth, @require_api_role
-│   │   ├── worker.py         # Procrastinate app, queues (default/video/photo), tasks, schema wait + probe state
+│   │   ├── worker.py         # Procrastinate app, queues (default/video/photo/export), tasks, schema wait + probe state
 │   │   ├── tracing.py        # @traced decorator for OpenTelemetry spans
+│   │   ├── gunicorn_conf.py # Gunicorn hooks: /metrics server in the master, multiprocess cleanup
 │   │   └── gunicorn_logging.conf
 │   ├── Dockerfile            # Multi-stage: builder + python-slim runtime
-│   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
+│   ├── entrypoint.py         # Waits for DB, runs flask db upgrade (unless RUN_MIGRATIONS=false), checks the S3 bucket (`flask check-storage`, unless STORAGE_STARTUP_CHECK=false), starts Gunicorn; `migrate` arg = migrate only; `worker --queue <name>` for the job workers (waits for the schema, serves `/live` + `/ready` on :8081)
 │   ├── pyproject.toml        # Dependencies (managed via uv)
 │   └── uv.lock               # Locked dependency versions
 ├── frontend/                 # React SPA (TanStack Router file-based routing)
@@ -150,9 +153,10 @@ python3 /entrypoint.py worker --queue video --concurrency 1   # run a pipeline's
 python -m procrastinate --app=worker.worker_app shell         # inspect/retry jobs (from app/)
 
 # CLI commands (registered in main.py)
-flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 1 year
+flask purge-deleted-accounts             # Hard-delete accounts soft-deleted > 30 days (`ACCOUNT_RETENTION_DAYS` in config.py), and pending accounts whose 72 h activation token expired
 flask purge-audit-logs                   # Purge audit logs older than 90 days
 flask purge-notifications                # Purge notifications seen more than NOTIFICATION_RETENTION_DAYS (90) days ago
+flask check-storage                      # HeadBucket on S3_BUCKET (10 s timeout; a 4xx other than 429 and config errors such as missing credentials fail at once, connection errors/timeouts, 5xx and 429 get 6 tries, 5 s apart); exit 1 naming bucket + endpoint. Run by the entrypoint before Gunicorn; never creates a bucket
 flask apply-agb-acceptance               # Apply AGB acceptance after effective date (manual run; the default worker does it daily at 03:00 UTC)
 flask create-admin-user --email <email>  # New admin with a random password, printed once (fails if the email exists)
 flask set-admin-password [--email admin] # Set/reset an existing admin's password: hidden prompt on a TTY, else one line of stdin; never an argument
@@ -204,7 +208,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `S3_ACCESS_KEY` | — | S3/HMAC access key |
 | `S3_SECRET_KEY` | — | S3/HMAC secret key |
 | `S3_BUCKET` | `lumios` | Bucket name |
-| `S3_REGION` | `auto` | S3 region name passed to boto3 |
+| `S3_REGION` | `auto` | S3 signing region passed to boto3 (Helm: `s3.region`; Hetzner: `nbg1`/`fsn1`/`hel1`) |
 | `VIDEO_UPLOADS_ENABLED` | `false` | Feature gate for the video upload routes |
 | `MAX_VIDEO_FILE_SIZE` | `209715200` | Max video size in bytes (200MB) |
 | `OTEL_EXPORTER_ENDPOINT` | — | OTLP endpoint (e.g. Jaeger); tracing is enabled when set |
@@ -220,10 +224,10 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `BACKUP_GCS_ENDPOINT` | `https://storage.googleapis.com` | S3-compatible endpoint of the backup buckets |
 | `ADMIN_EMAIL` | — | Admin notification email |
 | `BREVO_WAITLIST_LIST_ID` | `0` | Brevo contact list for waitlist (0 = disabled) |
-| `MAX_USERS` | `100` | Max active users allowed to register |
+| `MAX_USERS` | `100` | Max registered users: active users plus pending users whose activation token is still valid (72 h; a pending row without token timestamp counts too) |
 | `FAILED_LOGIN_MAX_ATTEMPTS` | `5` | Failed password logins per client IP before it is blocked |
 | `FAILED_LOGIN_BLOCK_MINUTES` | `15` | How long a client IP stays blocked (Redis TTL; in-memory fallback without Redis) |
-| `TRUSTED_PROXY_COUNT` | `1` | Proxies appending to `X-Forwarded-For`; the client IP is that many entries from the right (login lockout) |
+| `TRUSTED_PROXY_COUNT` | `1` | Proxies appending to `X-Forwarded-For`; the client IP is that many entries from the right (`services/login_protection.py::get_client_ip`: login lockout, rate limiter, audit log IP, gallery view dedupe) |
 | `CURRENT_AGB_VERSION` | `1.0` | Current Terms of Service version |
 | `LANDINGPAGE_URL` | `https://lumios.at` | Landing page origin (CORS allowlist) |
 | `MAX_CONTENT_LENGTH` | `20MB` | Max upload size |
@@ -240,8 +244,11 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `OTEL_SERVICE_NAME` | `lumios-backend` | Service name reported to tracing |
 | `OTEL_SERVICE_VERSION` | `$GIT_HASH` | Service version reported to tracing |
 | `VIDEO_JOB_TIMEOUT_SECONDS` | `600` | Upper bound for one ffmpeg call of a video job; a hung process is killed and the job retried |
+| `GDPR_EXPORT_ARCHIVE_MAX_GIB` | `50` | GDPR exports are split into ZIP files of at most about this size (1–70; one file can go past it by one photo or video) (Helm: `backend.gdprExportArchiveMaxGib`) |
 | `NOTIFICATION_RETENTION_DAYS` | `90` | Notifications seen (`seen_at`) longer ago than this are deleted by the daily `flask purge-notifications` CronJob; unseen ones are kept (Helm: `backend.notificationRetentionDays`) |
 | `WORKER_JOB_RETENTION_DAYS` | `30` | Finished Procrastinate jobs (`succeeded`, `failed`, `cancelled`, `aborted`) and their events are deleted by the daily `clean_old_jobs` task once the job finished this many days ago (Helm: `backend.jobRetentionDays`) |
+| `METRICS_PORT` | `9090` | Port of the Prometheus `/metrics` server of the backend (Gunicorn master) and of every worker pod; never routed by an Ingress (Helm: `metrics.port`) |
+| `PROMETHEUS_MULTIPROC_DIR` | `/dev/shm/prometheus` | Set and emptied by `entrypoint.py` before Gunicorn starts; the Gunicorn workers write their counters there. Unset for the worker pods (one process each) |
 | `INIT_ADMIN_PASSWORD` | random | Password of the seeded admin; generated (16 chars, letters, digits and `!@#\$%&*`) if empty |
 | `MIN_PASSWORD_LENGTH` | `8` | Minimum password length |
 | `PASSWORD_HASHER_TIME_COST` | `2` | Argon2id time cost |
@@ -249,6 +256,7 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `PASSWORD_HASHER_PARALLELISM` | `4` | Argon2id parallelism |
 | `RATELIMIT_ENABLED` | `true` | Rate limiter switch; only disabled in tests |
 | `GUNICORN_WORKERS` | `2*cpu+1` | Gunicorn worker count |
+| `STORAGE_STARTUP_CHECK` | `true` | Read by `entrypoint.py`: only `false`/`0`/`no` skips it, any other value runs `flask check-storage` before Gunicorn and exit 1 when the bucket is missing or unreachable. The app never creates a bucket. With `DEBUG=true` the check also sets the dev bucket CORS rule, so skipping it skips that too |
 | `SEED_TEST_DATA` | unset | `true` makes the entrypoint run `flask seed-test-data` (needs `DEBUG=true`) |
 | `SQLALCHEMY_TRACK_MODIFICATIONS` | `false` | Flask-SQLAlchemy modification tracking |
 | `SQLALCHEMY_ENGINE_OPTIONS_POOL_PRE_PING` | `true` | Engine option `pool_pre_ping` |
@@ -283,6 +291,7 @@ User                --> AuditLog                # append-only
 - `SubscriptionType`: `free`, `standard`, `premium`
 - `CustomerState`: `none`, `liked`
 - `VideoProcessingStatus`: `uploading`, `processing`, `ready`, `failed`
+- `ImageProcessingStatus`: `processing`, `ready`, `failed`
 - `NotificationType`: `library_marked`, `library_viewed`, `ticket_comment_added`
 - `SupportTicketStatus`: `open`, `closed`
 - `AuditLogType`: `user_created`, `user_activated`, `user_deactivated`, `user_reactivated`, `user_deleted`, `password_changed`, `password_set_by_admin`, `login_backend`, `login_frontend`, `login_failed`, `library_created`, `library_edited`, `library_deleted`, `library_finished`, `picture_uploaded`, `picture_deleted`, `picture_downloaded`, `gdpr_export`, `activation_token_resent`, `video_uploaded`, `video_deleted`, `video_downloaded`, `worker_job_retried`, `worker_job_discarded`
@@ -301,9 +310,13 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 
 **roles_users** — `user_id FK, role_id FK` (junction table, indexed on both columns)
 
-**libraries** — `id, uuid (unique, indexed), user_id FK, name, created_at, archived_at, deleted_at, finished_at, use_original_as_preview, download_enabled, is_private, last_viewed_at, watermark_gcs_key, watermark_scale, watermark_position, public_upload_enabled, cover_key`
+**libraries** — `id, uuid (unique, indexed), user_id FK, name, created_at, archived_at, deleted_at, finished_at, use_original_as_preview, download_enabled, is_private, last_viewed_at, watermark_gcs_key, watermark_scale, watermark_position, public_upload_enabled, cover_key, watermark_run_id, watermark_run_total, watermark_run_done, watermark_run_failed, watermark_run_started_at`
 
-**images** — `id, uuid (unique, indexed), library_id FK, s3_key, original_filename, content_type, size, width, height, customer_state (CustomerState, default none), is_external, created_at, deleted_at`
+The `watermark_run_*` columns hold the progress of the last watermark run (see Photo processing); `Library.watermark_run_state()` returns `{total, done, failed, active}` (`done + failed` clamped to `total`) or `None` before the first run, served as `watermark_run` by the library endpoints.
+
+**images** — `id, uuid (unique, indexed), library_id FK, s3_key, original_filename, content_type, size, width, height, customer_state (CustomerState, default none), is_external, created_at, deleted_at, processing_status (ImageProcessingStatus, server default ready)`
+
+`processing_status` is `processing` from the upload until the `photo` worker has written the thumbnail and the preview (`ready`), or `failed` after the last run. Rows created any other way (and all rows older than the photo worker) are `ready`.
 
 `Image.storage_path(variant)` builds the full S3 key: `photos/{photographer_id}/{library_id}/{variant}/{uuid}.{ext}` where variant is `originals`, `previews`, or `thumbs`.
 
@@ -334,7 +347,8 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 **agb_updates** — `id, version, summary, notified_at (indexed), effective_at, applied_at`
 
 ### Rules
-- `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 1 year via `flask purge-deleted-accounts`.
+- `deleted_at` is set when a user/library/image is soft-deleted. Hard delete runs after 30 days (`ACCOUNT_RETENTION_DAYS`, `config.py`) via `flask purge-deleted-accounts`; until then `/admin/users` lists soft-deleted users with a `Deleted` badge and their purge date (only the GDPR export is offered for them).
+- A pending account (`activation_pending`, not `is_system`) whose activation token is older than 72 h does not count toward `MAX_USERS` and is hard-deleted by the same nightly `flask purge-deleted-accounts`, which frees its address. Pending rows without `activation_token_created_at` (legacy) never expire. `POST /api/v1/auth/register` refuses a malformed address with 400 `Invalid email address`.
 - `archived_at` on libraries is currently not set by any lifecycle job (the column exists, nothing populates it; issue #435 was closed as not planned). The object storage provider has no storage tiers, so there is no lifecycle rule either; the column stays unused.
 - Audit logs retain for 90 days then are purged via `flask purge-audit-logs` (IP address is personal data under GDPR).
 - Seen notifications are deleted `NOTIFICATION_RETENTION_DAYS` (90) days after `seen_at` by `flask purge-notifications`; unseen notifications are kept.
@@ -417,30 +431,34 @@ f"photos/{photographer_id}/{library_id}/covers/cover-{8 hex}.jpg"  # library cov
 ```
 
 ### Upload validation (images)
-1. MIME type must be `image/jpeg`, `image/png` or `image/webp` — reject everything else (videos have their own list, see Video Uploads)
+1. MIME type must be `image/jpeg`, `image/png` or `image/webp` — reject everything else (videos have their own list, see Video Uploads); at most 20 MB and `MAX_IMAGE_PIXELS` (Pillow's limit, 89.5 MP) width × height, else 413 `Image dimensions too large`, read from the header in `validate_upload`
 2. Library must have fewer than `max_images_per_library` images (respects subscription tier)
 3. Photographer must own the library
 4. Originals are stored with private metadata stripped, all three formats fail closed. JPEG (`_strip_jpeg_metadata`) is rewritten with an allowlist of segments (structure, JFIF, ICC profile, Adobe APP14); its EXIF block keeps only the Orientation tag, and the embedded thumbnail, XMP, IPTC, comments and other APPn segments are dropped. Data after the first EOI of the final scan (second image of an MPO / gain-map JPEG, motion-photo trailer, padding) is truncated, not rejected; a JPEG without EOI is rejected. PNG (`_strip_png_metadata`) and WebP (`_strip_webp_metadata`) keep only the EXIF Orientation; a PNG or WebP with an unparseable EXIF chunk is rejected with 415 too. PNG keeps an allowlist of rendering chunks and a PNG with a malformed chunk structure (bad length or CRC, data after IEND) is rejected with 415; a JPEG whose segments or EXIF cannot be parsed and a WebP that cannot be parsed are rejected with 415 as well, in `validate_upload`, nothing is stored
 
-### Thumbnail generation for images (inline, no queue)
-1. Validate MIME type and library capacity
-2. Generate watermarked preview with Pillow (custom watermark image per library, or centred text overlay)
-3. Generate thumbnail (600px longest side) with Pillow
-4. Upload all three variants to S3
-5. Insert image metadata to DB
-6. Return image metadata in response
+### Photo processing (photo worker)
+The upload request never decodes the pixels; the `photo` worker builds the derivatives (`services/images.py`, `worker.py`).
 
-Inline Pillow processing applies to **images only**.
+1. **Upload** (`POST .../images`, customer: `POST /public/libraries/<uuid>/images`): validate type, size, pixel count and library capacity, read width/height from the header (swapped for EXIF Orientation 5–8), strip the metadata, store **only the original**, insert the `Image` row as `processing`, commit, then `enqueue_process_photo(image.id)` (never raises; a failed enqueue leaves the photo `processing` and is logged). The response is 201 with `processing_status: "processing"` and `preview_url`/`thumb_url` = `null`.
+2. **Process** — `process_photo(image_id, run_id=None)` on the `photo` queue: downloads the original, applies the EXIF orientation, writes the 600 px thumbnail and the watermarked preview (library logo, or the text tile), sets `ready`, invalidates the public and watermark-preview caches and queues the cover job (see Library covers). `lock=photo-<id>`, `queueing_lock=photo-<id>` (upload) or `photo-<id>-run-<run_id>` (watermark run, so a waiting upload job never swallows the counted run job). Idempotent: without a run id a `ready` photo is left alone; within a run only the preview is rewritten under the same key; a deleted or missing photo returns quietly.
+3. **Retries** — at most `PHOTO_MAX_RUNS` (3) runs with backoff (`PHOTO_RETRY`). After the last run the job stays `failed` and the photo becomes `failed` (`mark_photo_failed`); within a watermark run the photo keeps its old preview and status and only the run counts the failure. A given-up job of a dead worker (`recover_stalled_jobs`) is handled the same way. **Retry** on `/admin/workers` (target: the image id) puts a non-run photo back to `processing`; for a run job it takes the counted failure back (`uncount_watermark_run_failure`), so the photo counts once, at its new outcome, and the run stays active meanwhile.
+4. **Serving** — the photographer's list (`GET .../images`, `GET .../images/<image_id>`) presigns `original_url` always, `preview_url`/`thumb_url` only for `ready` photos. Customers (public list, state change, finish count, single and ZIP download), the watermark sample preview and the cover only use `ready` photos.
+5. **SPA** — a photo that is not `ready` gets the hourglass / error tile like a video, never an `<img>` without a source; the media list polls every 3 s while any item is `processing`. After an upload the item stays in the upload widget for up to 3 s (`awaitPhotoPreview`, `GET .../images/<image_id>`, beside the queue; each request is aborted at the deadline) so a fast worker shows the thumbnail directly instead of a processing tile that is replaced a moment later.
+
+**Watermark runs** — `POST .../watermark/apply` locks the library row and starts a run (`start_library_watermark_run`: new `watermark_run_id`, `total` = non-deleted photos, `done = failed = 0`), queues `apply_library_watermark(library_id, run_id)` (`lock` and `queueing_lock` `library-watermark-<id>`) and returns 202 `{watermark_run}`. While a run is active it returns 409 `{error, watermark_run}`; a run older than 6 h counts as lost and can be restarted. If the fan-out job cannot be queued the run is ended (`abort_watermark_run`) and the route returns 503. The fan-out task (superseded run ids do nothing) re-syncs `total`, resets `done`/`failed` (a retried fan-out queues every photo again) and queues one `process_photo(image_id, run_id, library_id)` per photo (`library_id` so the result is counted even if the image row is gone); each job counts once at its final outcome (`record_watermark_run_result`, an atomic `UPDATE … WHERE watermark_run_id = :run_id`, so results of an old run are ignored). A fan-out that fails for good ends the run. The SPA polls the library every 3 s while `watermark_run.active` and shows "x of y done, z failed".
+
+**Memory** — the watermark is pasted onto the RGB photo in place (no RGBA copy), the thumbnail is resized straight from the decoded photo and an upright photo is not copied, so a job holds about one full-size RGB copy (two in the ≥ 10 MB downscale path). The worst accepted upload (89.5 MP, ≥ 10 MB) peaks at ~1.1 GiB RSS in the worker (~175 MiB baseline + ~930 MiB per job; a 50 MP camera JPEG ~520 MiB), so `worker-photo` runs one job at a time with a 1536Mi limit (`charts/lumios/values.yaml`); raise the limit together with the concurrency. Watermark run jobs are queued with priority -1 (`WATERMARK_RUN_JOB_PRIORITY`), below uploads, so a run never holds back new photos.
 
 ### Video Uploads
 
 Videos are gated by `VIDEO_UPLOADS_ENABLED` and capped by `MAX_VIDEO_FILE_SIZE` (default 200MB). Allowed types: `video/mp4`, `video/quicktime` (MOV), `video/webm`, `video/x-m4v`. The code lives in `blueprints/api/videos.py` (photographer routes), `blueprints/api/public.py` (customer upload routes), `services/videos.py` and `worker.py`.
 
-1. **Init** — `POST .../videos/init` validates type, size and library capacity, creates the `videos` row (`processing_status=uploading`) and returns a presigned S3 PUT URL. The file never passes through Flask.
+1. **Init** — `POST .../videos/init` validates type, size and library capacity, creates the `videos` row (`processing_status=uploading`) and returns a presigned S3 PUT URL (valid 1 h) whose signature includes the declared `Content-Length`, so storage refuses a body of any other size, also on a re-used URL. The file never passes through Flask.
 2. **Upload** — the client PUTs the file straight to S3.
-3. **Finalize** — `POST .../videos/<uuid>/finalize` checks the object exists in storage, sets `processing`, and defers a `process_video` job on the `video` queue (see Background Worker).
+3. **Finalize** — `POST .../videos/<uuid>/finalize` reads the object's real size from storage (`storage.get_object_size`, `head_object`). An object larger than the size declared at init or than `MAX_VIDEO_FILE_SIZE` is deleted, the video row soft-deleted and the request answered with 422 (the presigned URL stays valid, so the row is not reused). Otherwise the real size is stored (it is what the quota counts), the status set to `processing` and a `process_video` job deferred on the `video` queue (see Background Worker).
 4. **Process** — the `video` worker runs the job: ffmpeg probes metadata (duration, codecs, bitrate, `hevc_warning`) and extracts one frame, Pillow writes a 600px JPEG thumbnail. Status ends as `ready`, or `failed` after the last retry. A video that is already `ready` is left alone, so a re-run is harmless.
-5. **Serving** — there is no preview transcode. Originals are streamed to customers; the thumbnail is the only derived file.
+5. **Expiry** — the presigned PUT URL lives `VIDEO_UPLOAD_URL_TTL_SECONDS` (1 h). A row still `uploading` after that no longer counts toward the media limit or the storage quota (`services/quota.py`), and the `expire_unfinalized_videos` job deletes it (and any object) once `VIDEO_UPLOAD_EXPIRY_GRACE_SECONDS` (15 min) more have passed. Finalize loads the row `FOR UPDATE` and checks its age (`services/quota.py::check_finalize_allowed`): after the TTL it runs the quota check again for the video's size (the stale row freed its space, so it must still fit), after TTL + grace it answers 404 whether or not the job has run. The job takes rows in batches of 100 with `FOR UPDATE SKIP LOCKED` and commits per batch, so it never deletes a row a finalize is holding.
+6. **Serving** — there is no preview transcode. Originals are streamed to customers; the thumbnail is the only derived file.
 
 ### Background Worker
 
@@ -448,19 +466,22 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 
 | Queue | Deployment | Concurrency | Used for |
 |---|---|---|---|
-| `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only) |
+| `default` | `worker-default` | 4 | mail jobs (`send_*_email`, `resend_activation`, `services/mail.py`: `notify_*` enqueues, `send_*` sends; 3 runs, a Brevo 4xx other than 429 is not retried); the periodic `recover_stalled_jobs` task (every 5 min); the periodic `apply_agb_acceptance` task (daily, 03:00 UTC: `services/agb.py::apply_agb_acceptance_now`, shared with `flask apply-agb-acceptance`; applies notices whose effective date has passed, idempotent); the periodic `clean_old_jobs` janitor (daily, 00:00 UTC: deletes finished jobs older than `WORKER_JOB_RETENTION_DAYS` in batches of 1000, with their events and `worker_job_errors` rows; logs the count only); the periodic `expire_unfinalized_videos` task (every 15 min: `services/videos.py::expire_unfinalized_uploads` hard-deletes videos still `uploading` 75 min after init, soft-deleted ones included, and their `originals/` object first; a failed object delete keeps the row for the next run; logs the count only) |
 | `video` | `worker-video` | 1 | `process_video`: ffmpeg probe + thumbnail |
-| `photo` | `worker-photo` | 2 | `generate_library_cover` (see Library covers); image thumbnails/previews will follow (#521) |
+| `photo` | `worker-photo` | 1 | `process_photo` (thumbnail + watermarked preview of an uploaded photo, 3 runs) and `apply_library_watermark` (fan-out of a watermark run), see Photo processing; `generate_library_cover` (see Library covers) |
+| `export` | `worker-export` | 1 | `gdpr_export` (`services/gdpr_export.py`: JSON files + photo and video objects read with `iter_object_chunks`, ZIP from `stream_zip`, split into ZIPs `gdpr-exports/<id>/<ts>-partNN.zip` of at most about `GDPR_EXPORT_ARCHIVE_MAX_GIB` (50) GiB each (the split happens between two files; the JSON files are always in `part01`), each uploaded with `storage.upload_stream` in fixed 8 MiB parts, so memory stays at one part (10,000 parts = 78 GiB per ZIP); duplicate member names get a ` (n)` counter that never collides with a real name, across all parts); the read transaction ends before the upload; member names are sanitised basenames; only a missing object (`NoSuchKey`/404) is skipped with a warning, any other read error fails the run; unfinished multipart uploads of the export's parts (a run killed hard) are aborted before the upload, and parts of an earlier failed run that this run did not rewrite are deleted after it, and the parts this run stored are deleted when a later part fails; each photo or video gets one member name shared by all its variants; the next object is opened only once its ZIP is known to take it; the audit log line names every part; 3 runs (8 when the earlier runs were only cut off by a dead worker, `WorkerStalled`, e.g. a rollout), a user that no longer exists fails the job at once (`GdprExportUserMissing`, not retried), `lock`/`queueing_lock` `gdpr-export-<user_id>`; audit `gdpr_export` written only by the job, after a successful upload (no IP; the route writes none); pod grace period 120 s, too short for a large export, which then restarts from `part01`). Its own queue, so an export that runs for hours never holds back the photo jobs; memory is the worker baseline plus one 8 MiB part (384Mi limit) |
 
-- **Code:** `app/worker.py` holds the `procrastinate.App` (`worker_app`), the queue names and the tasks. A task runs inside the Flask app context (`get_flask_app()`). Enqueue from a request with `process_video_task.configure(...).defer(...)` after `open_for_defer()`; import `worker` lazily inside the function, `worker.py` imports the services.
+
+- **Code:** `app/worker.py` holds the `procrastinate.App` (`worker_app`), the queue names and the tasks. A task runs inside the Flask app context (`get_flask_app()`). Enqueue from a request with `process_video_task.configure(...).defer(...)` after `open_for_defer()`; import `worker` lazily inside the function, `worker.py` imports the services. `open_for_defer()` is a no-op inside a worker (the app is already open asynchronously there), so a job can queue another job (`process_photo` queues the cover).
 - **Retries:** `process_video` runs at most `VIDEO_MAX_RUNS` (3) times with backoff (7 s, then 11 s). Errors are not swallowed in the service: the exception reaches the worker, which retries. After the last run the job stays in status `failed` (the dead letter, never deleted) and the video is marked `failed`.
 - **Idempotency:** `lock=queueing_lock=video-<uuid>` keeps one job per video; a job for a `ready` video returns early.
 - **Timeout:** every ffmpeg call is bounded by `VIDEO_JOB_TIMEOUT_SECONDS`; the pod gets `terminationGracePeriodSeconds` to finish a running job.
+- **Disk:** the job downloads the original to `/tmp` and fails once it receives more than `min(video.size, MAX_VIDEO_FILE_SIZE)` bytes (an object replaced after finalize). Every worker pod's `/tmp` is an `emptyDir` with `sizeLimit` `workers.<name>.tmpSizeLimit` (video `512Mi`, photo `128Mi`, default and export `64Mi`); past it the kubelet evicts the pod and `recover_stalled_jobs` retries the job.
 - **Dead workers:** a job left in `doing` by a killed worker is retried by `recover_stalled_jobs` with the task's retry policy, and ends `failed` once that is used up. Keep `worker-default` enabled.
 - **Admin page:** `/admin/workers` (`services/workers.py`) shows per pipeline the queued/running/failed/finished-24h counts, the oldest queued age and the pods' heartbeats, plus running jobs, a **Finished jobs** list (successful jobs, newest first, capped at 100 and limited to the last 30 days; filter by `?pipeline=` and `?task=`; target shown like the other lists, a job that succeeded after retries is marked `retried`; backed by the partial index `idx_procrastinate_jobs_succeeded`) and failed jobs with **Retry** (library `retry_job_by_id`, video back to `processing`) and **Discard** (deletes the failed job; its events cascade). Both are audit logged. The current video step comes from Redis (`worker:video-step:<uuid>`); without `REDIS_URL` it is kept in the worker process only, so the web app shows no step then. A retry counts as one more attempt, so a retried video job runs once more and is not retried again by the policy.
-- **Entrypoint:** `python3 /entrypoint.py worker --queue <default|video|photo> [--concurrency N]` waits for the database and runs the worker; the worker also starts a stdlib HTTP server (port 8081, `services/worker_probe.py`, only for the kubelet): `/live` is 200 while the database answered within the last 5 min (schema irrelevant: a missing schema never restarts the pod), `/ready` is 200 once the schema is at or past the code's head (re-checked every 30 s). It answers from the start, also while `wait_for_schema` blocks the Procrastinate loop (it logs the missing revisions, then at most every 60 s). The chart's startup/liveness probes use `/live`, readiness `/ready`; there is no exec probe.
+- **Entrypoint:** `python3 /entrypoint.py worker --queue <default|video|photo|export> [--concurrency N]` waits for the database and runs the worker; the worker also starts a stdlib HTTP server (port 8081, `services/worker_probe.py`, only for the kubelet): `/live` is 200 while the database answered within the last 5 min (schema irrelevant: a missing schema never restarts the pod), `/ready` is 200 once the schema is at or past the code's head (re-checked every 30 s). It answers from the start, also while `wait_for_schema` blocks the Procrastinate loop (it logs the missing revisions, then at most every 60 s). The chart's startup/liveness probes use `/live`, readiness `/ready`; there is no exec probe.
 - **Chart:** worker pods and the cleanup CronJobs read the reduced Secret `<fullname>-worker` (`charts/lumios/templates/worker-secret.yaml`: database, Redis, S3, Brevo, Sentry; no Google client secret, no backup keys; `SECRET_KEY`/`JWT_SECRET` are placeholders derived by sha256, so a worker task must never sign anything the backend verifies). Backend, worker and cleanup containers run with `readOnlyRootFilesystem` and a size-limited `emptyDir` at `/tmp` (`tmpSizeLimit` in `values.yaml`; the video worker's must exceed `backend.maxVideoFileSize`); the image's `/app` belongs to root.
-- **Local dev:** `podman-compose up` starts `worker-default`, `worker-video` and `worker-photo`; inspect jobs with `podman exec -it lumios-worker-video /usr/bin/python3 -m procrastinate --app=worker.worker_app shell` (`list_jobs`, `retry <id>`).
+- **Local dev:** `podman-compose up` starts `worker-default`, `worker-video`, `worker-photo` and `worker-export`; inspect jobs with `podman exec -it lumios-worker-video /usr/bin/python3 -m procrastinate --app=worker.worker_app shell` (`list_jobs`, `retry <id>`).
 - **Schema and upgrades:** the queue tables are created by an Alembic revision that calls `migrations/procrastinate_schema.py::ensure_schema(bind, "<procrastinate migration version>")`. The helper records the applied version in `procrastinate_schema_version` and replays the library's SQL migrations up to that version. `procrastinate[psycopg]` is pinned exactly in `pyproject.toml`; **a bump needs a new Alembic revision** calling `ensure_schema` with the new highest version in `procrastinate/sql/migrations/` (the `pre` and `post` scripts of a version run together in the migrate Job, which is fine while no new pod runs; a later upgrade that ships `pre`/`post` scripts may need the two-step procedure of the Procrastinate docs for rolling workers). `procrastinate_*` tables are excluded from Alembic autogenerate (`include_object`). Migration files run inside the Alembic transaction, so `ensure_schema` strips `CONCURRENTLY` from their `CREATE`/`DROP INDEX` statements (never from `schema.sql`); `tests/test_procrastinate_schema.py` fails when the highest `PROCRASTINATE_VERSION` in `migrations/versions/` lags the installed library, and Renovate never automerges procrastinate (label `needs-schema-revision`).
 
 ### Mail languages
@@ -475,9 +496,21 @@ The user-facing mails (registration, activation, gallery finished, account cance
 
 ### Library covers
 
-`services/covers.py` builds the small cover shown on the photographer's library list. The `generate_library_cover(library_id)` job (queue `photo`) reads only `previews/` objects (watermarked, never originals) of the newest non-deleted images (`created_at DESC, id DESC`): 4 or more usable previews give a 640×400 JPEG as 2×2 grid (centre-cropped cells), 1–3 give the newest one full size. Each preview is shrunk to 640×400 while it is decoded, so memory stays small on the 256Mi pod. A missing or undecodable preview is skipped; a library without any image gets `cover_key = NULL` (the SPA shows the icon placeholder) and the old object is deleted, while a library whose candidates are all unusable keeps its current cover (warning logged). Each run writes a fresh key `covers/cover-<8 hex>.jpg`, commits `libraries.cover_key`, then deletes the previous object, so a cached URL never shows a half-written file. `cover_url` (presigned) is returned by `GET /api/v1/libraries` and `GET /api/v1/public/libraries/<uuid>`; the key itself is never exposed.
+`services/covers.py` builds the small cover shown on the photographer's library list. The `generate_library_cover(library_id)` job (queue `photo`) reads only `previews/` objects (watermarked, never originals) of the newest non-deleted images (`created_at DESC, id DESC`): 4 or more usable previews give a 640×400 JPEG as 2×2 grid (centre-cropped cells), 1–3 give the newest one full size. Only `ready` photos are candidates. Each preview is shrunk to 640×400 while it is decoded, so the cover job stays small. A missing or undecodable preview is skipped; a library without any image gets `cover_key = NULL` (the SPA shows the icon placeholder) and the old object is deleted, while a library whose candidates are all unusable keeps its current cover (warning logged). Each run writes a fresh key `covers/cover-<8 hex>.jpg`, commits `libraries.cover_key`, then deletes the previous object, so a cached URL never shows a half-written file. `cover_url` (presigned) is returned by `GET /api/v1/libraries` and `GET /api/v1/public/libraries/<uuid>`; the key itself is never exposed.
 
-The job is enqueued by `enqueue_library_cover()` (best effort, never fails the request, call it after the commit) after an image upload (photographer or customer), an image delete and `POST .../watermark/apply` (when at least one preview was rewritten). `lock` and `queueing_lock` are `library-cover-<id>` and `schedule_in` is 30 s, so a burst of changes gives one job. Retries and the `/admin/workers` error line work like the video job (3 runs, `COVER_MAX_RUNS`); the admin target is the library id. `flask purge-deleted-accounts` deletes the cover object.
+The job is enqueued by `enqueue_library_cover()` (best effort, never fails the caller, call it after the commit) at the end of every successful `process_photo` job (so the cover is built after the previews exist; the upload routes no longer queue it), and after an image delete. `lock` and `queueing_lock` are `library-cover-<id>` and `schedule_in` is 30 s, so a burst of changes gives one job. Retries and the `/admin/workers` error line work like the video job (3 runs, `COVER_MAX_RUNS`); the admin target is the library id. `flask purge-deleted-accounts` deletes the cover object.
+
+### Metrics
+
+Prometheus metrics (`services/metrics.py`, `prometheus_client`) are served on `METRICS_PORT` (9090), never on 8080: the Flask app has no `/metrics` route. The backend runs Gunicorn with `-c /app/gunicorn_conf.py`; its `when_ready` hook serves the counters of all workers, summed from `PROMETHEUS_MULTIPROC_DIR`, from the master, `child_exit` marks a dead worker. Only Counters are used in the request path (Info and Enum do not work in multiprocess mode). Every worker pod serves its own registry (`entrypoint.py worker`). The chart exposes the port as `metrics` on the backend Service and on the headless `<release>-workers-metrics` Service (selects the pod label `lumios.at/metrics: worker`).
+
+- `lumios_logins_total{result=success|failure|locked}`: password and Google logins (API and template routes); `locked` = refused while the client IP is blocked. `lumios_login_lockouts_total`: IPs that reached `FAILED_LOGIN_MAX_ATTEMPTS`
+- `lumios_uploads_total{kind=image|video,source=photographer|customer}` and `lumios_upload_bytes_total{kind,source}`: stored image uploads, finalized video uploads (video bytes are the size declared at init; a concurrent second finalize is not counted)
+- `lumios_share_link_views_total`: first page of `GET /api/v1/public/libraries/<uuid>`
+- `lumios_job_failures_total{queue,task}` (every worker pod): job runs that raised (not stalled recoveries)
+- `worker-default` pod only, read from the database at most every 15 s (`QueueCollector`, `services/workers.py::queue_metrics`): `lumios_jobs{queue,state}`, `lumios_job_oldest_queued_age_seconds{queue}` (0 when nothing waits), `lumios_worker_pods_alive{queue}`
+
+No label carries personal data (IP, email, library uuid, user id). Add a counter in `services/metrics.py` with a never-raising `record_*` helper and call it once the action succeeded (after the commit where the action writes to the database). Every known label combination starts at 0 (`init_series()` at import for logins and uploads; each worker pod creates its queue's `lumios_job_failures_total` series via `worker.init_failure_metrics`, list in `FAILURE_COUNTED_TASKS`), so `increase()` alerts see the first event after a restart: add the labels of a new counter there.
 
 ### Backups on the admin pages
 
@@ -504,7 +537,7 @@ The SPA is available in German (default) and English with `i18next` + `react-i18
 ```
 URL: https://app.lumios.at/library/<uuid>
 - No authentication required
-- Backend validates UUID exists and library is active
+- Backend validates UUID exists, library is not deleted or private and the owner account is active and not deleted (`_get_public_library` in `blueprints/api/public.py`, used by every public library route; otherwise the same 404 as an unknown UUID)
 - Writes audit_log entry on access
 - Returns image metadata list (preview URLs and thumb URLs only — never original)
 ```
@@ -530,7 +563,7 @@ GET  /api/v1/auth/me                                # Current user info (incl. `
 PATCH /api/v1/auth/me                               # Update own preferences {language: 'de' | 'en'}; returns the same resource as GET
 POST /api/v1/auth/login                             # JWT login (email/password)
 POST /api/v1/auth/google/verify                     # Verify Google ID token
-POST /api/v1/auth/google/callback                   # Google OAuth code exchange
+POST /api/v1/auth/google/callback                   # GIS redirect callback (form POST); requires the g_csrf_token cookie + form field pair (double submit)
 POST /api/v1/auth/exchange                          # Exchange session for JWT
 POST /api/v1/auth/register                          # Register new account
 POST /api/v1/auth/google/register                   # Register via Google
@@ -548,11 +581,12 @@ DELETE /api/v1/libraries/<id>                        # Soft-delete library
 POST /api/v1/libraries/<id>/watermark               # Upload custom watermark
 DELETE /api/v1/libraries/<id>/watermark              # Remove watermark
 GET  /api/v1/libraries/<id>/watermark/preview        # Preview watermark on sample image
-POST /api/v1/libraries/<id>/watermark/apply          # Apply watermark settings
+POST /api/v1/libraries/<id>/watermark/apply          # Start a background watermark run: 202 {watermark_run}; 409 while one is active
 
 # Images (/api/v1/libraries/<id>/images, JWT, photographer role)
 GET  /api/v1/libraries/<id>/images                  # List images in library
 POST /api/v1/libraries/<id>/images                  # Upload image (multipart)
+GET  /api/v1/libraries/<id>/images/<image_id>        # One photo with processing_status (URLs only when ready)
 DELETE /api/v1/libraries/<id>/images/<image_id>      # Delete image
 
 # Videos (/api/v1/libraries/<id>/videos, JWT, photographer role, VIDEO_UPLOADS_ENABLED)
@@ -599,7 +633,7 @@ GET/POST /admin/set_password/<id>
 POST /admin/user_delete/<id>
 POST /admin/user_activate/<id>                      # Activate a pending user (clears token, audit user_activated)
 POST /admin/user_resend_activation/<id>             # Fresh 72 h token + mail for a pending user (audit activation_token_resent)
-POST /admin/user_gdpr_export/<user_id>
+POST /admin/user_gdpr_export/<user_id>              # Queues a `gdpr_export` job (ZIPs streamed to `gdpr-exports/<id>/<ts>-partNN.zip`); the job writes the `gdpr_export` audit row after the upload
 GET  /admin/support
 GET  /admin/support/<ticket_id>
 POST /admin/support/<ticket_id>/comment
@@ -659,14 +693,18 @@ tests/
 ├── test_api_watermark.py
 ├── test_auth.py
 ├── test_auth_google.py
+├── test_client_ip.py         # get_client_ip at the limiter, audit log and gallery view dedupe
 ├── test_commands.py
 ├── test_covers.py            # services/covers.py: layout, previews only, empty/deleted, failures, cover_url
+├── test_photos.py            # services/images.py photo pipeline: process_photo, idempotency, logo, watermark runs and fan-out
 ├── test_entrypoint.py
 ├── test_feedback.py
+├── test_gdpr_export.py       # services/gdpr_export.py: archive content, skipped objects, audit log, enqueue, bounded memory
 ├── test_health.py
 ├── test_login_protection.py
 ├── test_mail.py
 ├── test_mail_texts.py        # mail catalogue parity (every mail/field in every language, same placeholders)
+├── test_metrics.py           # counters at their call sites, QueueCollector, gunicorn_conf hooks, no /metrics on 8080
 ├── test_migrations.py
 ├── test_models.py
 ├── test_procrastinate_schema.py
@@ -679,7 +717,7 @@ tests/
 ├── test_support.py
 ├── test_tracing.py
 ├── test_videos.py            # services/videos.py: validation, init, finalize, process_video, ffmpeg parsing, steps
-├── test_worker.py            # queue round trip: enqueue, run, retry, dead letter, health
+├── test_worker.py            # queue round trip: enqueue, run, retry, dead letter, health; photo + watermark-run jobs
 └── test_zip_stream.py
 ```
 
@@ -741,13 +779,15 @@ def inject_config():
 
 Production and staging run on the Talos cluster: production is public through `traefik-public`, the staging is private (VPN only, no Basic Auth). Both use Hetzner object storage. The cluster, volumes and DNS are managed in the separate `Niecke/infrastructure` repository; this repo holds no Terraform. Deployment is Flux GitOps with the Helm chart in `charts/lumios/`, see `deploy/README.md`.
 
+Every pod of the chart runs as the ServiceAccount `<fullname>` (the `pre-upgrade` migrate hook as its own hook account `<fullname>-migrate`) with `automountServiceAccountToken: false`, so no pod gets a Kubernetes API token; the chart has no Role or RoleBinding. CI `helm-lint` fails on a pod template without both.
+
 ---
 
 ## Cloudflare and Ingress Setup
 
 ```
 lumios.at                 → landingpage Service
-app.lumios.at             → frontend Service (/api/ → backend Service)
+app.lumios.at             → frontend Service (/api/ → backend Service via the frontend nginx, which passes X-Forwarded-For on unchanged)
 api.lumios.at             → backend Service
 (staging: lumios-staging, lumios-app-staging, lumios-api-staging on .niecke-it.de)
 lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumios.at
@@ -769,7 +809,7 @@ lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumio
 - Application data (database, object storage) lives on Hetzner in the EU
 - Audit logs contain IP address → personal data → purge after 90 days
 - Customer sessions are anonymous — no name or email collected
-- Photographer right-to-erasure: soft-delete → hard-delete after 1 year
+- Photographer right-to-erasure: soft-delete → hard-delete after 30 days
 - AGB (Terms of Service) acceptance tracked per user (`agb_accepted_at`, `agb_version`)
 - DPAs required with the processors in use: Hetzner, Cloudflare, Brevo, Sentry, and Google Cloud for the off-site backups (#411). All are listed in `landingpage/src/datenschutz.html` and `avv.html`; keep them in step when a processor changes
 - Privacy policy + Impressum pages required before go-live
@@ -778,7 +818,7 @@ lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumio
 
 ## What NOT to do
 
-- Do not add Celery or a second queue system — background jobs run on the Procrastinate workers; image thumbnail generation stays inline with Pillow (the `photo` pipeline only runs library covers so far)
+- Do not add Celery or a second queue system — background jobs run on the Procrastinate workers; photo thumbnails, previews and watermark runs run on the `photo` worker, never in the request
 - Do not use Cloud SQL or Memorystore — Postgres and Redis run in the Talos cluster
 - Do not add a cloud load balancer — Traefik is the ingress, cert-manager handles certificates, Cloudflare may proxy in front
 - Do not serve original photos to customers — only preview and thumbnail URLs

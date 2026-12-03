@@ -36,6 +36,14 @@ a release that changes the backend Secret the Job would start against a Secret
 that is not there yet. The lower hook weight orders this Secret ahead of the
 Job. The app refuses to start without SECRET_KEY and JWT_SECRET, so they are
 repeated, although a migration signs nothing.
+
+The hook also has its own ServiceAccount (`<release>-migrate`), for the same
+reason: on the first upgrade after the shared account (serviceaccount.yaml) was
+added, the hook would run before that account exists, and the Job controller
+cannot create a pod whose ServiceAccount is missing; the Job would wait until
+activeDeadlineSeconds fails the upgrade. As a hook with the Secret's weight it
+is created ahead of the Job. The install Job is a regular resource and uses the
+shared account: Helm applies ServiceAccounts before Jobs.
 */ -}}
 {{- $pw := required "postgres.password is required — generate one with `openssl rand -base64 24`" .Values.postgres.password }}
 {{- $secretKey := required "backend.secretKey is required — generate one with `openssl rand -hex 32`" .Values.backend.secretKey }}
@@ -57,6 +65,19 @@ stringData:
   SECRET_KEY: {{ $secretKey | quote }}
   JWT_SECRET: {{ $jwt | quote }}
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "lumios.fullname" . }}-migrate
+  labels:
+    {{- include "lumios.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+automountServiceAccountToken: false
+---
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -69,7 +90,7 @@ metadata:
     helm.sh/hook-weight: "-5"
     helm.sh/hook-delete-policy: before-hook-creation
 spec:
-  {{- include "lumios.migrateJobSpec" (dict "root" . "secret" (printf "%s-migrate" (include "lumios.fullname" .)) "component" "migrate") | nindent 2 }}
+  {{- include "lumios.migrateJobSpec" (dict "root" . "secret" (printf "%s-migrate" (include "lumios.fullname" .)) "component" "migrate" "serviceAccount" (printf "%s-migrate" (include "lumios.fullname" .))) | nindent 2 }}
 {{- if .Release.IsInstall }}
 ---
 apiVersion: batch/v1
@@ -82,5 +103,5 @@ metadata:
   annotations:
     helm.toolkit.fluxcd.io/driftDetection: disabled
 spec:
-  {{- include "lumios.migrateJobSpec" (dict "root" . "secret" (printf "%s-backend" (include "lumios.fullname" .)) "component" "migrate-install") | nindent 2 }}
+  {{- include "lumios.migrateJobSpec" (dict "root" . "secret" (printf "%s-backend" (include "lumios.fullname" .)) "component" "migrate-install" "serviceAccount" (include "lumios.fullname" .)) | nindent 2 }}
 {{- end }}

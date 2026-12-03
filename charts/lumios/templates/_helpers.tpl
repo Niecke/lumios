@@ -84,6 +84,8 @@ the backend Secret, the workers and cleanup CronJobs the reduced worker Secret
   value: {{ default .Values.s3.endpointUrl .Values.s3.publicEndpointUrl | quote }}
 - name: S3_BUCKET
   value: {{ .Values.s3.bucket | quote }}
+- name: S3_REGION
+  value: {{ .Values.s3.region | default "auto" | quote }}
 {{- if .Values.backup.enabled }}
 - name: BACKUP_GCS_ENDPOINT
   value: {{ .Values.backup.gcs.endpoint | quote }}
@@ -96,6 +98,8 @@ the backend Secret, the workers and cleanup CronJobs the reduced worker Secret
   value: {{ .Values.backup.photos.gcs.bucket | quote }}
 {{- end }}
 {{- end }}
+- name: METRICS_PORT
+  value: {{ .Values.metrics.port | quote }}
 - name: MAIL_SENDER_EMAIL
   value: {{ .Values.backend.mail.senderEmail | quote }}
 - name: MAIL_SENDER_NAME
@@ -124,6 +128,8 @@ the backend Secret, the workers and cleanup CronJobs the reduced worker Secret
   value: {{ .Values.backend.jobRetentionDays | quote }}
 - name: NOTIFICATION_RETENTION_DAYS
   value: {{ .Values.backend.notificationRetentionDays | quote }}
+- name: GDPR_EXPORT_ARCHIVE_MAX_GIB
+  value: {{ .Values.backend.gdprExportArchiveMaxGib | quote }}
 - name: GUNICORN_WORKERS
   value: {{ .Values.backend.gunicornWorkers | quote }}
 - name: VIDEO_UPLOADS_ENABLED
@@ -133,14 +139,27 @@ the backend Secret, the workers and cleanup CronJobs the reduced worker Secret
 {{- end -}}
 
 {{/*
+Pod spec fields for the ServiceAccount, argument: the account name. No pod of
+the chart calls the Kubernetes API, so none gets a token. The pod field is set
+as well as the account's: it wins over the account, so a later change to an
+account cannot bring the token back.
+*/}}
+{{- define "lumios.podServiceAccount" -}}
+serviceAccountName: {{ . }}
+automountServiceAccountToken: false
+{{- end -}}
+
+{{/*
 Spec of the migration Jobs (install Job and upgrade hook Job), shared so they
 cannot drift apart. Arguments: dict "root" <root context> "secret" <name of the
-credentials Secret> "component" <component label>.
+credentials Secret> "component" <component label> "serviceAccount" <name of
+the pod's ServiceAccount>.
 */}}
 {{- define "lumios.migrateJobSpec" -}}
 {{- $root := .root -}}
 {{- $secret := .secret -}}
 {{- $component := .component -}}
+{{- $serviceAccount := .serviceAccount -}}
 # Worst case: the entrypoint waits up to 30 x 5 s = 150 s for PostgreSQL,
 # then runs `flask db upgrade` once. A failed upgrade is not retried, so
 # backoffLimit is 0, and a hung one (lock wait) is killed after 300 s. The
@@ -155,6 +174,7 @@ template:
       app.kubernetes.io/component: {{ $component }}
   spec:
     restartPolicy: Never
+    {{- include "lumios.podServiceAccount" $serviceAccount | nindent 4 }}
     {{- with $root.Values.priorityClassName }}
     priorityClassName: {{ . | quote }}
     {{- end }}

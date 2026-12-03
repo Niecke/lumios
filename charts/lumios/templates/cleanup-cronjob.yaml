@@ -31,6 +31,7 @@ spec:
             app.kubernetes.io/component: cleanup
         spec:
           restartPolicy: Never
+          {{- include "lumios.podServiceAccount" (include "lumios.fullname" $) | nindent 10 }}
           {{- with $.Values.priorityClassName }}
           priorityClassName: {{ . | quote }}
           {{- end }}

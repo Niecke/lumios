@@ -59,6 +59,11 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+    # Prometheus /metrics (Gunicorn master, summed over all workers). No Ingress
+    # routes this port; it is for a ServiceMonitor only.
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -83,6 +88,7 @@ spec:
         # rotated key would leave the running pods on the old one.
         checksum/credentials: {{ printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" $pw $secretKey $jwt .Values.s3.accessKey .Values.s3.secretKey .Values.backend.mail.brevoApiKey .Values.backend.google.clientSecret .Values.backup.readOnly.database.accessKey .Values.backup.readOnly.database.secretKey .Values.backup.readOnly.photos.accessKey .Values.backup.readOnly.photos.secretKey | sha256sum }}
     spec:
+      {{- include "lumios.podServiceAccount" (include "lumios.fullname" .) | nindent 6 }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -112,6 +118,8 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
           envFrom:
             - secretRef:
                 name: {{ include "lumios.fullname" . }}-backend
