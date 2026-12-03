@@ -222,8 +222,8 @@ workers:
     enabled: true
     replicas: 1
     # Measured (#521) per process_photo job, on top of the ~175 MiB worker
-    # baseline: the worst case is the upload limit (89.5 MP, e.g. 9000x9940)
-    # with a file of 10 MB or more (the downscaled preview path): ~930 MiB,
+    # baseline: measured at 89.5 MP (e.g. 9000x9940; the upload limit is now
+    # 64 MP, #652, so this is an upper bound) with a file of 10 MB or more (the downscaled preview path): ~930 MiB,
     # rotated or not, text and logo watermark alike, so ~1.1 GiB peak RSS.
     # A smaller file of the same size needs ~350 MiB (~680 MiB when rotated);
     # a 50 MP camera JPEG ~520 MiB. One job at a time; raise concurrency only

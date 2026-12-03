@@ -445,7 +445,7 @@ class TestPublicUpload:
         ):
             res = self._post_jpeg(client, upload_library.uuid)
         assert res.status_code == 413
-        assert res.get_json()["error"] == "Image dimensions too large"
+        assert res.get_json()["error"].startswith("Image dimensions too large (max ")
         st.upload_fileobj.assert_not_called()
 
     def test_upload_enabled_accepts_webp(self, client, upload_library):
@@ -496,6 +496,17 @@ class TestPublicUpload:
             )
         assert res.status_code == 415
         mock_storage.upload_fileobj.assert_not_called()
+
+    def test_public_upload_over_pixel_limit_rejected_413(self, client, upload_library):
+        buf = _io.BytesIO()
+        _PilImage.new("RGB", (200, 200), color="blue").save(buf, format="JPEG")
+        with _patch("services.images.MAX_IMAGE_PIXELS", 10_000), \
+                _patch("services.images.storage") as mock_storage:
+            res = self._post_jpeg(client, upload_library.uuid, buf.getvalue())
+        assert res.status_code == 413
+        assert "dimensions too large" in res.get_json()["error"]
+        mock_storage.upload_fileobj.assert_not_called()
+        assert db.session.execute(select(Image)).scalars().all() == []
 
     def test_upload_marks_image_as_external(self, client, upload_library):
         from models import Image as _Image
