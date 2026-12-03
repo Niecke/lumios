@@ -168,6 +168,14 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'a.m4a':
   Stream #0:0[0x1](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, mono, fltp, 70 kb/s (default)
 At least one output file must be specified
 """
+# An .m4a with cover art: ffmpeg prints the artwork as a video stream
+PROBE_AUDIO_WITH_COVER = """\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'a.m4a':
+  Duration: 00:00:01.00, start: 0.000000, bitrate: 95 kb/s
+  Stream #0:0[0x1](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, mono, fltp, 70 kb/s (default)
+  Stream #0:1: Video: mjpeg (Baseline), yuvj420p(pc, bt470bg/unknown/unknown), 64x64 [SAR 1:1 DAR 1:1], 90k tbr, 90k tbn (attached pic)
+At least one output file must be specified
+"""
 # A PNG renamed to .mp4, refused by -format_whitelist
 PROBE_REFUSED = """\
 [in#0 @ 0x5932503bbc40] Error opening input: Invalid argument
@@ -222,6 +230,16 @@ class TestScanVideoProbe:
 
     def test_audio_only_is_rejected_even_with_video_in_the_metadata(self):
         assert scan_video_probe(PROBE_AUDIO_ONLY).reason == REASON_NO_VIDEO_STREAM
+
+    def test_cover_art_of_an_audio_file_is_not_a_video_stream(self):
+        assert scan_video_probe(PROBE_AUDIO_WITH_COVER).reason == REASON_NO_VIDEO_STREAM
+
+    def test_a_video_with_cover_art_passes(self):
+        stderr = PROBE_MP4.replace(
+            "At least one",
+            "  Stream #0:1: Video: png, rgba, 64x64, 90k tbn (attached pic)\nAt least one",
+        )
+        assert scan_video_probe(stderr).ok
 
 
 # --- quarantine and the workers ---------------------------------------------
@@ -337,7 +355,7 @@ class TestQuarantineImage:
 
 
 class TestQuarantineVideo:
-    def test_copies_deletes_and_records(self, scan_storage, library, owner):
+    def test_copies_deletes_and_records(self, scan_storage, library, owner, tmp_path):
         video = Video(
             library_id=library.id,
             s3_key="clip.mp4",
@@ -351,12 +369,20 @@ class TestQuarantineVideo:
         db.session.commit()
         prefix = f"photos/{owner.id}/{library.id}"
 
-        quarantine_video(video, REASON_FORMAT_NOT_ALLOWED)
+        checked = tmp_path / "clip.mp4"
+        checked.write_bytes(b"checked bytes")
+        stored = {}
+        scan_storage.upload_fileobj.side_effect = lambda fh, key, ct: stored.update({key: fh.read()})
 
-        assert scan_storage.mock_calls[:3] == [
-            call.copy_object(f"{prefix}/originals/clip.mp4", f"{prefix}/quarantine/clip.mp4"),
-            call.delete_object(f"{prefix}/originals/clip.mp4"),
-            call.delete_object(f"{prefix}/thumbs/clip.jpg"),
+        quarantine_video(video, REASON_FORMAT_NOT_ALLOWED, str(checked))
+
+        # The checked local file goes to quarantine/, not the staging object
+        assert stored == {f"{prefix}/quarantine/clip.mp4": b"checked bytes"}
+        scan_storage.copy_object.assert_not_called()
+        assert scan_storage.delete_object.mock_calls == [
+            call(f"{prefix}/uploads/clip.mp4"),
+            call(f"{prefix}/originals/clip.mp4"),
+            call(f"{prefix}/thumbs/clip.jpg"),
         ]
         db.session.expire_all()
         done = db.session.get(Video, video.id)
@@ -531,8 +557,9 @@ def _fake_ffmpeg(stderr):
     def run(cmd, **kwargs):
         calls.append(cmd)
         if "-ss" in cmd:
-            return MagicMock(stdout=_jpeg_frame(), stderr="")
-        return MagicMock(stdout=b"", stderr=stderr)
+            return MagicMock(stdout=_jpeg_frame(), stderr="", returncode=0)
+        # ffmpeg -i without an output exits with 1
+        return MagicMock(stdout=b"", stderr=stderr, returncode=1)
 
     run.calls = calls
     return run
@@ -556,8 +583,50 @@ class TestProcessVideoCheck:
         assert done.scan_status == ScanStatus.clean
         assert done.processing_status == VideoProcessingStatus.ready
         assert done.video_codec == "h264"
-        video_storage.upload_fileobj.assert_called_once()  # the thumbnail
+        prefix = f"photos/{library.user_id}/{library.id}"
+        video_storage.iter_object_chunks.assert_called_once_with(
+            f"{prefix}/uploads/{VIDEO_UUID}.mp4"
+        )
+        keys = [c.args[1] for c in video_storage.upload_fileobj.call_args_list]
+        assert keys == [f"{prefix}/originals/{VIDEO_UUID}.mp4", f"{prefix}/thumbs/{VIDEO_UUID}.jpg"]
+        video_storage.delete_object.assert_called_once_with(f"{prefix}/uploads/{VIDEO_UUID}.mp4")
         scan_storage.copy_object.assert_not_called()
+
+    def test_served_key_holds_the_checked_bytes_after_a_second_put(
+        self, video_storage, scan_storage, library
+    ):
+        """A PUT to the still valid presigned URL after the check never reaches originals/."""
+        _video(library)
+        objects = {}
+        prefix = f"photos/{library.user_id}/{library.id}"
+        staging = f"{prefix}/uploads/{VIDEO_UUID}.mp4"
+        served = f"{prefix}/originals/{VIDEO_UUID}.mp4"
+        objects[staging] = MP4_HEAD + b"checked"
+        video_storage.iter_object_chunks.side_effect = lambda key: iter([objects[key]])
+        video_storage.upload_fileobj.side_effect = lambda fh, key, ct: objects.update({key: fh.read()})
+        video_storage.delete_object.side_effect = lambda key: objects.pop(key, None)
+
+        with patch("services.videos.subprocess.run", side_effect=_fake_ffmpeg(PROBE_MP4)):
+            process_video(VIDEO_UUID)
+        assert _reload_video().scan_status == ScanStatus.clean
+
+        # The presigned URL signs the staging key only: a second PUT lands there
+        objects[staging] = b"unchecked payload"
+        assert objects[served] == MP4_HEAD + b"checked"
+
+    def test_ffmpeg_killed_by_a_signal_is_retried_not_rejected(
+        self, video_storage, scan_storage, library
+    ):
+        _video(library)
+        killed = MagicMock(stdout=b"", stderr="", returncode=-9)
+        with patch("services.videos.subprocess.run", return_value=killed):
+            with pytest.raises(RuntimeError, match="signal 9"):
+                process_video(VIDEO_UUID)
+        db.session.rollback()
+
+        done = _reload_video()
+        assert done.scan_status == ScanStatus.pending
+        scan_storage.upload_fileobj.assert_not_called()
 
     def test_every_ffmpeg_call_reads_local_allowed_files_only(self, video_storage, scan_storage, library):
         _video(library)
@@ -585,7 +654,8 @@ class TestProcessVideoCheck:
         assert (done.scan_status, done.scan_reason) == (ScanStatus.rejected, REASON_TYPE_MISMATCH)
         assert done.processing_status == VideoProcessingStatus.failed
         video_storage.upload_fileobj.assert_not_called()
-        scan_storage.copy_object.assert_called_once()
+        (quarantined,) = scan_storage.upload_fileobj.call_args_list
+        assert "/quarantine/" in quarantined.args[1]
 
     @pytest.mark.parametrize(
         "stderr, reason",
@@ -593,6 +663,7 @@ class TestProcessVideoCheck:
             (PROBE_REFUSED, REASON_FORMAT_NOT_ALLOWED),
             (PROBE_MP4.replace("mov,mp4,m4a,3gp,3g2,mj2", "hls"), REASON_FORMAT_NOT_ALLOWED),
             (PROBE_AUDIO_ONLY, REASON_NO_VIDEO_STREAM),
+            (PROBE_AUDIO_WITH_COVER, REASON_NO_VIDEO_STREAM),
         ],
     )
     def test_probe_verdict_rejects_without_a_thumbnail(
@@ -641,6 +712,13 @@ class TestProcessVideoCheck:
 
         assert _reload_video().processing_status == VideoProcessingStatus.ready
         scan_storage.copy_object.assert_not_called()
+        # A row from before the check was uploaded to originals/ directly
+        prefix = f"photos/{library.user_id}/{library.id}"
+        video_storage.iter_object_chunks.assert_called_once_with(
+            f"{prefix}/originals/{VIDEO_UUID}.mp4"
+        )
+        video_storage.upload_fileobj.assert_called_once()  # the thumbnail only
+        video_storage.delete_object.assert_not_called()
 
 
 def test_scan_module_exposes_the_whitelist_of_the_allowed_demuxers():

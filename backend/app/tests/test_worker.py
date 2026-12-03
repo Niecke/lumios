@@ -1659,9 +1659,10 @@ class TestExpireUnfinalizedVideosTask:
         with patch("services.videos.storage") as st:
             asyncio.run(worker.expire_unfinalized_videos_task(0))
 
-        st.delete_object.assert_called_once_with(
-            f"photos/{user.id}/{lib.id}/originals/22222222-2222-2222-2222-222222222222.mp4"
-        )
+        assert [c.args[0] for c in st.delete_object.call_args_list] == [
+            f"photos/{user.id}/{lib.id}/{variant}/22222222-2222-2222-2222-222222222222.mp4"
+            for variant in ("uploads", "originals")
+        ]
         db.session.expire_all()
         uuids = {v.uuid for v in db.session.execute(select(Video)).scalars()}
         assert uuids == {"33333333-3333-3333-3333-333333333333"}

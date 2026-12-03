@@ -32,6 +32,7 @@ from models import (
     Image,
     Library,
     Notification,
+    ScanStatus,
     SupportTicket,
     User,
     Video,
@@ -292,7 +293,10 @@ def _media_entries(
             f"photos/{img.library_id}",
             _member_basename(img.original_filename, _fallback_name(img.uuid, img.s3_key)),
         )
-        for variant in IMAGE_VARIANTS:
+        # A rejected upload is stored only under quarantine/ (no preview or
+        # thumbnail); it is still the user's data, so it is exported.
+        variants = ("quarantine",) if img.scan_status == ScanStatus.rejected else IMAGE_VARIANTS
+        for variant in variants:
             media.append(
                 (
                     f"photos/{img.library_id}/{variant}/{filename}",
@@ -305,11 +309,19 @@ def _media_entries(
             f"videos/{video.library_id}",
             _member_basename(video.original_filename, _fallback_name(video.uuid, video.s3_key)),
         )
+        # The original of a rejected video is under quarantine/, that of a
+        # video still waiting for its check under the uploads/ staging key.
+        if video.scan_status == ScanStatus.rejected:
+            folder, source = "quarantine", "quarantine"
+        elif video.scan_status == ScanStatus.pending:
+            folder, source = "originals", "uploads"
+        else:
+            folder, source = "originals", "originals"
         media.append(
             (
-                f"videos/{video.library_id}/originals/{filename}",
-                video.storage_path("originals", user_id=user_id),
-                f"video {video.id} variant originals",
+                f"videos/{video.library_id}/{folder}/{filename}",
+                video.storage_path(source, user_id=user_id),
+                f"video {video.id} variant {source}",
             )
         )
         if video.processing_status == VideoProcessingStatus.ready:

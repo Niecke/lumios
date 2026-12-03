@@ -556,8 +556,10 @@ class Video(db.Model):
     def storage_path(
         self, variant: str = "originals", user_id: int | None = None
     ) -> str:
-        """Build full object storage key for a variant: originals, thumbs or
-        quarantine (the original of a rejected upload).
+        """Build full object storage key for a variant: originals, thumbs,
+        uploads (staging key of the presigned PUT, until the upload check has
+        written the checked bytes to originals) or quarantine (the original of
+        a rejected upload).
 
         Pass user_id (the library owner) when it is known to avoid a lazy load
         of the library relationship.

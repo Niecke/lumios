@@ -73,7 +73,11 @@ ALLOWED_VIDEO_DEMUXERS = ("mov,mp4,m4a,3gp,3g2,mj2", "matroska,webm")
 VIDEO_FORMAT_WHITELIST = ",".join(ALLOWED_VIDEO_DEMUXERS)
 
 _INPUT_RE = re.compile(r"^Input #0, (.+), from ", re.MULTILINE)
-_VIDEO_STREAM_RE = re.compile(r"^\s*Stream #0:\d+\S*: Video: ", re.MULTILINE)
+# Cover art of an audio file is printed as a video stream with "(attached pic)";
+# it does not make the file a video.
+_VIDEO_STREAM_RE = re.compile(
+    r"^\s*Stream #0:\d+\S*: Video: (?![^\n]*\(attached pic\))", re.MULTILINE
+)
 
 
 @dataclass(frozen=True)
@@ -213,15 +217,19 @@ def quarantine_image(image: "Image", library: "Library", reason: str) -> None:
     enqueue_library_cover(library.id)
 
 
-def quarantine_video(video: "Video", reason: str) -> None:
+def quarantine_video(video: "Video", reason: str, local_path: str) -> None:
     """Reject a video: keep its original under quarantine/, remove it from the gallery.
 
+    ``local_path`` is the downloaded file that was checked; it is what goes to
+    quarantine/ (the staging object could have been replaced meanwhile).
     Same order as quarantine_image; videos are not part of the library cover.
     """
     library = video.library
     uid = library.user_id
-    original_key = video.storage_path("originals", user_id=uid)
-    storage.copy_object(original_key, video.storage_path("quarantine", user_id=uid))
+    with open(local_path, "rb") as fh:
+        storage.upload_fileobj(
+            fh, video.storage_path("quarantine", user_id=uid), video.content_type
+        )
 
     video.scan_status = ScanStatus.rejected
     video.scan_reason = reason
@@ -230,7 +238,7 @@ def quarantine_video(video: "Video", reason: str) -> None:
     db.session.commit()
     logger.warning("Video %s rejected by the upload check: %s", video.uuid, reason)
 
-    for variant in ("originals", "thumbs"):
+    for variant in ("uploads", "originals", "thumbs"):
         _delete_quietly(video.storage_path(variant, user_id=uid))
 
     invalidate_public_library_cache(library.uuid)

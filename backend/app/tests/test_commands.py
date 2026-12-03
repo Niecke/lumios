@@ -388,7 +388,7 @@ class TestDbCascade:
 
 
 class TestGcsDeletion:
-    def test_deletes_all_three_variants(self, app):
+    def test_deletes_all_variants(self, app):
         user = _soft_deleted_user("gcs@test.com", deleted_days_ago=31)
         lib = _make_library(user)
         img = _make_image(lib)
@@ -401,6 +401,8 @@ class TestGcsDeletion:
             img.storage_path("originals"),
             img.storage_path("previews"),
             img.storage_path("thumbs"),
+            # always included: deleting a missing key is a no-op
+            img.storage_path("quarantine"),
         }
 
     def test_deletes_quarantine_copies_of_rejected_uploads(self, app):
@@ -480,7 +482,9 @@ class TestPurgeOtherUserData:
         lib = _make_library(user)
         video = _make_video(lib)
         user_id, lib_id, video_id = user.id, lib.id, video.id
-        keys = {video.storage_path("originals"), video.storage_path("thumbs")}
+        keys = {
+            video.storage_path(variant) for variant in ("uploads", "originals", "thumbs")
+        }
 
         with patch("services.storage.delete_object") as mock_del:
             result = app.test_cli_runner().invoke(args=["purge-deleted-accounts"])

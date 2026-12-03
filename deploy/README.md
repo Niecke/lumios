@@ -71,7 +71,9 @@ figure above, so `worker-photo`'s limits are unchanged (an estimate from the
 pixel limit, not a measurement). The video check reads the first 16 bytes of the
 downloaded file and the output of the `ffmpeg -i` call the job already makes;
 every ffmpeg call runs with `-protocol_whitelist file` and a container
-`-format_whitelist`, and `worker-video` is unchanged too. Rejected originals stay
+`-format_whitelist`, and `worker-video` is unchanged too. Video uploads now go
+to a staging key `photos/<user>/<library>/uploads/`; the video worker writes the
+checked bytes to `originals/` and deletes the staging object. Rejected originals stay
 in the same bucket under `photos/<user>/<library>/quarantine/` and are listed on
 `/admin/workers` under **Rejected uploads**.
 
