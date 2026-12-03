@@ -1631,10 +1631,10 @@ class TestPublicLibraryVideos:
     @pytest.fixture(autouse=True)
     def presign(self):
         with _patch("blueprints.api.public.storage") as st:
-            st.get_presigned_url.side_effect = lambda key: f"http://s3/{key}"
-            st.get_presigned_download_url.side_effect = (
-                lambda key, name: f"http://s3/dl/{key}"
-            )
+            st.presign_many.side_effect = lambda reqs, **kw: {
+                (key, name): f"http://s3/{key}" if name is None else f"http://s3/dl/{key}"
+                for key, name in reqs
+            }
             self.storage = st
             yield
 
@@ -2075,3 +2075,94 @@ class TestOwnerAccountState:
         db.session.commit()
         with _patch("services.storage.get_presigned_url", return_value="http://x/y"):
             assert client.get(url).status_code == 200
+
+
+class TestPublicLibraryPresignBatching:
+    """The share-link page costs one MGET and at most one pipelined write (#666)."""
+
+    @staticmethod
+    def _redis(store):
+        from unittest.mock import MagicMock
+
+        r = MagicMock()
+        r.get.side_effect = lambda k: store.get(k)
+        r.mget.side_effect = lambda keys: [store.get(k) for k in keys]
+        pipe = r.pipeline.return_value
+        pipe.setex.side_effect = lambda k, ttl, v: store.__setitem__(k, v)
+        return r
+
+    @staticmethod
+    def _presigned_calls(mock_method):
+        return [c for c in mock_method.call_args_list if str(c.args[0]).startswith("presigned")]
+
+    def _get(self, client, library, redis):
+        from unittest.mock import MagicMock
+
+        public = MagicMock()
+        public.generate_presigned_url.side_effect = (
+            lambda op, Params, ExpiresIn: f"https://signed/{Params['Key']}"
+            + ("?dl" if "ResponseContentDisposition" in Params else "")
+        )
+        with _patch("services.redis_client.get_redis", return_value=redis), \
+                _patch("services.storage._public_client", public):
+            res = client.get(f"{BASE}/libraries/{library.uuid}")
+        assert res.status_code == 200
+        return res.get_json(), public
+
+    @pytest.fixture
+    def page(self, public_library):
+        public_library.download_enabled = True
+        make_images_in_library(public_library, 3)
+        _add_video(public_library, status=VideoProcessingStatus.ready)
+        db.session.commit()
+        return public_library
+
+    def test_cold_page_plain_and_download_urls_share_one_mget(self, client, page):
+        store = {}
+        redis = self._redis(store)
+
+        body, public = self._get(client, page, redis)
+
+        redis.mget.assert_called_once()
+        (keys,), _ = redis.mget.call_args
+        # per item: preview + thumb + download
+        assert len(keys) == 4 * 3
+        assert sum(k.startswith("presigned_dl:") for k in keys) == 4
+        assert self._presigned_calls(redis.get) == []
+        assert self._presigned_calls(redis.setex) == []
+        pipe = redis.pipeline.return_value
+        pipe.execute.assert_called_once()
+        assert pipe.setex.call_count == 12
+        assert public.generate_presigned_url.call_count == 12
+        for item in body["images"]:
+            assert item["preview_url"].startswith("https://signed/")
+            assert item["thumb_url"].startswith("https://signed/")
+            assert item["download_url"].endswith("?dl")
+
+    def test_warm_page_no_write_no_signing(self, client, page):
+        store = {}
+        cold, _ = self._get(client, page, self._redis(store))
+        redis = self._redis(store)
+
+        warm, public = self._get(client, page, redis)
+
+        assert warm["images"] == cold["images"]
+        redis.mget.assert_called_once()
+        redis.pipeline.return_value.execute.assert_not_called()
+        public.generate_presigned_url.assert_not_called()
+
+    def test_mixed_page_signs_only_misses(self, client, page):
+        store = {}
+        self._get(client, page, self._redis(store))
+        evicted = sorted(k for k in store if k.startswith("presigned"))[:3]
+        for k in evicted:
+            del store[k]
+        redis = self._redis(store)
+
+        _, public = self._get(client, page, redis)
+
+        redis.mget.assert_called_once()
+        assert public.generate_presigned_url.call_count == 3
+        pipe = redis.pipeline.return_value
+        pipe.execute.assert_called_once()
+        assert sorted(c.args[0] for c in pipe.setex.call_args_list) == evicted

@@ -412,3 +412,93 @@ class TestBinaryCache:
         mock_r.pipeline.side_effect = ConnectionError("down")
         with patch.object(mod, "get_redis_bytes", return_value=mock_r):
             mod.cache_set_bytes_capped("k", b"x", "idx", 3)
+
+
+class TestBatchCache:
+    """cache_get_many / cache_set_many: one MGET, one pipeline."""
+
+    def test_get_many_empty_input_skips_redis(self):
+        import services.redis_client as mod
+
+        mock_r = MagicMock()
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.cache_get_many([]) == []
+        mock_r.mget.assert_not_called()
+
+    def test_get_many_no_redis_returns_misses(self):
+        import services.redis_client as mod
+
+        with patch.object(mod, "get_redis", return_value=None):
+            assert mod.cache_get_many(["a", "b"]) == [None, None]
+
+    def test_get_many_all_hits(self):
+        import services.redis_client as mod
+
+        mock_r = MagicMock()
+        mock_r.mget.return_value = [json.dumps("u1").encode(), json.dumps("u2").encode()]
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.cache_get_many(["a", "b"]) == ["u1", "u2"]
+        mock_r.mget.assert_called_once_with(["a", "b"])
+        mock_r.get.assert_not_called()
+
+    def test_get_many_all_misses(self):
+        import services.redis_client as mod
+
+        mock_r = MagicMock()
+        mock_r.mget.return_value = [None, None]
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.cache_get_many(["a", "b"]) == [None, None]
+
+    def test_get_many_mixed(self):
+        import services.redis_client as mod
+
+        mock_r = MagicMock()
+        mock_r.mget.return_value = [None, json.dumps({"x": 1}).encode(), None]
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.cache_get_many(["a", "b", "c"]) == [None, {"x": 1}, None]
+
+    def test_get_many_handles_exception(self):
+        import services.redis_client as mod
+
+        mock_r = MagicMock()
+        mock_r.mget.side_effect = ConnectionError("Redis down")
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.cache_get_many(["a", "b"]) == [None, None]
+
+    def test_set_many_uses_one_pipeline(self):
+        import services.redis_client as mod
+
+        mock_r = MagicMock()
+        pipe = mock_r.pipeline.return_value
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            mod.cache_set_many({"a": "u1", "b": {"x": 1}}, ttl=90)
+        mock_r.pipeline.assert_called_once_with(transaction=False)
+        assert pipe.setex.call_args_list == [
+            (("a", 90, json.dumps("u1")),),
+            (("b", 90, json.dumps({"x": 1})),),
+        ]
+        pipe.execute.assert_called_once_with()
+        mock_r.setex.assert_not_called()
+
+    def test_set_many_empty_is_noop(self):
+        import services.redis_client as mod
+
+        mock_r = MagicMock()
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            mod.cache_set_many({}, ttl=90)
+        mock_r.pipeline.assert_not_called()
+
+    def test_set_many_no_redis_is_noop(self):
+        import services.redis_client as mod
+
+        with patch.object(mod, "get_redis", return_value=None):
+            mod.cache_set_many({"a": "u1"}, ttl=90)
+
+    def test_set_many_handles_exception(self):
+        import services.redis_client as mod
+
+        mock_r = MagicMock()
+        mock_r.pipeline.return_value.execute.side_effect = ConnectionError("down")
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            # Should not raise
+            mod.cache_set_many({"a": "u1"}, ttl=90)

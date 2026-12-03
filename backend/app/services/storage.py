@@ -218,21 +218,78 @@ def list_keys(prefix: str) -> list[str]:
     return keys
 
 
+def _presign_cache_key(key: str) -> str:
+    return f"presigned:{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+
+
+def _presign_dl_cache_key(key: str, filename: str) -> str:
+    raw = f"{key}:{filename}"
+    return f"presigned_dl:{hashlib.sha256(raw.encode()).hexdigest()[:16]}"
+
+
+def _presign_cache_ttl(expires_in: int) -> int:
+    return min(expires_in // 2, 1800)
+
+
+def _sign(key: str, disposition_filename: str | None = None, expires_in: int = 3600) -> str:
+    """Sign a GET URL; with *disposition_filename* the response is an attachment."""
+    params = {"Bucket": S3_BUCKET, "Key": key}
+    if disposition_filename is not None:
+        params["ResponseContentDisposition"] = format_content_disposition(disposition_filename)
+    return _public_client.generate_presigned_url(
+        "get_object",
+        Params=params,
+        ExpiresIn=expires_in,
+    )
+
+
 def get_presigned_url(key: str, expires_in: int = 3600) -> str:
     from services.redis_client import cache_get, cache_set
 
-    cache_key = f"presigned:{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+    cache_key = _presign_cache_key(key)
     cached = cache_get(cache_key)
     if cached is not None:
         return cached
 
-    url = _public_client.generate_presigned_url(
-        "get_object",
-        Params={"Bucket": S3_BUCKET, "Key": key},
-        ExpiresIn=expires_in,
-    )
-    cache_set(cache_key, url, ttl=min(expires_in // 2, 1800))
+    url = _sign(key, expires_in=expires_in)
+    cache_set(cache_key, url, ttl=_presign_cache_ttl(expires_in))
     return url
+
+
+def presign_many(
+    requests: list[tuple[str, str | None]], expires_in: int = 3600
+) -> dict[tuple[str, str | None], str]:
+    """Presign many GET URLs with one cache ``MGET`` and one pipelined write.
+
+    Each request is ``(key, None)`` for a plain URL (as ``get_presigned_url``)
+    or ``(key, filename)`` for a download URL (as ``get_presigned_download_url``).
+    The cache entries are shared with those two functions.  Returns a mapping
+    from each request to its URL.
+    """
+    from services.redis_client import cache_get_many, cache_set_many
+
+    unique = list(dict.fromkeys(requests))
+    if not unique:
+        return {}
+    cache_keys = [
+        _presign_cache_key(key) if filename is None else _presign_dl_cache_key(key, filename)
+        for key, filename in unique
+    ]
+    cached = cache_get_many(cache_keys)
+
+    result: dict[tuple[str, str | None], str] = {}
+    misses: dict[str, str] = {}
+    for request, cache_key, value in zip(unique, cache_keys, cached):
+        if value is not None:
+            result[request] = value
+            continue
+        key, filename = request
+        url = _sign(key, disposition_filename=filename, expires_in=expires_in)
+        result[request] = url
+        misses[cache_key] = url
+    if misses:
+        cache_set_many(misses, ttl=_presign_cache_ttl(expires_in))
+    return result
 
 
 def sanitize_filename(name: str, fallback: str = "file", max_length: int = 255) -> str:
@@ -283,22 +340,13 @@ def get_presigned_download_url(key: str, filename: str, expires_in: int = 3600) 
     saves the file directly instead of opening it in a new tab."""
     from services.redis_client import cache_get, cache_set
 
-    raw = f"{key}:{filename}"
-    cache_key = f"presigned_dl:{hashlib.sha256(raw.encode()).hexdigest()[:16]}"
+    cache_key = _presign_dl_cache_key(key, filename)
     cached = cache_get(cache_key)
     if cached is not None:
         return cached
 
-    url = _public_client.generate_presigned_url(
-        "get_object",
-        Params={
-            "Bucket": S3_BUCKET,
-            "Key": key,
-            "ResponseContentDisposition": format_content_disposition(filename),
-        },
-        ExpiresIn=expires_in,
-    )
-    cache_set(cache_key, url, ttl=min(expires_in // 2, 1800))
+    url = _sign(key, disposition_filename=filename, expires_in=expires_in)
+    cache_set(cache_key, url, ttl=_presign_cache_ttl(expires_in))
     return url
 
 
