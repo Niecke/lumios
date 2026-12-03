@@ -321,9 +321,10 @@ jobs:
 
           # Backend, workers and cleanup CronJobs: read-only root fs and a
           # size-limited emptyDir at /tmp (issue #658). The workers and the
-          # cleanup CronJobs read the reduced lumios-worker Secret. $1 is the render.
+          # cleanup CronJobs read the reduced lumios-worker Secret. $1 is the
+          # render, $2 the number of cleanup CronJobs (staging turns them off).
           assert_hardening() {
-            local f="$RUNNER_TEMP/$1.yaml" ok comp lim max bytes
+            local f="$RUNNER_TEMP/$1.yaml" ok comp lim max bytes pod_ok
             # $1: path to the pod spec in the document.
             pod_ok='(.containers[0].securityContext.readOnlyRootFilesystem == true
               and (.containers[0].volumeMounts | any_c(.name == "tmp" and .mountPath == "/tmp"))
@@ -337,9 +338,9 @@ jobs:
               [ "$(yq -N "select(.kind == \"Deployment\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"$comp\") | .spec.template.spec.containers[0].envFrom[0].secretRef.name" "$f")" = lumios-worker ]
             done
             [ "$(yq -N 'select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/component"] == "backend") | .spec.template.spec.containers[0].envFrom[0].secretRef.name' "$f")" = lumios-backend ]
-            # The three cleanup CronJobs, each checked on its own.
-            [ "$(yq -N 'select(.kind == "CronJob" and .metadata.labels["app.kubernetes.io/component"] == "cleanup") | .metadata.name' "$f" | wc -l)" -eq 3 ]
-            [ "$(yq -N "select(.kind == \"CronJob\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"cleanup\")
+            # The cleanup CronJobs, each checked on its own.
+            [ "$(yq -N 'select(.kind == "CronJob" and .metadata.labels["app.kubernetes.io/component"] == "cleanup") | .metadata.name' "$f" | wc -l)" -eq "$2" ]
+            [ "$2" -eq 0 ] || [ "$(yq -N "select(.kind == \"CronJob\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"cleanup\")
               | (.spec.jobTemplate.spec.template.spec | ($pod_ok and .containers[0].envFrom[0].secretRef.name == \"lumios-worker\"))" "$f" | sort -u)" = true ]
             # The video worker copies the whole upload to /tmp: its limit must
             # exceed MAX_VIDEO_FILE_SIZE, or a large video evicts the pod.
@@ -352,9 +353,10 @@ jobs:
             esac
             [ "$bytes" -gt "$max" ]
           }
-          for env in default staging staging-talos prod-talos; do
-            assert_hardening "$env"
-          done
+          assert_hardening default 3
+          assert_hardening prod-talos 3
+          assert_hardening staging 0
+          assert_hardening staging-talos 0
 
           # The worker Secret holds only what the jobs use: no Google client
           # secret, no backup keys, and placeholders instead of the backend's
