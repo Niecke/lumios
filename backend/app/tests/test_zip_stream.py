@@ -66,6 +66,22 @@ def test_duplicate_filenames_keep_timestamps():
     assert zf.read("same (1).jpg") == b"2"
 
 
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["same.jpg", "same.jpg", "same (1).jpg"],
+        ["same (1).jpg", "same.jpg", "same.jpg"],
+        ["same.jpg", "same (1).jpg", "same.jpg", "same.jpg"],
+    ],
+)
+def test_generated_names_never_collide_with_real_ones(names):
+    entries = [(n, _chunks(str(i).encode())) for i, n in enumerate(names)]
+    zf = _build(entries)
+    members = zf.namelist()
+    assert len(members) == len(set(members)) == len(names)
+    assert sorted(zf.read(m) for m in members) == [str(i).encode() for i in range(len(names))]
+
+
 def test_empty_entries_generate_a_valid_empty_zip():
     body = b"".join(stream_zip([]))
 
@@ -144,25 +160,3 @@ def test_zip_date_time_boundaries():
     assert _zip_date_time(datetime(1979, 12, 31, 23, 59, 59)) == (1980, 1, 1, 0, 0, 0)
     # extra fields of a time.struct_time-like tuple are ignored
     assert _zip_date_time((2020, 2, 3, 4, 5, 6, 1, 34, 0)) == (2020, 2, 3, 4, 5, 6)
-
-
-def test_member_names_are_sanitised_before_dedup():
-    zf = _build(
-        [
-            ("../../a.jpg", _chunks()),
-            ("x\\..\\a.jpg", _chunks()),
-            ("sub/a.jpg", _chunks()),
-            ("..", _chunks()),
-            ("b\x00\x1f.jpg", _chunks()),
-        ]
-    )
-    names = zf.namelist()
-    assert names == ["a.jpg", "a (1).jpg", "a (2).jpg", "file", "b.jpg"]
-    for name in names:
-        assert "/" not in name and "\\" not in name
-        assert not any(ord(c) < 32 or ord(c) == 127 for c in name)
-
-
-def test_same_basename_from_different_folders_is_deduplicated():
-    zf = _build([("a/x.jpg", _chunks()), ("b/x.jpg", _chunks())])
-    assert zf.namelist() == ["x.jpg", "x (1).jpg"]

@@ -48,15 +48,17 @@ keeps running the previous release.
 | `backend` | Deployment + Service `:8080` | Runs `entrypoint.py` with `RUN_MIGRATIONS=false`: waits for the database, starts Gunicorn, never migrates. 2 replicas in production, 1 in staging. |
 | `migrate-install` / `migrate` | `migrate-install`: regular Job, rendered on a first install only; `migrate`: Helm `pre-upgrade` hook Job | The backend image, `entrypoint.py migrate`: runs `flask db upgrade` once per release, waiting up to 2.5 minutes for PostgreSQL first. A failed upgrade is not retried; the Job has `backoffLimit: 0` and a 300 s deadline, and the HelmReleases set `timeout: 10m`. The install Job runs while Helm waits (a `post-install` hook would deadlock: the backend and workers are only ready once the schema exists) and reads the backend Secret; the hook has its own hook Secret. A failed Job fails the release, and `remediateLastFailure` rolls it back. |
 | `postgres-exporter-role` | Helm `post-install,post-upgrade` hook Job, rendered only when `monitoring.exporterUser.secretName` is set (staging and production set `postgres-exporter`) | Creates or updates the read-only PostgreSQL role `postgres_exporter` (member of `pg_monitor`) for the cluster's Postgres exporter (Niecke/infrastructure#227). The password comes from the Secret `postgres-exporter`, key `password`, which Terraform makes in the release namespace; the Job never prints it. Changing the Secret does not start a Helm upgrade (Flux only upgrades when the chart revision or the values change), so after rotating it run `flux reconcile hr <name> --force` to reset the role's password. It is a post hook because the regular Postgres Secret exists by then and the pods get ready through `migrate-install`, so it cannot deadlock the install. If the Secret is missing (or its key is wrong), the Job fails after 120 s and the release is rolled back although the migration has already run: create the Secret in both namespaces before the release that contains this Job is deployed. Production gets the Job with the next release. |
-| `worker-default`, `worker-video` | one Deployment each | The backend image, `entrypoint.py worker --queue <name> --concurrency <n>`: background jobs from the Procrastinate queue in PostgreSQL. `default` (4 jobs at once, small) runs short jobs and the stalled-job recovery; `video` (one job at a time, 512Mi limit, `lumios-video` priority class in production) runs the ffmpeg thumbnail extraction. Probes are HTTP on port 8081, served by a thread in the worker (no exec probe): `/live` (database answered recently, schema irrelevant) for startup and liveness, `/ready` (schema at or past the code's head) for readiness. Values: `workers.<name>` in `charts/lumios/values.yaml`. |
-| `worker-photo` | Deployment, on (`workers.photo.enabled: true`) | The `photo` queue (2 jobs at once): library cover generation. Image thumbnails and previews will follow. |
-| `frontend` | Deployment + Service `:8080` | nginx; proxies `/api/` to the backend Service inside the cluster. |
+| `worker-default`, `worker-video` | one Deployment each | The backend image, `entrypoint.py worker --queue <name> --concurrency <n>`: background jobs from the Procrastinate queue in PostgreSQL. `default` (4 jobs at once, small) runs short jobs and the stalled-job recovery; `video` (one job at a time, 512Mi limit, `lumios-video` priority class in production) runs the ffmpeg thumbnail extraction. Each worker's `/tmp` is an `emptyDir` limited by `workers.<name>.tmpSizeLimit` (video `512Mi`, others `64Mi`); past it the pod is evicted. Probes are HTTP on port 8081, served by a thread in the worker (no exec probe): `/live` (database answered recently, schema irrelevant) for startup and liveness, `/ready` (schema at or past the code's head) for readiness. Values: `workers.<name>` in `charts/lumios/values.yaml`. |
+| `worker-photo` | Deployment, on (`workers.photo.enabled: true`) | The `photo` queue, one job at a time: the thumbnail and watermarked preview of every uploaded photo (`process_photo`; the upload request only stores the original), watermark runs over a library (`apply_library_watermark`, one `process_photo` job per photo) and library cover generation. Memory measured for the worst accepted upload (89.5 MP, file of 10 MB or more, so the downscaled preview path): ~1.1 GiB peak RSS for one job (~175 MiB baseline + ~930 MiB; a 50 MP camera JPEG needs ~520 MiB, a small file of 89.5 MP ~350 MiB), hence `requests.memory: 1152Mi`, `limits.memory: 1536Mi` and `concurrency: 1`; a higher concurrency needs about 930Mi more limit per job. Photos stay `processing` (hidden from customers) while this worker is down. |
+| `worker-export` | Deployment, on (`workers.export.enabled: true`) | The `export` queue, one job at a time: GDPR exports (`gdpr_export`), which stream the account's files into ZIPs in object storage for up to hours. On their own queue so a long export never holds back the photo jobs. Memory is the worker baseline plus one 8 MiB upload part: `requests.memory: 256Mi`, `limits.memory: 384Mi`. A queued export waits while this worker is down. |
+| `frontend` | Deployment + Service `:8080` | nginx; proxies `/api/` to the backend Service inside the cluster (buffering request and response bodies). It passes `X-Forwarded-For` on unchanged (`BACKEND_FORWARDED_FOR=$http_x_forwarded_for`), so Traefik is the only proxy that appends to it on both hosts (`TRUSTED_PROXY_COUNT=1`, while Cloudflare does not proxy, see #492). Move the frontend and backend image tags together: a backend that keys on the right-most entry behind an old frontend image (which appends) would key every SPA user on the Traefik pod IP. |
 | `landingpage` | Deployment + Service `:8080` | nginx; `APP_URL` and `BACKEND_URL` are substituted at start. |
 | `postgres` | StatefulSet + Service `:5432` | One replica, PVC on the environment's StorageClass (`hcloud-volumes` on Talos). |
 | `redis` | Deployment + Service `:6379` | Sessions and rate limits. No persistence. |
 | `purge-deleted-accounts`, `purge-audit-logs`, `purge-notifications` | one CronJob each | The backend image, daily at 02:00 UTC. Replaces the Cloud Run cleanup job. |
 | `apply_agb_acceptance` | periodic task on the `default` worker, no CronJob | Daily at 03:00 UTC (`worker.py`, logic in `services/agb.py`): applies AGB notices whose effective date has passed. Manual run: `flask apply-agb-acceptance`. Keep `worker-default` enabled. |
 | `backup-database`, `backup-photos` | one CronJob each, **off in staging** | The `backup` image (`backup/`): a daily `pg_dump` and a mirror of the object storage, both shipped to GCS and reported to healthchecks.io. See "Backup and disaster recovery". |
+| ServiceAccount `lumios`, `lumios-migrate` | ServiceAccount; `lumios-migrate` is a `pre-upgrade` hook (weight -10, before the hook Job) | Every pod runs as `lumios` (the `pre-upgrade` migrate hook as `lumios-migrate`, which must exist before the hook runs), with `automountServiceAccountToken: false` on the account and the pod: no pod gets a Kubernetes API token. The chart has no Role or RoleBinding. |
 | Ingress | one per host, plus Traefik Middlewares | cert-manager issues one certificate per host. |
 | PodDisruptionBudget, spread | one PDB per Deployment with more than one replica | `highAvailability` in `charts/lumios/values.yaml`: a Deployment with `replicas` > 1 (backend, frontend, landingpage in production; any scaled worker) gets `topologySpreadConstraints` on `kubernetes.io/hostname` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, `matchLabelKeys: [pod-template-hash]`, so a rollout spreads the new ReplicaSet on its own and a small cluster still schedules every pod) and a `policy/v1` PodDisruptionBudget with `maxUnavailable: 1`, so a node drain evicts its replicas one after the other. `unhealthyPodEvictionPolicy: AlwaysAllow` lets a drain evict pods that are not Ready (e.g. all backend pods while Postgres is down), so the PDB never blocks a drain while the app is already down. Single-replica Deployments, Postgres and Redis get neither. |
 
@@ -96,6 +98,30 @@ overrides only what Talos needs: `ingress.className: traefik-public`,
 included, comes from `prod/`, so `release.yml` reaches production. The
 namespace `lumios` and the GitRepository `lumios` belong to
 `lumios-staging-talos`, so `staging-talos/` is bootstrapped first.
+
+### The bucket
+
+Create the bucket, its access key and pick its location before the first
+deploy. The backend never creates a bucket: at startup `entrypoint.py` runs
+`flask check-storage`, a `HeadBucket` on `s3.bucket`, and the container exits
+before Gunicorn starts when the bucket is missing or the endpoint or key cannot
+reach it. Each attempt gives up after 10 seconds (connect and read). A 4xx
+answer (missing bucket, wrong key, wrong region) and a configuration error
+such as missing credentials fail at once; connection errors, timeouts,
+5xx and throttling (including 429) are retried, six attempts five seconds apart, so the
+check ends within about two and a half minutes, inside the startup probe
+(300 s). The log line names the bucket and the endpoint, never the keys. Such a pod never becomes ready, so a
+rollout with a wrong bucket name, endpoint, region or key leaves the old pods
+serving and Flux rolls the release back. `STORAGE_STARTUP_CHECK=false` skips
+the check (local use only). With `DEBUG=true` the check also sets the dev CORS
+rule on the bucket that the browser's presigned video PUT needs, so skipping it
+locally skips that rule too.
+
+Set `s3.region` (rendered as `S3_REGION` for the backend, workers and
+CronJobs) to the bucket's location: requests are signed for that region, and
+Hetzner Object Storage expects `nbg1`, `fsn1` or `hel1`, not the chart default
+`auto`. All environments use `nbg1`, set in `prod/helmrelease.yaml` and
+`staging/helmrelease.yaml`.
 
 ### The credentials Secret
 
@@ -150,6 +176,12 @@ kubectl -n lumios create secret generic lumios-values \
 shred -u /tmp/values.yaml
 ```
 
+The chart splits these values into two Secrets: `lumios-backend` for the
+backend and the install migration Job, and the reduced `lumios-worker` for the
+workers and the cleanup CronJobs. The latter carries no Google client secret
+and no backup keys, and placeholder `SECRET_KEY`/`JWT_SECRET` values instead of
+the real ones (see `charts/lumios/templates/worker-secret.yaml`).
+
 Put every value in a password manager before deleting the file.
 `postgres.password` cannot be rotated by re-running this: Postgres sets it when
 it first initialises the volume, and changing it afterwards leaves the backend
@@ -196,7 +228,8 @@ runs at a negative priority so the kubelet evicts it before production, and is
 sized small. It runs the same images as production; the frontend's Google
 client id, landing-page links and app URL are set per environment at runtime
 (`/config.js`, written from the container's environment). It uses the bucket
-`lumios-staging`, with a key that cannot reach the production bucket.
+`lumios-staging` (location `nbg1`), with a key that cannot reach the
+production bucket.
 
 ## Staging (Talos, private)
 
@@ -266,6 +299,17 @@ so without them the production HelmRelease fails and the app release with it.
 `deploy/flux/prod/helmrelease.yaml` has no `backup.image.tag` until then;
 `release.yml` adds it with the other tags.
 
+**Before the release that first ships `worker-export`:** GDPR exports move from
+the `photo` queue to the new `export` queue, but Procrastinate keeps the queue
+name in the job row, so an export queued (or waiting for a retry) before the
+rollout would still run on `worker-photo` and hold back photo processing for
+its whole length. Check that none waits, or move them, in the database:
+
+```sql
+UPDATE procrastinate_jobs SET queue_name = 'export'
+ WHERE task_name = 'gdpr_export' AND status = 'todo';
+```
+
 ### Rolling back
 
 ```bash
@@ -298,7 +342,7 @@ flux -n lumios events --for HelmRelease/lumios                # why an upgrade f
 helm -n lumios history lumios                                 # rollback targets
 kubectl -n lumios logs deploy/lumios-backend                  # JSON lines
 kubectl -n lumios logs job/lumios-migrate                     # the last release's migration run
-kubectl -n lumios logs deploy/lumios-worker-video             # a pipeline's worker (worker-default, worker-photo)
+kubectl -n lumios logs deploy/lumios-worker-video             # a pipeline's worker (worker-default, worker-photo, worker-export)
 kubectl -n lumios exec deploy/lumios-worker-default -- /usr/bin/python3 -m procrastinate --app=worker.worker_app shell   # list/retry/cancel jobs
 ```
 
@@ -711,7 +755,7 @@ HelmRelease name (`lumios`).
 
    ```bash
    kubectl -n <ns> scale deploy/lumios-backend deploy/lumios-worker-default \
-     deploy/lumios-worker-video deploy/lumios-worker-photo --replicas=0
+     deploy/lumios-worker-video deploy/lumios-worker-photo deploy/lumios-worker-export --replicas=0
    ```
 
 3. Uninstall the release and delete the database volume. Resuming an existing

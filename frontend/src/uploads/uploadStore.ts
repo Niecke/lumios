@@ -77,6 +77,11 @@ export interface UploadDeps {
   pollVideoStatus(libraryId: number, uuid: string): Promise<unknown>;
   /** Full list item of a finished video (best effort). */
   fetchVideo(libraryId: number, uuid: string): Promise<Image>;
+  /**
+   * Waits a short grace period for the worker to build an uploaded photo's preview and
+   * returns its newest state. Runs beside the queue, so the next file does not wait.
+   */
+  awaitPhotoPreview?(libraryId: number, image: Image): Promise<Image>;
   /** Called once per finished file; `item` is undefined when it could not be obtained. */
   onFileDone(libraryId: number, item?: Image): void;
   onDrained?(): void;
@@ -144,11 +149,38 @@ export function createUploadStore(deps: UploadDeps): UploadStore {
       return;
     }
     if (gen !== generation) return;
+    const photo = created;
+    if (!isVideo && photo?.processing_status === "processing" && deps.awaitPhotoPreview) {
+      // The item stays in the widget while the preview is built, so the grid shows the
+      // thumbnail at once instead of a processing tile that is replaced a moment later.
+      patch(item.id, { status: "processing" }, gen);
+      void deps
+        .awaitPhotoPreview(item.libraryId, photo)
+        .catch(() => photo)
+        .then((latest) => finishItem(item, latest, gen));
+      return;
+    }
+    finishItem(item, created, gen);
+  }
+
+  function finishItem(item: QueuedUpload, created: Image | undefined, gen: number) {
+    if (gen !== generation) return;
     patch(item.id, { status: "done" }, gen);
     try {
       deps.onFileDone(item.libraryId, created);
     } catch (err) {
       console.error("onFileDone failed", err);
+    }
+    if (!draining) scheduleHide();
+  }
+
+  function scheduleHide() {
+    if (summarize(items).state === "done") {
+      cancelHide();
+      hideTimer = setTimeout(() => {
+        hideTimer = undefined;
+        clearFinished();
+      }, AUTO_HIDE_MS);
     }
   }
 
@@ -167,13 +199,7 @@ export function createUploadStore(deps: UploadDeps): UploadStore {
       if (gen === generation) draining = false;
     }
     deps.onDrained?.();
-    if (summarize(items).state === "done") {
-      cancelHide();
-      hideTimer = setTimeout(() => {
-        hideTimer = undefined;
-        clearFinished();
-      }, AUTO_HIDE_MS);
-    }
+    scheduleHide();
   }
 
   function clearFinished() {

@@ -59,6 +59,11 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+    # Prometheus /metrics (Gunicorn master, summed over all workers). No Ingress
+    # routes this port; it is for a ServiceMonitor only.
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -83,6 +88,7 @@ spec:
         # rotated key would leave the running pods on the old one.
         checksum/credentials: {{ printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" $pw $secretKey $jwt .Values.s3.accessKey .Values.s3.secretKey .Values.backend.mail.brevoApiKey .Values.backend.google.clientSecret .Values.backup.readOnly.database.accessKey .Values.backup.readOnly.database.secretKey .Values.backup.readOnly.photos.accessKey .Values.backup.readOnly.photos.secretKey | sha256sum }}
     spec:
+      {{- include "lumios.podServiceAccount" (include "lumios.fullname" .) | nindent 6 }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -100,6 +106,11 @@ spec:
         - name: backend
           securityContext:
             allowPrivilegeEscalation: false
+            # Code and venv belong to root (backend/Dockerfile) and cannot be
+            # changed at runtime anyway; /tmp below is the only writable path
+            # besides the runtime's /dev/shm, where Gunicorn keeps its
+            # heartbeat files and control socket (entrypoint.py).
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           image: {{ include "lumios.image" (list "backend" .Values.backend.image) | quote }}
@@ -107,6 +118,8 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
           envFrom:
             - secretRef:
                 name: {{ include "lumios.fullname" . }}-backend
@@ -159,3 +172,12 @@ spec:
             failureThreshold: 3
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}
+          volumeMounts:
+            # Werkzeug spools uploads larger than 500 KB here, and the session
+            # fallback without Redis writes its files here.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ required "backend.tmpSizeLimit is required" .Values.backend.tmpSizeLimit | quote }}

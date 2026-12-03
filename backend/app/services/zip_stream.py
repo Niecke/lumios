@@ -17,8 +17,6 @@ import zipfile
 from datetime import datetime
 from typing import Callable, Iterable, Iterator, Union
 
-from services.storage import sanitize_filename
-
 DateTime = Union[datetime, tuple, None]
 
 # ZIP stores DOS timestamps, which cannot represent anything before 1980.
@@ -53,13 +51,24 @@ class _ChunkBuffer:
 
 
 def _unique_name(filename: str, used: dict[str, int]) -> str:
-    """Disambiguate duplicate filenames by appending a counter before the extension."""
+    """Disambiguate duplicate filenames by appending a counter before the extension.
+
+    ``used`` maps every name handed out so far to the next counter to try, so
+    a generated ``a (1).jpg`` is reserved too and a later file of that name
+    (or a third ``a.jpg``) gets another counter instead of a duplicate entry.
+    """
     if filename not in used:
         used[filename] = 1
         return filename
-    used[filename] += 1
     base, ext = os.path.splitext(filename)
-    return f"{base} ({used[filename] - 1}){ext}"
+    n = used[filename]
+    candidate = f"{base} ({n}){ext}"
+    while candidate in used:
+        n += 1
+        candidate = f"{base} ({n}){ext}"
+    used[filename] = n + 1
+    used[candidate] = 1
+    return candidate
 
 
 def _zip_date_time(value: DateTime) -> tuple:
@@ -87,6 +96,7 @@ def stream_zip(
         tuple[str, Callable[[], Iterable[bytes]]]
         | tuple[str, Callable[[], Iterable[bytes]], DateTime]
     ],
+    used: dict[str, int] | None = None,
 ) -> Iterator[bytes]:
     """Yield the bytes of a ZIP archive built from ``entries``.
 
@@ -94,11 +104,12 @@ def stream_zip(
     called once and is expected to return an iterator that yields the file's
     raw bytes. An optional third element sets the member's modification time
     (``datetime`` or 6-tuple); if omitted or ``None`` the current time is used.
-    Filenames are reduced to a plain name (no path components, no control
-    characters, see ``sanitize_filename``) and deduplicated within the archive.
+    Filenames are deduplicated within the archive; pass the same ``used`` dict
+    to several calls to deduplicate across archives that belong together.
     """
     buf = _ChunkBuffer()
-    used: dict[str, int] = {}
+    if used is None:
+        used = {}
     with zipfile.ZipFile(
         buf, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True
     ) as zf:
@@ -106,8 +117,7 @@ def stream_zip(
             filename, get_chunks = entry_spec[0], entry_spec[1]
             date_time = entry_spec[2] if len(entry_spec) > 2 else None
             info = zipfile.ZipInfo(
-                _unique_name(sanitize_filename(filename), used),
-                date_time=_zip_date_time(date_time),
+                _unique_name(filename, used), date_time=_zip_date_time(date_time)
             )
             with zf.open(info, mode="w", force_zip64=True) as entry:
                 for chunk in get_chunks():

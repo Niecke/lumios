@@ -1,13 +1,22 @@
 from flask import Blueprint, request, jsonify, g, current_app
 from security import require_api_auth, require_api_role
-from models import db, User, Library, Image, Video, VideoProcessingStatus, AuditLogType
+from models import (
+    db,
+    User,
+    Library,
+    Image,
+    ImageProcessingStatus,
+    Video,
+    VideoProcessingStatus,
+    AuditLogType,
+)
 from services.audit import write_audit_log
 from sqlalchemy import select, func, literal, union_all
 from datetime import datetime, timezone
 from services import storage
 from services.covers import enqueue_library_cover
 from services.quota import check_upload_allowed
-from services.redis_client import cache_delete, cache_delete_pattern
+from services.redis_client import cache_delete, invalidate_public_library_cache
 from services.images import (
     invalidate_watermark_previews,
     validate_upload,
@@ -30,6 +39,19 @@ def _get_library(library_id: int, user_id: int) -> Library | None:
 
 PAGE_SIZE_DEFAULT = 20
 PAGE_SIZE_MAX = 50
+
+
+def _photo_dict(image: Image, user_id: int) -> dict:
+    """Photo as the photographer sees it: preview and thumbnail only once they exist."""
+    preview_url = thumb_url = None
+    if image.processing_status == ImageProcessingStatus.ready:
+        preview_url = storage.get_presigned_url(image.storage_path("previews", user_id=user_id))
+        thumb_url = storage.get_presigned_url(image.storage_path("thumbs", user_id=user_id))
+    return image.to_dict(
+        original_url=storage.get_presigned_url(image.storage_path("originals", user_id=user_id)),
+        preview_url=preview_url,
+        thumb_url=thumb_url,
+    )
 
 
 def _media_count(library_id: int) -> int:
@@ -114,13 +136,7 @@ def list_images(library_id: int):
     media_dicts = []
     for media_type, obj in items:
         if media_type == "photo":
-            media_dicts.append(
-                obj.to_dict(
-                    original_url=storage.get_presigned_url(obj.storage_path("originals", user_id=user_id)),
-                    preview_url=storage.get_presigned_url(obj.storage_path("previews", user_id=user_id)),
-                    thumb_url=storage.get_presigned_url(obj.storage_path("thumbs", user_id=user_id)),
-                )
-            )
+            media_dicts.append(_photo_dict(obj, user_id))
         else:
             orig_url = thumb_url = None
             if obj.processing_status == VideoProcessingStatus.ready:
@@ -187,19 +203,29 @@ def upload_image(library_id: int):
         current_app.logger.exception("Object storage upload failed for library=%s", library_id)
         return jsonify({"error": "Storage error. Please try again."}), 502
 
-    original_url = storage.get_presigned_url(image.storage_path("originals", user_id=user_id))
-    preview_url = storage.get_presigned_url(image.storage_path("previews", user_id=user_id))
-    thumb_url = storage.get_presigned_url(image.storage_path("thumbs", user_id=user_id))
-    return (
-        jsonify(
-            image.to_dict(
-                original_url=original_url,
-                preview_url=preview_url,
-                thumb_url=thumb_url,
-            )
-        ),
-        201,
-    )
+    return jsonify(_photo_dict(image, user_id)), 201
+
+
+@images_api.route("/<int:library_id>/images/<int:image_id>", methods=["GET"])
+@require_api_auth
+@require_api_role("photographer")
+def get_image(library_id: int, image_id: int):
+    """One photo with its processing status (the upload widget waits for its preview)."""
+    user_id = int(g.token_payload["sub"])
+    library = _get_library(library_id, user_id)
+    if library is None:
+        return jsonify({"error": "Library not found"}), 404
+
+    image = db.session.execute(
+        select(Image).where(
+            Image.id == image_id,
+            Image.library_id == library_id,
+            Image.deleted_at.is_(None),
+        )
+    ).scalar_one_or_none()
+    if image is None:
+        return jsonify({"error": "Image not found"}), 404
+    return jsonify(_photo_dict(image, user_id))
 
 
 @images_api.route("/<int:library_id>/images/<int:image_id>", methods=["DELETE"])
@@ -229,7 +255,7 @@ def delete_image(library_id: int, image_id: int):
         related_object_id=image.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     invalidate_watermark_previews(library.id)
     cache_delete(f"user:storage:{user_id}")
     enqueue_library_cover(library.id)

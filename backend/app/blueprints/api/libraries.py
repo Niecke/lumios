@@ -1,25 +1,32 @@
 from flask import Blueprint, request, jsonify, g, current_app, Response
 from security import require_api_auth, require_api_role
-from models import db, User, Library, Image, AuditLogType
+from models import db, User, Library, Image, ImageProcessingStatus, AuditLogType
 from services.audit import write_audit_log
 from sqlalchemy import select, func
 from datetime import datetime, timezone
 import hashlib
 import io
 import secrets
-from PIL import Image as PilImage, ImageOps
+import threading
+from PIL import Image as PilImage
 from services import storage
-from services.covers import cover_url, enqueue_library_cover
+from services.covers import cover_url
 from config import (
     WATERMARK_PREVIEW_CACHE_MAX_BYTES,
     WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
 )
-from services.redis_client import cache_delete_pattern, cache_get_bytes, cache_set_bytes_capped
+from services.redis_client import cache_get_bytes, cache_set_bytes_capped, invalidate_public_library_cache
 from services.images import (
     _build_placeholder_image,
     _create_watermarked_preview,
     _load_library_logo,
+    abort_watermark_run,
+    enqueue_apply_library_watermark,
+    ImageTooLargeError,
     invalidate_watermark_previews,
+    open_checked,
+    pixel_limit_message,
+    start_library_watermark_run,
     WATERMARK_LOGO_MAX_BYTES,
     WATERMARK_LOGO_MAGIC,
 )
@@ -220,7 +227,7 @@ def update_library(library_id: int):
         related_object_id=library.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     return jsonify(library.to_dict())
 
 
@@ -265,8 +272,11 @@ def upload_watermark(library_id: int):
         return jsonify({"error": "File content does not match its declared type"}), 415
 
     try:
-        logo = PilImage.open(io.BytesIO(file_data))
+        # Rejects a logo above the pixel limit from its header, before any decode
+        logo = open_checked(file_data)
         logo.verify()
+    except ImageTooLargeError:
+        return jsonify({"error": pixel_limit_message("Watermark")}), 413
     except Exception:
         return jsonify({"error": "File is not a valid PNG image"}), 415
 
@@ -274,7 +284,6 @@ def upload_watermark(library_id: int):
     gcs_key = f"watermarks/{user_id}/{library_id}/watermark-{secrets.token_hex(4)}.png"
     old_key = library.watermark_gcs_key
     try:
-        storage.ensure_bucket()
         storage.upload_fileobj(io.BytesIO(file_data), gcs_key, "image/png")
     except Exception:
         current_app.logger.exception("Object storage upload failed for watermark key=%s", gcs_key)
@@ -327,6 +336,8 @@ def delete_watermark(library_id: int):
 
 WATERMARK_PREVIEW_CACHE_TTL = 3600
 WATERMARK_PREVIEW_CACHE_CONTROL = "private, max-age=60"
+# One uncached watermark preview render per process (see watermark_preview).
+_PREVIEW_RENDER_SLOT = threading.BoundedSemaphore(1)
 
 
 def _preview_response(preview_bytes: bytes) -> Response:
@@ -371,7 +382,11 @@ def watermark_preview(library_id: int):
     sample_image = (
         db.session.execute(
             select(Image)
-            .where(Image.library_id == library_id, Image.deleted_at.is_(None))
+            .where(
+                Image.library_id == library_id,
+                Image.deleted_at.is_(None),
+                Image.processing_status == ImageProcessingStatus.ready,
+            )
             .order_by(Image.created_at.desc())
         )
         .scalars()
@@ -385,48 +400,54 @@ def watermark_preview(library_id: int):
     if preview_bytes is not None:
         return _preview_response(preview_bytes)
 
-    if sample_image is not None:
-        try:
-            original_data = storage.get_object_bytes(sample_image.storage_path("originals", user_id=user_id))
-        except Exception:
-            current_app.logger.exception(
-                "Failed to fetch sample image for watermark preview, library=%s", library_id
-            )
-            return jsonify({"error": "Could not load sample photo"}), 502
+    # Decoding a full original takes several hundred MiB (64 MP limit). Gunicorn runs several
+    # threads per process, so render one uncached preview at a time per process
+    # to keep parallel slider requests from pushing the pod past its memory limit.
+    with _PREVIEW_RENDER_SLOT:
+        # A request that waited for the slot may find the same preview rendered meanwhile.
+        preview_bytes = cache_get_bytes(cache_key)
+        if preview_bytes is not None:
+            return _preview_response(preview_bytes)
 
-        try:
-            pil_img = PilImage.open(io.BytesIO(original_data))
-        except Exception:
-            return jsonify({"error": "Could not open sample photo"}), 502
+        if sample_image is not None:
+            try:
+                original_data = storage.get_object_bytes(sample_image.storage_path("originals", user_id=user_id))
+            except Exception:
+                current_app.logger.exception(
+                    "Failed to fetch sample image for watermark preview, library=%s", library_id
+                )
+                return jsonify({"error": "Could not load sample photo"}), 502
 
-        original_file_size = len(original_data)
-    else:
-        pil_img = _build_placeholder_image()
-        original_file_size = 0
+            try:
+                pil_img = PilImage.open(io.BytesIO(original_data))
+            except Exception:
+                return jsonify({"error": "Could not open sample photo"}), 502
+        else:
+            pil_img = _build_placeholder_image()
 
-    logo = _load_library_logo(library)
-    if logo is None:
-        return jsonify({"error": "Could not load watermark logo"}), 502
+        logo = _load_library_logo(library)
+        if logo is None:
+            return jsonify({"error": "Could not load watermark logo"}), 502
 
-    preview_buf = _create_watermarked_preview(
-        pil_img,
-        original_file_size=original_file_size,
-        logo=logo,
-        logo_scale=scale,
-        logo_position=position,
-    )
-    logo.close()
-    pil_img.close()
-
-    preview_bytes = preview_buf.getvalue()
-    if len(preview_bytes) <= WATERMARK_PREVIEW_CACHE_MAX_BYTES:
-        cache_set_bytes_capped(
-            cache_key,
-            preview_bytes,
-            index_key=f"watermark_preview:{library_id}:index",
-            max_entries=WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
-            ttl=WATERMARK_PREVIEW_CACHE_TTL,
+        preview_buf = _create_watermarked_preview(
+            pil_img,
+            logo=logo,
+            logo_scale=scale,
+            logo_position=position,
         )
+        logo.close()
+        pil_img.close()
+
+        preview_bytes = preview_buf.getvalue()
+        # Cache before releasing the slot so the next waiting request finds it.
+        if len(preview_bytes) <= WATERMARK_PREVIEW_CACHE_MAX_BYTES:
+            cache_set_bytes_capped(
+                cache_key,
+                preview_bytes,
+                index_key=f"watermark_preview:{library_id}:index",
+                max_entries=WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
+                ttl=WATERMARK_PREVIEW_CACHE_TTL,
+            )
     return _preview_response(preview_bytes)
 
 
@@ -434,9 +455,10 @@ def watermark_preview(library_id: int):
 @require_api_auth
 @require_api_role("photographer")
 def apply_watermark(library_id: int):
-    # TODO: This endpoint processes all images synchronously in a single request.
-    # It should be refactored to use an async task queue (e.g. Celery) to avoid
-    # blocking the request for large libraries.
+    """Start a background run that rewrites the previews of every photo.
+
+    Returns 202 with the run's progress; 409 while another run is active.
+    """
     user_id = int(g.token_payload["sub"])
     library = db.session.execute(
         select(Library).where(
@@ -448,54 +470,25 @@ def apply_watermark(library_id: int):
     if library is None:
         return jsonify({"error": "Library not found"}), 404
 
-    images = (
-        db.session.execute(
-            select(Image).where(
-                Image.library_id == library_id, Image.deleted_at.is_(None)
-            )
+    state = start_library_watermark_run(library)
+    if state is None:
+        return (
+            jsonify(
+                {
+                    "error": "A watermark run is already in progress",
+                    "watermark_run": library.watermark_run_state(),
+                }
+            ),
+            409,
         )
-        .scalars()
-        .all()
-    )
 
-    logo = _load_library_logo(library)
+    run_id = library.watermark_run_id
+    if not enqueue_apply_library_watermark(library.id, run_id):
+        abort_watermark_run(library.id, run_id)
+        return jsonify({"error": "Could not start the watermark run. Please try again."}), 503
 
-    updated = 0
-    failed = 0
-    for image in images:
-        try:
-            original_data = storage.get_object_bytes(
-                image.storage_path("originals", user_id=user_id)
-            )
-            pil_img = PilImage.open(io.BytesIO(original_data))
-            pil_img = ImageOps.exif_transpose(pil_img)
-            preview_buf = _create_watermarked_preview(
-                pil_img,
-                len(original_data),
-                logo=logo,
-                logo_scale=library.watermark_scale or 0.2,
-                logo_position=library.watermark_position or "bottom_right",
-            )
-            pil_img.close()
-            storage.upload_fileobj(
-                preview_buf, image.storage_path("previews", user_id=user_id), "image/jpeg"
-            )
-            updated += 1
-        except Exception:
-            current_app.logger.warning(
-                "Failed to apply watermark to image id=%s library=%s",
-                image.id,
-                library_id,
-            )
-            failed += 1
-
-    if logo is not None:
-        logo.close()
-
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
-    if updated > 0:
-        enqueue_library_cover(library.id)
-    return jsonify({"updated": updated, "failed": failed, "total": len(images)}), 200
+    invalidate_watermark_previews(library.id)
+    return jsonify({"watermark_run": state}), 202
 
 
 @libraries_api.route("/<int:library_id>", methods=["DELETE"])
@@ -521,5 +514,5 @@ def delete_library(library_id: int):
         related_object_id=library.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     return "", 204

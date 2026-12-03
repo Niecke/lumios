@@ -9,7 +9,7 @@ import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 from PIL import Image as PilImage
 
-from models import Image, Library, User, db
+from models import Image, ImageProcessingStatus, Library, User, db
 from services.covers import (
     COVER_HEIGHT,
     COVER_WIDTH,
@@ -74,7 +74,7 @@ def _add_images(library, count, deleted=()):
 def st():
     """Patched storage: previews are solid JPEGs, colour taken from the key's file name."""
     with patch("services.covers.storage") as storage, patch(
-        "services.covers.cache_delete_pattern"
+        "services.covers.invalidate_public_library_cache"
     ) as cache:
         reads = []
 
@@ -149,6 +149,19 @@ class TestLayout:
 class TestSources:
     def test_soft_deleted_images_are_not_read(self, st, library):
         _add_images(library, 5, deleted={4})
+
+        generate_library_cover(library.id)
+
+        assert not any("img4.jpg" in k for k in st.reads)
+        assert len(st.reads) == 4
+
+    @pytest.mark.parametrize(
+        "status", [ImageProcessingStatus.processing, ImageProcessingStatus.failed]
+    )
+    def test_photos_without_preview_are_not_read(self, st, library, status):
+        images = _add_images(library, 5)
+        images[4].processing_status = status
+        db.session.commit()
 
         generate_library_cover(library.id)
 

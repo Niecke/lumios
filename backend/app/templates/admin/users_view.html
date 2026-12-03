@@ -24,7 +24,7 @@
             </thead>
             <tbody>
                 {% for user in users_paginated.items %}
-                <tr>
+                <tr{% if user.deleted_at %} class="text-muted"{% endif %}>
                     <td>{{ user.id }}</td>
                     <td>{{ user.email }}</td>
                     <td>
@@ -40,7 +40,11 @@
                         {% endif %}
                     </td>
                     <td>
-                        {% if user.activation_pending %}
+                        {% if user.deleted_at %}
+                            <span class="badge badge-error">Deleted</span><br>
+                            <span class="text-muted nowrap">deleted {{ user.deleted_at.strftime('%Y-%m-%d') }}</span><br>
+                            <span class="text-muted nowrap">purged after {{ purge_dates[user.id].strftime('%Y-%m-%d') }}</span>
+                        {% elif user.activation_pending %}
                             <span class="badge badge-warning">Pending</span>
                         {% else %}
                             <span class="badge {{ 'badge-success' if user.active else 'badge-error' }}">
@@ -63,6 +67,7 @@
                     <td>{{ stats.get('photos', 0) }}</td>
                     <td>{{ stats.get('total_size', 0) | filesizeformat }}</td>
                     <td class="actions">
+                            {% if not user.deleted_at %}
                             <a href="{{ url_for('admin.user_edit', id=user.id) }}" class="btn btn-secondary btn-sm">Edit</a>
                             {% if user.account_type == 'local' %}
                             <a href="{{ url_for('admin.set_password', id=user.id) }}" class="btn btn-secondary btn-sm">Set Password</a>
@@ -81,6 +86,7 @@
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <button type="submit" class="btn btn-danger btn-sm">Delete</button>
                             </form>
+                            {% endif %}
                             <form method="POST" action="{{ url_for('admin.user_gdpr_export', user_id=user.id) }}">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <button type="submit" class="btn btn-secondary btn-sm">Export GDPR</button>

@@ -2,15 +2,65 @@
 Shared authentication logic used by both the SSR admin blueprint and the JSON API.
 """
 
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from flask import session, current_app
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from models import db, User
 from services.login_protection import (
     clear_login_failures,
     is_login_blocked,
     record_login_failure,
 )
+from services.metrics import record_login
+
+# How long an activation link stays valid; a pending account whose token is
+# older no longer holds a registration slot and is removed by the nightly purge.
+ACTIVATION_TOKEN_LIFETIME = timedelta(hours=72)
+
+
+def _activation_cutoff(now: datetime | None = None) -> datetime:
+    """Naive UTC instant before which an activation token has expired.
+
+    ``activation_token_created_at`` is a naive column holding UTC.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
+    return now - ACTIVATION_TOKEN_LIFETIME
+
+
+def occupies_registration_slot(now: datetime | None = None):
+    """SQL condition: the user holds one of the ``MAX_USERS`` slots.
+
+    Active users and activation-pending users whose token is still valid count.
+    A pending row without a token timestamp (legacy, never expires in
+    ``/activate``) counts as well. Combine with ``User.deleted_at.is_(None)``.
+    """
+    cutoff = _activation_cutoff(now)
+    return or_(
+        User.active.is_(True),
+        and_(
+            User.activation_pending.is_(True),
+            or_(
+                User.activation_token_created_at.is_(None),
+                User.activation_token_created_at > cutoff,
+            ),
+        ),
+    )
+
+
+def expired_pending_users_filter(now: datetime | None = None) -> tuple:
+    """SQL conditions for pending, never activated users whose token has expired."""
+    cutoff = _activation_cutoff(now)
+    return (
+        User.activation_pending.is_(True),
+        User.active.is_(False),
+        User.is_system.is_(False),
+        User.deleted_at.is_(None),
+        User.activation_token_created_at.isnot(None),
+        User.activation_token_created_at <= cutoff,
+    )
 
 
 class AuthError(Exception):
@@ -29,6 +79,16 @@ def login_password(email: str, password: str, ip: str | None = None) -> User:
     Raises a 429 ``AuthError`` before any DB lookup or password hashing when the
     client IP is blocked after too many failed attempts.
     """
+    try:
+        user = _login_password(email, password, ip)
+    except AuthError as e:
+        record_login("locked" if e.status == 429 else "failure")
+        raise
+    record_login("success")
+    return user
+
+
+def _login_password(email: str, password: str, ip: str | None) -> User:
     blocked, remaining = is_login_blocked(ip)
     if blocked:
         minutes = max(1, (remaining + 59) // 60)
@@ -65,6 +125,16 @@ def login_password(email: str, password: str, ip: str | None = None) -> User:
 
 def login_google(userinfo: dict) -> User:
     """Verify Google userinfo and return the User. Caller decides what to do with the session."""
+    try:
+        user = _login_google(userinfo)
+    except AuthError:
+        record_login("failure")
+        raise
+    record_login("success")
+    return user
+
+
+def _login_google(userinfo: dict) -> User:
     email = userinfo.get("email")
     google_sub = userinfo.get("sub")
 
@@ -107,6 +177,19 @@ def set_session(user: User) -> None:
     session.clear()
     session["user_id"] = user.id
     session["email"] = user.email
+    # Login time: the session ends ADMIN_SESSION_LIFETIME_SECONDS after it and
+    # when the password changes later (checked in main.load_current_user)
+    session["auth_at"] = int(time.time())
+
+
+def restamp_session() -> None:
+    """Keep the current session valid after the password change its own user
+    just made, while every other session (including copies of this cookie)
+    is revoked: the session gets a new id (the old one is deleted from the
+    store) and ``pw_auth_at`` is set to now. ``auth_at`` keeps the login time,
+    so the absolute lifetime still counts from login."""
+    current_app.session_interface.regenerate(session)
+    session["pw_auth_at"] = int(time.time())
 
 
 def logout() -> None:

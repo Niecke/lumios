@@ -48,10 +48,12 @@ tag happens to point at. Call with (list "backend" .Values.backend.image).
 {{- end -}}
 
 {{/*
-Environment shared by the backend Deployment and the cleanup CronJobs, which run
-the same image against the same database. Credentials come from the backend
-Secret via envFrom (including REDIS_URL, which embeds the Redis password), so
-they are not repeated here.
+Environment shared by the backend Deployment, the workers, the cleanup CronJobs
+and the migration Jobs, which run the same image against the same database.
+Credentials come via envFrom (including REDIS_URL, which embeds the Redis
+password), so they are not repeated here: the backend and the install Job read
+the backend Secret, the workers and cleanup CronJobs the reduced worker Secret
+(worker-secret.yaml).
 */}}
 {{- define "lumios.backendEnv" -}}
 - name: APP_VERSION
@@ -82,6 +84,8 @@ they are not repeated here.
   value: {{ default .Values.s3.endpointUrl .Values.s3.publicEndpointUrl | quote }}
 - name: S3_BUCKET
   value: {{ .Values.s3.bucket | quote }}
+- name: S3_REGION
+  value: {{ .Values.s3.region | default "auto" | quote }}
 {{- if .Values.backup.enabled }}
 - name: BACKUP_GCS_ENDPOINT
   value: {{ .Values.backup.gcs.endpoint | quote }}
@@ -94,6 +98,8 @@ they are not repeated here.
   value: {{ .Values.backup.photos.gcs.bucket | quote }}
 {{- end }}
 {{- end }}
+- name: METRICS_PORT
+  value: {{ .Values.metrics.port | quote }}
 - name: MAIL_SENDER_EMAIL
   value: {{ .Values.backend.mail.senderEmail | quote }}
 - name: MAIL_SENDER_NAME
@@ -122,8 +128,12 @@ they are not repeated here.
   value: {{ .Values.backend.jobRetentionDays | quote }}
 - name: NOTIFICATION_RETENTION_DAYS
   value: {{ .Values.backend.notificationRetentionDays | quote }}
+- name: GDPR_EXPORT_ARCHIVE_MAX_GIB
+  value: {{ .Values.backend.gdprExportArchiveMaxGib | quote }}
 - name: GUNICORN_WORKERS
   value: {{ .Values.backend.gunicornWorkers | quote }}
+- name: GUNICORN_THREADS
+  value: {{ .Values.backend.gunicornThreads | quote }}
 - name: VIDEO_UPLOADS_ENABLED
   value: {{ .Values.backend.videoUploadsEnabled | quote }}
 - name: MAX_VIDEO_FILE_SIZE
@@ -131,14 +141,27 @@ they are not repeated here.
 {{- end -}}
 
 {{/*
+Pod spec fields for the ServiceAccount, argument: the account name. No pod of
+the chart calls the Kubernetes API, so none gets a token. The pod field is set
+as well as the account's: it wins over the account, so a later change to an
+account cannot bring the token back.
+*/}}
+{{- define "lumios.podServiceAccount" -}}
+serviceAccountName: {{ . }}
+automountServiceAccountToken: false
+{{- end -}}
+
+{{/*
 Spec of the migration Jobs (install Job and upgrade hook Job), shared so they
 cannot drift apart. Arguments: dict "root" <root context> "secret" <name of the
-credentials Secret> "component" <component label>.
+credentials Secret> "component" <component label> "serviceAccount" <name of
+the pod's ServiceAccount>.
 */}}
 {{- define "lumios.migrateJobSpec" -}}
 {{- $root := .root -}}
 {{- $secret := .secret -}}
 {{- $component := .component -}}
+{{- $serviceAccount := .serviceAccount -}}
 # Worst case: the entrypoint waits up to 30 x 5 s = 150 s for PostgreSQL,
 # then runs `flask db upgrade` once. A failed upgrade is not retried, so
 # backoffLimit is 0, and a hung one (lock wait) is killed after 300 s. The
@@ -153,6 +176,7 @@ template:
       app.kubernetes.io/component: {{ $component }}
   spec:
     restartPolicy: Never
+    {{- include "lumios.podServiceAccount" $serviceAccount | nindent 4 }}
     {{- with $root.Values.priorityClassName }}
     priorityClassName: {{ . | quote }}
     {{- end }}

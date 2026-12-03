@@ -2,15 +2,14 @@
 Tests for the admin blueprint: users, user_create, user_delete, user_edit.
 """
 
-import io
 import json
-import zipfile
 
 import pytest
 from datetime import datetime, timezone, timedelta
 from html import unescape
 from unittest.mock import patch
 from conftest import do_login
+from config import ACCOUNT_RETENTION_DAYS
 from models import db, User, AgbUpdate, AuditLog, AuditLogType
 from sqlalchemy import select, func
 
@@ -63,6 +62,39 @@ class TestAdminDashboard:
         html = response.data.decode()
         assert "admin@test.com" in html
         assert "user@test.com" in html
+
+    def test_users_lists_soft_deleted_users(self, client, admin_user, regular_user):
+        deleted_at = datetime.now(timezone.utc)
+        regular_user.deleted_at = deleted_at
+        regular_user.active = False
+        db.session.commit()
+        login_admin(client, admin_user)
+
+        response = client.get("/admin/users")
+        html = html_text(response)
+
+        assert response.status_code == 200
+        assert "user@test.com" in html
+        assert "Deleted" in html
+        assert deleted_at.strftime("%Y-%m-%d") in html
+        purge_date = deleted_at + timedelta(days=ACCOUNT_RETENTION_DAYS)
+        assert f"purged after {purge_date.strftime('%Y-%m-%d')}" in html
+        # Only the GDPR export is offered for a deleted user
+        assert f"/admin/user_gdpr_export/{regular_user.id}" in html
+        assert f"/admin/user_edit/{regular_user.id}" not in html
+        assert f"/admin/set_password/{regular_user.id}" not in html
+        assert f"/admin/user_delete/{regular_user.id}" not in html
+
+    def test_users_active_user_has_no_deleted_badge(
+        self, client, admin_user, regular_user
+    ):
+        login_admin(client, admin_user)
+        response = client.get("/admin/users")
+        html = html_text(response)
+        assert "user@test.com" in html
+        assert "Deleted" not in html
+        assert "purged after" not in html
+        assert f"/admin/user_delete/{regular_user.id}" in html
 
 
 # ---------------------------------------------------------------------------
@@ -243,10 +275,85 @@ class TestAdminUserDelete:
         # Confirm user still exists
         assert db.session.get(User, protected.id) is not None
 
+    def test_user_delete_already_deleted_user_blocked(
+        self, client, admin_user, regular_user
+    ):
+        deleted_at = datetime.now(timezone.utc) - timedelta(days=3)
+        regular_user.deleted_at = deleted_at
+        regular_user.active = False
+        db.session.commit()
+        audit_count = db.session.execute(
+            select(func.count(AuditLog.id)).where(
+                AuditLog.audit_type == AuditLogType.user_deleted
+            )
+        ).scalar_one()
+        login_admin(client, admin_user)
+
+        with patch("blueprints.admin.notify_account_cancellation") as mock_mail:
+            response = client.post(
+                f"/admin/user_delete/{regular_user.id}", follow_redirects=True
+            )
+
+        html = html_text(response)
+        assert 'User "user@test.com" is already deleted.' in html
+        mock_mail.assert_not_called()
+        db.session.expire_all()
+        user = db.session.get(User, regular_user.id)
+        assert user.deleted_at == deleted_at.replace(tzinfo=None)
+        assert (
+            db.session.execute(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.audit_type == AuditLogType.user_deleted
+                )
+            ).scalar_one()
+            == audit_count
+        )
+
     def test_user_delete_requires_post(self, client, admin_user, regular_user):
         login_admin(client, admin_user)
         response = client.get(f"/admin/user_delete/{regular_user.id}")
         assert response.status_code == 405
+
+
+# ---------------------------------------------------------------------------
+# Set password
+# ---------------------------------------------------------------------------
+
+
+class TestAdminSetPassword:
+    def test_set_password_deleted_user_blocked(self, client, admin_user, regular_user):
+        regular_user.deleted_at = datetime.now(timezone.utc)
+        regular_user.active = False
+        db.session.commit()
+        login_admin(client, admin_user)
+
+        response = client.get(
+            f"/admin/set_password/{regular_user.id}", follow_redirects=False
+        )
+        assert response.status_code == 302
+        assert response.location.endswith("/admin/users")
+
+        response = client.post(
+            f"/admin/set_password/{regular_user.id}",
+            data={
+                "new_password": "NewPassword1!",
+                "confirm_password": "NewPassword1!",
+            },
+            follow_redirects=True,
+        )
+        html = html_text(response)
+        assert 'User "user@test.com" is deleted and cannot be edited.' in html
+        db.session.expire_all()
+        user = db.session.get(User, regular_user.id)
+        assert user.verify_password("UserPass123!")
+        assert (
+            db.session.execute(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.audit_type == AuditLogType.password_set_by_admin
+                )
+            ).scalar_one()
+            == 0
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +398,30 @@ class TestAdminUserEdit:
         response = client.get("/admin/user_edit/99999", follow_redirects=True)
         html = html_text(response)
         assert "unknown" in html
+
+    def test_user_edit_deleted_user_blocked(self, client, admin_user, regular_user):
+        regular_user.deleted_at = datetime.now(timezone.utc)
+        regular_user.active = False
+        db.session.commit()
+        login_admin(client, admin_user)
+
+        response = client.get(
+            f"/admin/user_edit/{regular_user.id}", follow_redirects=False
+        )
+        assert response.status_code == 302
+        assert response.location.endswith("/admin/users")
+
+        response = client.post(
+            f"/admin/user_edit/{regular_user.id}",
+            data={"password": "NewPassword1!", "active": "on"},
+            follow_redirects=True,
+        )
+        html = html_text(response)
+        assert 'User "user@test.com" is deleted and cannot be edited.' in html
+        db.session.expire_all()
+        user = db.session.get(User, regular_user.id)
+        assert user.active is False
+        assert user.verify_password("UserPass123!")
 
     def test_user_edit_changes_password(self, client, admin_user, regular_user):
         login_admin(client, admin_user)
@@ -444,163 +575,99 @@ class TestAdminGdprExport:
         html = html_text(resp)
         assert "not found" in html
 
-    def test_gdpr_export_creates_valid_zip(
+    def _patch_enqueue(self, monkeypatch, result):
+        calls = []
+
+        def fake_enqueue(user_id, admin_id):
+            calls.append((user_id, admin_id))
+            return result
+
+        monkeypatch.setattr(
+            "blueprints.admin.gdpr_export.enqueue_gdpr_export", fake_enqueue
+        )
+        return calls
+
+    def test_gdpr_export_queues_job_and_flashes_key(
         self, client, admin_user, regular_user, monkeypatch
     ):
+        prefix = f"gdpr-exports/{regular_user.id}/2026-01-01T00:00:00"
+        calls = self._patch_enqueue(monkeypatch, ("queued", prefix))
         login_admin(client, admin_user)
-        uploaded = {}
-
-        def mock_upload(file_obj, key, content_type):
-            uploaded["key"] = key
-            uploaded["data"] = file_obj.read()
-
-        monkeypatch.setattr("blueprints.admin.storage.upload_fileobj", mock_upload)
 
         resp = client.post(
             f"/admin/user_gdpr_export/{regular_user.id}",
             follow_redirects=True,
         )
         assert resp.status_code == 200
-        assert "key" in uploaded, "upload_fileobj was not called"
+        assert calls == [(regular_user.id, admin_user.id)]
+        html = html_text(resp)
+        assert f"GDPR export queued, it will be stored at: {prefix}-part01.zip" in html
+        assert f"{prefix}-part02.zip" in html
 
-        zf = zipfile.ZipFile(io.BytesIO(uploaded["data"]))
-        names = zf.namelist()
-        assert "user.json" in names
-        assert "libraries.json" in names
-        assert "images.json" in names
-        assert "audit_logs.json" in names
-        assert "support_tickets.json" in names
-        assert "notifications.json" in names
-
-    def test_gdpr_export_user_json_contains_email(
+    def test_gdpr_export_already_queued_flash(
         self, client, admin_user, regular_user, monkeypatch
     ):
+        self._patch_enqueue(monkeypatch, ("already_queued", None))
         login_admin(client, admin_user)
-        uploaded = {}
-
-        def mock_upload(file_obj, key, content_type):
-            uploaded["key"] = key
-            uploaded["data"] = file_obj.read()
-
-        monkeypatch.setattr("blueprints.admin.storage.upload_fileobj", mock_upload)
-
-        client.post(
-            f"/admin/user_gdpr_export/{regular_user.id}",
-            follow_redirects=True,
-        )
-
-        zf = zipfile.ZipFile(io.BytesIO(uploaded["data"]))
-        user_json = json.loads(zf.read("user.json"))
-        assert user_json["email"] == "user@test.com"
-        assert user_json["id"] == regular_user.id
-        assert "auth_string" not in user_json
-
-    def test_gdpr_export_user_json_contains_language(
-        self, client, admin_user, regular_user, monkeypatch
-    ):
-        regular_user.language = "en"
-        db.session.commit()
-        login_admin(client, admin_user)
-        uploaded = {}
-
-        def mock_upload(file_obj, key, content_type):
-            uploaded["data"] = file_obj.read()
-
-        monkeypatch.setattr("blueprints.admin.storage.upload_fileobj", mock_upload)
-
-        client.post(
-            f"/admin/user_gdpr_export/{regular_user.id}",
-            follow_redirects=True,
-        )
-
-        zf = zipfile.ZipFile(io.BytesIO(uploaded["data"]))
-        assert json.loads(zf.read("user.json"))["language"] == "en"
-
-    def test_gdpr_export_user_json_omits_legacy_quota_columns(
-        self, client, admin_user, regular_user, monkeypatch
-    ):
-        login_admin(client, admin_user)
-        uploaded = {}
-
-        def mock_upload(file_obj, key, content_type):
-            uploaded["data"] = file_obj.read()
-
-        monkeypatch.setattr("blueprints.admin.storage.upload_fileobj", mock_upload)
-
-        client.post(
-            f"/admin/user_gdpr_export/{regular_user.id}",
-            follow_redirects=True,
-        )
-
-        zf = zipfile.ZipFile(io.BytesIO(uploaded["data"]))
-        user_json = json.loads(zf.read("user.json"))
-        assert "max_libraries" not in user_json
-        assert "max_images_per_library" not in user_json
-
-    def test_gdpr_export_s3_key_format(
-        self, client, admin_user, regular_user, monkeypatch
-    ):
-        login_admin(client, admin_user)
-        uploaded = {}
-
-        def mock_upload(file_obj, key, content_type):
-            uploaded["key"] = key
-            uploaded["data"] = file_obj.read()
-
-        monkeypatch.setattr("blueprints.admin.storage.upload_fileobj", mock_upload)
-
-        client.post(
-            f"/admin/user_gdpr_export/{regular_user.id}",
-            follow_redirects=True,
-        )
-
-        assert uploaded["key"].startswith(f"gdpr-exports/{regular_user.id}/")
-        assert uploaded["key"].endswith(".zip")
-
-    def test_gdpr_export_flashes_s3_key(
-        self, client, admin_user, regular_user, monkeypatch
-    ):
-        login_admin(client, admin_user)
-
-        def mock_upload(file_obj, key, content_type):
-            pass
-
-        monkeypatch.setattr("blueprints.admin.storage.upload_fileobj", mock_upload)
 
         resp = client.post(
             f"/admin/user_gdpr_export/{regular_user.id}",
             follow_redirects=True,
         )
-        html = html_text(resp)
-        assert f"gdpr-exports/{regular_user.id}/" in html
+        assert resp.status_code == 200
+        assert "A GDPR export for this user is already queued." in html_text(resp)
+
+    def test_gdpr_export_queue_error_flash(
+        self, client, admin_user, regular_user, monkeypatch
+    ):
+        self._patch_enqueue(monkeypatch, ("error", None))
+        login_admin(client, admin_user)
+
+        resp = client.post(
+            f"/admin/user_gdpr_export/{regular_user.id}",
+            follow_redirects=True,
+        )
+        assert resp.status_code == 200
+        assert "could not be queued" in html_text(resp)
+
+    def test_gdpr_export_unknown_user_does_not_queue(
+        self, client, admin_user, monkeypatch
+    ):
+        calls = self._patch_enqueue(monkeypatch, ("queued", "x"))
+        login_admin(client, admin_user)
+        client.post("/admin/user_gdpr_export/99999", follow_redirects=True)
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "status", [("queued", "k"), ("already_queued", None), ("error", None)]
+    )
+    def test_gdpr_export_route_writes_no_audit_log(
+        self, client, admin_user, regular_user, monkeypatch, status
+    ):
+        # The job writes the row after a successful upload, never the route.
+        self._patch_enqueue(monkeypatch, status)
+        login_admin(client, admin_user)
+        client.post(
+            f"/admin/user_gdpr_export/{regular_user.id}", follow_redirects=True
+        )
+        assert _audit_entries(AuditLogType.gdpr_export) == []
 
     def test_gdpr_export_works_for_soft_deleted_user(
         self, client, admin_user, regular_user, monkeypatch
     ):
-        from datetime import datetime, timezone
-
         regular_user.deleted_at = datetime.now(timezone.utc)
         db.session.commit()
-
+        prefix = f"gdpr-exports/{regular_user.id}/2026-01-01T00:00:00"
+        calls = self._patch_enqueue(monkeypatch, ("queued", prefix))
         login_admin(client, admin_user)
-        uploaded = {}
-
-        def mock_upload(file_obj, key, content_type):
-            uploaded["key"] = key
-            uploaded["data"] = file_obj.read()
-
-        monkeypatch.setattr("blueprints.admin.storage.upload_fileobj", mock_upload)
 
         resp = client.post(
             f"/admin/user_gdpr_export/{regular_user.id}",
             follow_redirects=True,
         )
         assert resp.status_code == 200
-        assert "key" in uploaded
-
-        zf = zipfile.ZipFile(io.BytesIO(uploaded["data"]))
-        user_json = json.loads(zf.read("user.json"))
-        assert user_json["deleted_at"] is not None
+        assert calls == [(regular_user.id, admin_user.id)]
+        assert "GDPR export queued" in html_text(resp)
 
     def test_gdpr_export_requires_post(self, client, admin_user):
         login_admin(client, admin_user)
@@ -1175,6 +1242,41 @@ class TestAdminUserActivate:
             assert f"/admin/user_resend_activation/{pending_user.id}" in html
 
 
+class TestDashboardBetaSlots:
+    @staticmethod
+    def _slots_used(client) -> str:
+        html = html_text(client.get("/"))
+        return html.split('data-stat="beta-slots">')[1].split("</div>")[0].strip()
+
+    def test_expired_pending_user_not_counted(self, client, admin_user):
+        login_admin(client, admin_user)
+        before = self._slots_used(client)
+        used, maximum = (int(x) for x in before.split(" / "))
+
+        expired = User(
+            email="expired@test.com",
+            active=False,
+            activation_pending=True,
+            activation_token="expired-token",
+            activation_token_created_at=datetime.now(timezone.utc)
+            - timedelta(hours=73),
+        )
+        db.session.add(expired)
+        db.session.commit()
+        assert self._slots_used(client) == before
+
+        fresh = User(
+            email="fresh@test.com",
+            active=False,
+            activation_pending=True,
+            activation_token="fresh-token",
+            activation_token_created_at=datetime.now(timezone.utc),
+        )
+        db.session.add(fresh)
+        db.session.commit()
+        assert self._slots_used(client) == f"{used + 1} / {maximum}"
+
+
 class TestAdminUserResendActivation:
     def test_requires_login(self, client, pending_user):
         response = client.post(f"/admin/user_resend_activation/{pending_user.id}")
@@ -1346,7 +1448,7 @@ class TestAdminWorkers:
         response = client.get("/admin/workers")
         assert response.status_code == 200
         html = html_text(response)
-        for queue in ("default", "video", "photo"):
+        for queue in ("default", "video", "photo", "export"):
             assert f'id="pipeline-{queue}"' in html
         assert "No job is running." in html
         assert "No failed jobs." in html
@@ -1428,6 +1530,34 @@ class TestAdminWorkers:
         assert f"<td>{job_id}</td>" in row
         assert "4711" in row
         assert "generate_library_cover" in row
+
+    def test_workers_shows_image_id_as_photo_job_target(self, client, admin_user):
+        from sqlalchemy import text
+
+        job_id = db.session.execute(
+            text(
+                "INSERT INTO procrastinate_jobs (queue_name, task_name, args, attempts) "
+                "VALUES ('photo', 'process_photo', CAST(:a AS jsonb), 0) RETURNING id"
+            ),
+            {"a": json.dumps({"image_id": 8642, "run_id": None})},
+        ).scalar_one()
+        for status in ("doing", "failed"):
+            db.session.execute(
+                text(
+                    "UPDATE procrastinate_jobs SET status = CAST(:s AS procrastinate_job_status), "
+                    "attempts = 3 WHERE id = :id"
+                ),
+                {"s": status, "id": job_id},
+            )
+        db.session.commit()
+        login_admin(client, admin_user)
+
+        html = html_text(client.get("/admin/workers"))
+
+        row = html.split('id="failed-jobs-table"')[1].split("</tr>", 2)[1]
+        assert f"<td>{job_id}</td>" in row
+        assert "8642" in row
+        assert "process_photo" in row
 
     def test_workers_renders_failed_jobs(self, client, admin_user):
         from models import WorkerJobError
@@ -1707,6 +1837,7 @@ class TestAdminWorkers:
         _beat("default", 1)
         _beat("video", 1)
         _beat("photo", 1)
+        _beat("export", 1)
         login_admin(client, admin_user)
 
         html = html_text(client.get("/"))
@@ -1741,6 +1872,7 @@ class TestAdminWorkers:
         _beat("default", 1)
         _beat("video", 1)
         _beat("photo", 1)
+        _beat("export", 1)
 
         status = get_workers_status()
 
@@ -1759,6 +1891,18 @@ class TestAdminWorkers:
         assert status["pipelines"]["photo"]["alive"] == 0
         assert status["verdict"] == "error"
         assert status["summary"] == "No worker is alive for photo"
+
+    def test_verdict_requires_pod_for_idle_export_queue(self, app):
+        from services.workers import get_workers_status
+
+        _beat("default", 1)
+        _beat("video", 1)
+        _beat("photo", 1)
+
+        status = get_workers_status()
+
+        assert status["verdict"] == "error"
+        assert status["summary"] == "No worker is alive for export"
 
     def test_verdict_requires_pod_for_photo_queue_with_work(self, app):
         from services.workers import get_workers_status
@@ -1807,3 +1951,205 @@ class TestAdminWorkers:
     def test_nav_links_to_workers(self, client, admin_user):
         login_admin(client, admin_user)
         assert 'href="/admin/workers"' in html_text(client.get("/admin/system"))
+
+
+# ---------------------------------------------------------------------------
+# Password changes revoke other sessions and tokens
+# ---------------------------------------------------------------------------
+
+
+class TestPasswordChangeRevokesSessions:
+    @pytest.fixture(autouse=True)
+    def isolated_sessions(self, app, tmp_path, monkeypatch):
+        """These tests keep several sessions alive at once. The shared test
+        session cache prunes random entries once it holds more than its
+        threshold, so give them a private one."""
+        from cachelib.file import FileSystemCache
+
+        monkeypatch.setattr(
+            app.session_interface, "cache", FileSystemCache(str(tmp_path), mode=0o600)
+        )
+
+    def _backdate(self, user):
+        user.password_changed_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        db.session.commit()
+
+    def _login_earlier(self, client, email, password):
+        """Log in and move the login time into the past, as for a session
+        that existed before the password change."""
+        do_login(client, email, password)
+        with client.session_transaction() as sess:
+            sess["auth_at"] -= 60
+
+    def _logged_in(self, client):
+        return client.get("/change_password", follow_redirects=False).status_code == 200
+
+    def test_self_change_keeps_own_session_and_ends_others(self, app, admin_user):
+        self._backdate(admin_user)
+        own, other = app.test_client(), app.test_client()
+        self._login_earlier(own, "admin@test.com", "AdminPass123!")
+        self._login_earlier(other, "admin@test.com", "AdminPass123!")
+
+        response = own.post(
+            "/change_password",
+            data={
+                "current_password": "AdminPass123!",
+                "new_password": "NewAdminPass1!",
+                "confirm_password": "NewAdminPass1!",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+
+        assert self._logged_in(own)
+        assert not self._logged_in(other)
+        with other.session_transaction() as sess:
+            assert "user_id" not in sess
+
+    def test_self_change_revokes_copied_session_cookie(self, app, admin_user):
+        """A copy of the admin's own session cookie (e.g. a stolen one) stops
+        working once the admin changes the password: the session id changes."""
+        self._backdate(admin_user)
+        own, thief = app.test_client(), app.test_client()
+        self._login_earlier(own, "admin@test.com", "AdminPass123!")
+        cookie = own.get_cookie(app.config["SESSION_COOKIE_NAME"])
+        thief.set_cookie(cookie.key, cookie.value)
+        assert self._logged_in(thief)
+
+        response = own.post(
+            "/change_password",
+            data={
+                "current_password": "AdminPass123!",
+                "new_password": "NewAdminPass1!",
+                "confirm_password": "NewAdminPass1!",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+
+        assert own.get_cookie(app.config["SESSION_COOKIE_NAME"]).value != cookie.value
+        assert self._logged_in(own)
+        response = thief.get("/change_password", follow_redirects=False)
+        assert response.status_code == 302
+        assert "/login" in response.location
+
+    def test_self_change_does_not_restart_lifetime(self, app, admin_user):
+        """The absolute lifetime still counts from login after a password change."""
+        admin_user.password_changed_at = datetime.now(timezone.utc) - timedelta(hours=10)
+        db.session.commit()
+        own = app.test_client()
+        do_login(own, "admin@test.com", "AdminPass123!")
+        lifetime = int(app.config["PERMANENT_SESSION_LIFETIME"].total_seconds())
+        with own.session_transaction() as sess:
+            sess["auth_at"] -= lifetime - 30
+            login_time = sess["auth_at"]
+
+        own.post(
+            "/change_password",
+            data={
+                "current_password": "AdminPass123!",
+                "new_password": "NewAdminPass1!",
+                "confirm_password": "NewAdminPass1!",
+            },
+        )
+        with own.session_transaction() as sess:
+            assert sess["auth_at"] == login_time
+            # Move past the lifetime counted from login
+            sess["auth_at"] -= 31
+        response = own.get("/change_password", follow_redirects=False)
+        assert response.status_code == 302
+        assert "/login" in response.location
+
+    def test_self_change_failure_keeps_other_sessions(self, app, admin_user):
+        self._backdate(admin_user)
+        own, other = app.test_client(), app.test_client()
+        self._login_earlier(own, "admin@test.com", "AdminPass123!")
+        self._login_earlier(other, "admin@test.com", "AdminPass123!")
+
+        own.post(
+            "/change_password",
+            data={
+                "current_password": "WrongPass123!",
+                "new_password": "NewAdminPass1!",
+                "confirm_password": "NewAdminPass1!",
+            },
+        )
+        assert self._logged_in(other)
+
+    def test_set_password_ends_user_session_and_jwt(
+        self, app, client, admin_user, regular_user
+    ):
+        import jwt as pyjwt
+        from config import JWT_SECRET
+        from models import Role
+
+        photographer = db.session.execute(
+            select(Role).where(Role.name == "photographer")
+        ).scalar_one_or_none() or Role(name="photographer")
+        regular_user.roles.append(photographer)
+        self._backdate(regular_user)
+        self._backdate(admin_user)
+
+        user_client = app.test_client()
+        self._login_earlier(user_client, "user@test.com", "UserPass123!")
+        now = datetime.now(timezone.utc)
+        token = pyjwt.encode(
+            {
+                "sub": str(regular_user.id),
+                "email": regular_user.email,
+                "roles": ["photographer"],
+                "iat": now - timedelta(minutes=1),
+                "exp": now + timedelta(minutes=59),
+            },
+            JWT_SECRET,
+            algorithm="HS256",
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
+        assert self._logged_in(user_client)
+
+        login_admin(client, admin_user)
+        response = client.post(
+            f"/admin/set_password/{regular_user.id}",
+            data={"new_password": "NewUserPass1!", "confirm_password": "NewUserPass1!"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+
+        res = client.get("/api/v1/auth/me", headers=headers)
+        assert res.status_code == 401
+        assert res.get_json() == {"error": "Session expired"}
+        assert not self._logged_in(user_client)
+        # The admin who set it is not affected
+        assert self._logged_in(client)
+
+    def test_set_own_password_keeps_own_session(self, client, admin_user):
+        self._backdate(admin_user)
+        self._login_earlier(client, "admin@test.com", "AdminPass123!")
+        client.post(
+            f"/admin/set_password/{admin_user.id}",
+            data={"new_password": "NewAdminPass1!", "confirm_password": "NewAdminPass1!"},
+        )
+        assert self._logged_in(client)
+
+    def test_user_edit_password_ends_user_session(
+        self, app, client, admin_user, regular_user
+    ):
+        self._backdate(regular_user)
+        user_client = app.test_client()
+        self._login_earlier(user_client, "user@test.com", "UserPass123!")
+        assert self._logged_in(user_client)
+
+        login_admin(client, admin_user)
+        response = client.post(
+            f"/admin/user_edit/{regular_user.id}",
+            data={
+                "email": regular_user.email,
+                "password": "NewUserPass1!",
+                "active": "on",
+                "subscription": "free",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert not self._logged_in(user_client)
