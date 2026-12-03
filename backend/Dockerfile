@@ -34,8 +34,8 @@ RUN ln -s /usr/local/bin/python3 /usr/bin/python3 \
 
 COPY --from=builder /venv /venv
 
-COPY --chown=65532:65532 ./app /app
-COPY --chown=65532:65532 entrypoint.py /entrypoint.py
+COPY ./app /app
+COPY entrypoint.py /entrypoint.py
 
 WORKDIR /app
 
