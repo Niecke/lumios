@@ -48,10 +48,12 @@ tag happens to point at. Call with (list "backend" .Values.backend.image).
 {{- end -}}
 
 {{/*
-Environment shared by the backend Deployment and the cleanup CronJobs, which run
-the same image against the same database. Credentials come from the backend
-Secret via envFrom (including REDIS_URL, which embeds the Redis password), so
-they are not repeated here.
+Environment shared by the backend Deployment, the workers, the cleanup CronJobs
+and the migration Jobs, which run the same image against the same database.
+Credentials come via envFrom (including REDIS_URL, which embeds the Redis
+password), so they are not repeated here: the backend and the install Job read
+the backend Secret, the workers and cleanup CronJobs the reduced worker Secret
+(worker-secret.yaml).
 */}}
 {{- define "lumios.backendEnv" -}}
 - name: APP_VERSION

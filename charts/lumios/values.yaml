@@ -131,6 +131,9 @@ backend:
     waitlistListId: 0
     # Mail is off while this is empty.
     brevoApiKey: ""
+  # Size limit of the emptyDir at /tmp (the root filesystem is read-only):
+  # uploads of up to 20 MB are spooled there, several at a time.
+  tmpSizeLimit: 256Mi
   resources:
     requests:
       cpu: 100m
@@ -183,6 +186,8 @@ workers:
     concurrency: 4
     terminationGracePeriodSeconds: 30
     priorityClassName: ""
+    # Size limit of the emptyDir at /tmp (the root filesystem is read-only).
+    tmpSizeLimit: 64Mi
     resources:
       requests:
         cpu: 25m
@@ -198,6 +203,10 @@ workers:
     # A PriorityClass that must exist in the cluster (production:
     # deploy/flux/prod/priorityclass.yaml), below the backend and Postgres.
     priorityClassName: ""
+    # The job copies the whole video to /tmp before ffmpeg reads it, so this
+    # must stay above backend.maxVideoFileSize: a full emptyDir evicts the
+    # pod mid-job instead of failing the write.
+    tmpSizeLimit: 512Mi
     resources:
       requests:
         cpu: 100m
@@ -210,6 +219,7 @@ workers:
     concurrency: 2
     terminationGracePeriodSeconds: 30
     priorityClassName: ""
+    tmpSizeLimit: 128Mi
     resources:
       requests:
         cpu: 50m
@@ -281,6 +291,8 @@ cleanup:
   enabled: true
   schedule: "0 2 * * *"
   timeZone: UTC
+  # Size limit of the emptyDir at /tmp (the root filesystem is read-only).
+  tmpSizeLimit: 64Mi
   resources:
     requests:
       cpu: 25m

@@ -2,7 +2,9 @@
 {{- /*
 The three retention jobs (purge-deleted-accounts, purge-audit-logs, purge-notifications),
 one CronJob each so a failure in one does not hide the others. The command is the interpreter itself
-(/usr/bin/python3) rather than a shell wrapper.
+(/usr/bin/python3) rather than a shell wrapper. Like the workers they read the
+reduced <fullname>-worker Secret (worker-secret.yaml) and run with a read-only
+root filesystem and a size-limited emptyDir at /tmp.
 */}}
 {{- range $job := list "purge-deleted-accounts" "purge-audit-logs" "purge-notifications" }}
 ---
@@ -42,6 +44,7 @@ spec:
             - name: cleanup
               securityContext:
                 allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
                 capabilities:
                   drop: ["ALL"]
               image: {{ include "lumios.image" (list "backend" $.Values.backend.image) | quote }}
@@ -49,10 +52,17 @@ spec:
               command: ["/usr/bin/python3", "-m", "flask", {{ $job | quote }}]
               envFrom:
                 - secretRef:
-                    name: {{ include "lumios.fullname" $ }}-backend
+                    name: {{ include "lumios.fullname" $ }}-worker
               env:
                 {{- include "lumios.backendEnv" $ | nindent 16 }}
               resources:
                 {{- toYaml $.Values.cleanup.resources | nindent 16 }}
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir:
+                sizeLimit: {{ required "cleanup.tmpSizeLimit is required" $.Values.cleanup.tmpSizeLimit | quote }}
 {{- end }}
 {{- end }}

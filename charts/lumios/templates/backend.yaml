@@ -100,6 +100,11 @@ spec:
         - name: backend
           securityContext:
             allowPrivilegeEscalation: false
+            # Code and venv belong to root (backend/Dockerfile) and cannot be
+            # changed at runtime anyway; /tmp below is the only writable path
+            # besides the runtime's /dev/shm, where Gunicorn keeps its
+            # heartbeat files and control socket (entrypoint.py).
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           image: {{ include "lumios.image" (list "backend" .Values.backend.image) | quote }}
@@ -159,3 +164,12 @@ spec:
             failureThreshold: 3
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}
+          volumeMounts:
+            # Werkzeug spools uploads larger than 500 KB here, and the session
+            # fallback without Redis writes its files here.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ required "backend.tmpSizeLimit is required" .Values.backend.tmpSizeLimit | quote }}
