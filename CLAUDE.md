@@ -203,6 +203,7 @@ Defined and validated in `backend/app/config.py`. The app **refuses to start** i
 | `PUBLIC_BASE_URL` | `http://localhost:8080` | Must match OAuth redirect URIs |
 | `FRONTEND_URL` | `http://localhost:5173` | URL of the React frontend |
 | `JWT_EXPIRY_SECONDS` | `3600` | JWT token lifetime |
+| `ADMIN_SESSION_LIFETIME_SECONDS` | `28800` | Absolute lifetime (8 h, counted from login) of an admin UI session; continuous use does not extend it |
 | `S3_ENDPOINT_URL` | `http://s3:7070` | S3-compatible endpoint (Versity Gateway locally, Hetzner object storage in prod) |
 | `S3_PUBLIC_ENDPOINT_URL` | same as above | Public URL for presigned URLs (must be browser-reachable) |
 | `S3_ACCESS_KEY` | — | S3/HMAC access key |
@@ -256,6 +257,7 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `PASSWORD_HASHER_PARALLELISM` | `4` | Argon2id parallelism |
 | `RATELIMIT_ENABLED` | `true` | Rate limiter switch; only disabled in tests |
 | `GUNICORN_WORKERS` | `2*cpu+1` | Gunicorn worker count |
+| `GUNICORN_THREADS` | `4` | Threads per Gunicorn worker (`gthread`; Helm: `backend.gunicornThreads`). `--timeout 60` is then only the worker heartbeat timeout, not a per-request limit, so a long ZIP download is not killed; keep threads ≤ the SQLAlchemy pool per process (3 + 3) |
 | `STORAGE_STARTUP_CHECK` | `true` | Read by `entrypoint.py`: only `false`/`0`/`no` skips it, any other value runs `flask check-storage` before Gunicorn and exit 1 when the bucket is missing or unreachable. The app never creates a bucket. With `DEBUG=true` the check also sets the dev bucket CORS rule, so skipping it skips that too |
 | `SEED_TEST_DATA` | unset | `true` makes the entrypoint run `flask seed-test-data` (needs `DEBUG=true`) |
 | `SQLALCHEMY_TRACK_MODIFICATIONS` | `false` | Flask-SQLAlchemy modification tracking |
@@ -294,15 +296,17 @@ User                --> AuditLog                # append-only
 - `ImageProcessingStatus`: `processing`, `ready`, `failed`
 - `NotificationType`: `library_marked`, `library_viewed`, `ticket_comment_added`
 - `SupportTicketStatus`: `open`, `closed`
-- `AuditLogType`: `user_created`, `user_activated`, `user_deactivated`, `user_reactivated`, `user_deleted`, `password_changed`, `password_set_by_admin`, `login_backend`, `login_frontend`, `login_failed`, `library_created`, `library_edited`, `library_deleted`, `library_finished`, `picture_uploaded`, `picture_deleted`, `picture_downloaded`, `gdpr_export`, `activation_token_resent`, `video_uploaded`, `video_deleted`, `video_downloaded`, `worker_job_retried`, `worker_job_discarded`
+- `AuditLogType`: `user_created`, `user_activated`, `user_deactivated`, `user_reactivated`, `user_deleted`, `password_changed`, `password_set_by_admin`, `login_backend`, `login_frontend`, `login_failed`, `library_created`, `library_edited`, `library_deleted`, `library_finished`, `library_downloaded`, `picture_uploaded`, `picture_deleted`, `picture_downloaded`, `gdpr_export`, `activation_token_resent`, `video_uploaded`, `video_deleted`, `video_downloaded`, `worker_job_retried`, `worker_job_discarded`
 
 ### Tables
 
-**user** — `id, email, active, activation_pending, activation_token, account_type ('local' | 'google'), auth_string, created_at, last_login, deleted_at, agb_accepted_at, agb_version, language ('de' | 'en', NULL = no preference), is_system, subscription (SubscriptionType, default free)`
+**user** — `id, email, active, activation_pending, activation_token, account_type ('local' | 'google'), auth_string, created_at, last_login, deleted_at, agb_accepted_at, agb_version, password_changed_at, language ('de' | 'en', NULL = no preference), is_system, subscription (SubscriptionType, default free)`
 
 `account_type` determines how the user authenticates:
 - `'local'` — `auth_string` holds an Argon2id-hashed password. Used only for the seeded admin account.
 - `'google'` — `auth_string` holds the Google `sub` (subject identifier). Set on first successful OAuth callback.
+
+`password_changed_at` is set by `User.set_password()` (not by the transparent Argon2 rehash). `require_api_auth` rejects a JWT whose `iat` is before it with 401 `Session expired`, and `load_current_user` logs out an admin session whose login time (`session["auth_at"]`) is before it or older than `ADMIN_SESSION_LIFETIME_SECONDS` (must be > 0, checked at startup). The user's own request stays logged in: `POST /api/v1/auth/change_password` returns a fresh `token`, the admin routes re-stamp the current session (`restamp_session`: new session id, so copies of the old cookie are revoked, and `session["pw_auth_at"]` = now is compared with `password_changed_at` instead of `auth_at`; `auth_at` keeps the login time, so the 8 h limit is not restarted).
 
 Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `config.py`). See `User.effective_limits`.
 
@@ -568,7 +572,7 @@ POST /api/v1/auth/exchange                          # Exchange session for JWT
 POST /api/v1/auth/register                          # Register new account
 POST /api/v1/auth/google/register                   # Register via Google
 POST /api/v1/auth/activate                          # Activate account with token
-POST /api/v1/auth/change_password                   # Change password
+POST /api/v1/auth/change_password                   # Change password (audit password_changed); returns a fresh {token}, older tokens are revoked
 POST /api/v1/auth/resend-activation                 # Resend activation email by {email} (always 200 for a well-formed address, no enumeration; a `resend_activation` job does the lookup; limited per client IP and per address, one waiting job per address) or legacy {token}
 DELETE /api/v1/auth/account                         # Delete own account (soft-delete)
 
@@ -601,7 +605,7 @@ PATCH /api/v1/public/libraries/<uuid>/images/<image_uuid>/state  # Set customer 
 PATCH /api/v1/public/libraries/<uuid>/videos/<video_uuid>/state  # Set customer state (liked/none)
 POST /api/v1/public/libraries/<uuid>/finish          # Mark selection complete
 GET  /api/v1/public/libraries/<uuid>/images/<id>/download  # Download original (if enabled)
-GET  /api/v1/public/libraries/<uuid>/download        # Stream all images as ZIP (if enabled)
+GET  /api/v1/public/libraries/<uuid>/download        # Stream all images and videos as ZIP (if enabled); one `library_downloaded` audit row per ZIP
 POST /api/v1/public/libraries/<uuid>/images          # Customer image upload (if public_upload_enabled)
 POST /api/v1/public/libraries/<uuid>/videos/init     # Customer video upload: presigned PUT URL
 POST /api/v1/public/libraries/<uuid>/videos/<video_uuid>/finalize  # Customer video upload: finalize

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import secrets
+import threading
 from PIL import Image as PilImage
 from services import storage
 from services.covers import cover_url
@@ -335,6 +336,8 @@ def delete_watermark(library_id: int):
 
 WATERMARK_PREVIEW_CACHE_TTL = 3600
 WATERMARK_PREVIEW_CACHE_CONTROL = "private, max-age=60"
+# One uncached watermark preview render per process (see watermark_preview).
+_PREVIEW_RENDER_SLOT = threading.BoundedSemaphore(1)
 
 
 def _preview_response(preview_bytes: bytes) -> Response:
@@ -397,44 +400,54 @@ def watermark_preview(library_id: int):
     if preview_bytes is not None:
         return _preview_response(preview_bytes)
 
-    if sample_image is not None:
-        try:
-            original_data = storage.get_object_bytes(sample_image.storage_path("originals", user_id=user_id))
-        except Exception:
-            current_app.logger.exception(
-                "Failed to fetch sample image for watermark preview, library=%s", library_id
-            )
-            return jsonify({"error": "Could not load sample photo"}), 502
+    # Decoding a full original takes several hundred MiB (64 MP limit). Gunicorn runs several
+    # threads per process, so render one uncached preview at a time per process
+    # to keep parallel slider requests from pushing the pod past its memory limit.
+    with _PREVIEW_RENDER_SLOT:
+        # A request that waited for the slot may find the same preview rendered meanwhile.
+        preview_bytes = cache_get_bytes(cache_key)
+        if preview_bytes is not None:
+            return _preview_response(preview_bytes)
 
-        try:
-            pil_img = PilImage.open(io.BytesIO(original_data))
-        except Exception:
-            return jsonify({"error": "Could not open sample photo"}), 502
-    else:
-        pil_img = _build_placeholder_image()
+        if sample_image is not None:
+            try:
+                original_data = storage.get_object_bytes(sample_image.storage_path("originals", user_id=user_id))
+            except Exception:
+                current_app.logger.exception(
+                    "Failed to fetch sample image for watermark preview, library=%s", library_id
+                )
+                return jsonify({"error": "Could not load sample photo"}), 502
 
-    logo = _load_library_logo(library)
-    if logo is None:
-        return jsonify({"error": "Could not load watermark logo"}), 502
+            try:
+                pil_img = PilImage.open(io.BytesIO(original_data))
+            except Exception:
+                return jsonify({"error": "Could not open sample photo"}), 502
+        else:
+            pil_img = _build_placeholder_image()
 
-    preview_buf = _create_watermarked_preview(
-        pil_img,
-        logo=logo,
-        logo_scale=scale,
-        logo_position=position,
-    )
-    logo.close()
-    pil_img.close()
+        logo = _load_library_logo(library)
+        if logo is None:
+            return jsonify({"error": "Could not load watermark logo"}), 502
 
-    preview_bytes = preview_buf.getvalue()
-    if len(preview_bytes) <= WATERMARK_PREVIEW_CACHE_MAX_BYTES:
-        cache_set_bytes_capped(
-            cache_key,
-            preview_bytes,
-            index_key=f"watermark_preview:{library_id}:index",
-            max_entries=WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
-            ttl=WATERMARK_PREVIEW_CACHE_TTL,
+        preview_buf = _create_watermarked_preview(
+            pil_img,
+            logo=logo,
+            logo_scale=scale,
+            logo_position=position,
         )
+        logo.close()
+        pil_img.close()
+
+        preview_bytes = preview_buf.getvalue()
+        # Cache before releasing the slot so the next waiting request finds it.
+        if len(preview_bytes) <= WATERMARK_PREVIEW_CACHE_MAX_BYTES:
+            cache_set_bytes_capped(
+                cache_key,
+                preview_bytes,
+                index_key=f"watermark_preview:{library_id}:index",
+                max_entries=WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
+                ttl=WATERMARK_PREVIEW_CACHE_TTL,
+            )
     return _preview_response(preview_bytes)
 
 

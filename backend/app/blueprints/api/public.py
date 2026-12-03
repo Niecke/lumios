@@ -550,24 +550,24 @@ def download_library_zip(library_uuid: str):
         snapshots.append(
             (img.original_filename, img.storage_path(variant, user_id=library.user_id), img.created_at)
         )
-        write_audit_log(
-            AuditLogType.picture_downloaded,
-            related_object_type="image",
-            related_object_id=img.uuid,
-        )
     for vid in videos:
         snapshots.append(
             (vid.original_filename, vid.storage_path("originals", user_id=library.user_id), vid.created_at)
         )
-        write_audit_log(
-            AuditLogType.video_downloaded,
-            related_object_type="video",
-            related_object_id=vid.uuid,
-        )
-    db.session.commit()
-
+    # Read everything the response needs before the commit: the commit expires
+    # the instance, and a later attribute read would open a new transaction
+    # that stays idle for the whole (possibly long) streamed download. The
+    # stream itself never touches the database.
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", library.name).strip("_") or "library"
     zip_filename = f"{safe_name}.zip"
+
+    # One audit row per ZIP, not one per file (a library can hold thousands).
+    write_audit_log(
+        AuditLogType.library_downloaded,
+        related_object_type="library",
+        related_object_id=library.uuid,
+    )
+    db.session.commit()
 
     def entries():
         for filename, key, created_at in snapshots:
