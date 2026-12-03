@@ -185,6 +185,82 @@ class TestUpdateCustomerState:
         assert res.status_code == 404
 
 
+class _FakeRedis:
+    """Dict-backed stand-in for the few Redis commands the page cache uses."""
+
+    def __init__(self):
+        self.data = {}
+        self.reads = []
+
+    def get(self, key):
+        self.reads.append(key)
+        return self.data.get(key)
+
+    def setex(self, key, ttl, value):
+        self.data[key] = value.encode() if isinstance(value, str) else value
+
+    def incr(self, key):
+        self.data[key] = str(int(self.data.get(key, b"0")) + 1).encode()
+        return int(self.data[key])
+
+    def expire(self, key, ttl):
+        return True
+
+    def scan(self, *args, **kwargs):
+        raise AssertionError("SCAN must not be used for cache invalidation")
+
+    def pipeline(self):
+        fake = self
+
+        class _Pipe:
+            def __init__(self):
+                self.ops = []
+
+            def __getattr__(self, name):
+                return lambda *a, **kw: self.ops.append((name, a, kw))
+
+            def execute(self):
+                return [getattr(fake, n)(*a, **kw) for n, a, kw in self.ops]
+
+        return _Pipe()
+
+
+class TestPublicLibraryCacheInvalidation:
+    def test_like_moves_next_read_to_a_new_cache_key(
+        self, client, public_library, image_in_library
+    ):
+        fake = _FakeRedis()
+        uuid = public_library.uuid
+        url = f"{BASE}/libraries/{uuid}"
+        with patch("services.redis_client.get_redis", return_value=fake), patch(
+            "services.storage.get_presigned_url", return_value="http://example.com/img"
+        ):
+            first = client.get(url).get_json()
+            assert f"public:library:{uuid}:v0:p1:s20" in fake.data
+
+            # Second read is served from the cached page, even if the DB changes.
+            image_in_library.customer_state = CustomerState.liked
+            db.session.commit()
+            assert client.get(url).get_json() == first
+            image_in_library.customer_state = CustomerState.none
+            db.session.commit()
+
+            res = client.patch(
+                f"{url}/images/{image_in_library.uuid}/state",
+                json={"customer_state": "liked"},
+            )
+            assert res.status_code == 200
+            assert fake.data[f"public:library:{uuid}:ver"] == b"1"
+
+            fake.reads.clear()
+            fresh = client.get(url).get_json()
+
+        assert f"public:library:{uuid}:v1:p1:s20" in fake.reads
+        assert f"public:library:{uuid}:v1:p1:s20" in fake.data
+        assert first["images"][0]["customer_state"] == "none"
+        assert fresh["images"][0]["customer_state"] == "liked"
+
+
 # ---------------------------------------------------------------------------
 # POST /api/v1/public/libraries/<uuid>/finish
 # ---------------------------------------------------------------------------
@@ -1166,9 +1242,9 @@ class TestPublicVideoCustomerState:
 
     def test_invalidates_public_cache(self, client, public_library):
         _add_video(public_library)
-        with _patch("blueprints.api.public.cache_delete_pattern") as cdp:
+        with _patch("blueprints.api.public.invalidate_public_library_cache") as inv:
             self._patch(client, public_library.uuid)
-        cdp.assert_called_once_with(f"public:library:{public_library.uuid}:*")
+        inv.assert_called_once_with(public_library.uuid)
 
 
 class TestPublicVideoDownload:

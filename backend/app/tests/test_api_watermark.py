@@ -464,12 +464,12 @@ class TestWatermarkPreviewCaching:
         assert res.status_code == 200
         mock_inv.assert_called_once_with(prepared.id)
 
-    @patch("services.images.cache_delete_pattern")
-    def test_invalidate_deletes_library_pattern(self, mock_del):
+    @patch("services.images.cache_delete_indexed")
+    def test_invalidate_deletes_library_index(self, mock_del):
         from services.images import invalidate_watermark_previews
 
         invalidate_watermark_previews(7)
-        mock_del.assert_called_once_with("watermark_preview:7:*")
+        mock_del.assert_called_once_with("watermark_preview:7:index")
 
 
 # ---------------------------------------------------------------------------

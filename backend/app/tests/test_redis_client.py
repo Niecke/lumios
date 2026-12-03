@@ -63,11 +63,30 @@ class TestNoRedis:
         with patch.object(mod, "get_redis", return_value=None):
             mod.cache_delete("key")
 
-    def test_cache_delete_pattern_noop(self):
+    def test_cache_version_returns_zero(self):
         import services.redis_client as mod
 
         with patch.object(mod, "get_redis", return_value=None):
-            mod.cache_delete_pattern("prefix:*")
+            assert mod.cache_version("ver") == 0
+
+    def test_cache_bump_version_noop(self):
+        import services.redis_client as mod
+
+        with patch.object(mod, "get_redis", return_value=None):
+            mod.cache_bump_version("ver")
+
+    def test_cache_delete_indexed_noop(self):
+        import services.redis_client as mod
+
+        with patch.object(mod, "get_redis", return_value=None):
+            mod.cache_delete_indexed("idx")
+
+    def test_public_library_cache_key_uses_version_zero(self):
+        import services.redis_client as mod
+
+        with patch.object(mod, "get_redis", return_value=None):
+            assert mod.public_library_cache_key("abc", 2, 50) == "public:library:abc:v0:p2:s50"
+            mod.invalidate_public_library_cache("abc")
 
 
 # ---------------------------------------------------------------------------
@@ -141,27 +160,114 @@ class TestWithRedis:
             mod.cache_delete("mykey")
             mock_r.delete.assert_called_once_with("mykey")
 
-    def test_cache_delete_pattern_scans_and_deletes(self):
+    def test_cache_version_miss_returns_zero(self):
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
-        # Simulate a single SCAN iteration that returns keys, then cursor 0
-        mock_r.scan.return_value = (0, ["prefix:a", "prefix:b"])
+        mock_r.get.return_value = None
 
         with patch.object(mod, "get_redis", return_value=mock_r):
-            mod.cache_delete_pattern("prefix:*")
-            mock_r.scan.assert_called_once_with(0, match="prefix:*", count=100)
-            mock_r.delete.assert_called_once_with("prefix:a", "prefix:b")
+            assert mod.cache_version("ver") == 0
+            mock_r.get.assert_called_once_with("ver")
 
-    def test_cache_delete_pattern_handles_exception(self):
+    def test_cache_version_hit_returns_int(self):
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
-        mock_r.scan.side_effect = ConnectionError("Redis down")
+        mock_r.get.return_value = b"3"
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.cache_version("ver") == 3
+
+    def test_cache_version_handles_exception(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.get.side_effect = ConnectionError("Redis down")
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.cache_version("ver") == 0
+
+    def test_cache_bump_version_incr_and_expire(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        pipe = mock_r.pipeline.return_value
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            mod.cache_bump_version("ver", ttl=600)
+            pipe.incr.assert_called_once_with("ver")
+            pipe.expire.assert_called_once_with("ver", 600)
+            pipe.execute.assert_called_once_with()
+            mock_r.scan.assert_not_called()
+
+    def test_cache_bump_version_handles_exception(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.pipeline.return_value.execute.side_effect = ConnectionError("Redis down")
 
         with patch.object(mod, "get_redis", return_value=mock_r):
             # Should not raise
-            mod.cache_delete_pattern("prefix:*")
+            mod.cache_bump_version("ver")
+
+    def test_cache_delete_indexed_deletes_members_and_index(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.zrange.return_value = [b"wp:7:a", b"wp:7:b"]
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            mod.cache_delete_indexed("wp:7:index")
+            mock_r.zrange.assert_called_once_with("wp:7:index", 0, -1)
+            mock_r.delete.assert_called_once_with(b"wp:7:a", b"wp:7:b", "wp:7:index")
+            mock_r.scan.assert_not_called()
+
+    def test_cache_delete_indexed_empty_index_is_noop(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.zrange.return_value = []
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            mod.cache_delete_indexed("wp:7:index")
+            mock_r.delete.assert_not_called()
+            mock_r.scan.assert_not_called()
+
+    def test_cache_delete_indexed_handles_exception(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.zrange.side_effect = ConnectionError("Redis down")
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            # Should not raise
+            mod.cache_delete_indexed("wp:7:index")
+
+    def test_public_library_cache_key_contains_version(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.get.return_value = b"4"
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            key = mod.public_library_cache_key("abc", 1, 100)
+            mock_r.get.assert_called_once_with("public:library:abc:ver")
+        assert key == "public:library:abc:v4:p1:s100"
+
+    def test_invalidate_public_library_cache_bumps_version(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        pipe = mock_r.pipeline.return_value
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            mod.invalidate_public_library_cache("abc")
+            pipe.incr.assert_called_once_with("public:library:abc:ver")
+            pipe.expire.assert_called_once_with(
+                "public:library:abc:ver", mod.PUBLIC_LIBRARY_CACHE_VERSION_TTL
+            )
+        assert mod.PUBLIC_LIBRARY_CACHE_VERSION_TTL > 300
 
     def test_cache_set_string_value(self):
         """cache_set should handle plain string values (e.g. presigned URLs)."""

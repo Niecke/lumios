@@ -74,7 +74,7 @@ def _add_images(library, count, deleted=()):
 def st():
     """Patched storage: previews are solid JPEGs, colour taken from the key's file name."""
     with patch("services.covers.storage") as storage, patch(
-        "services.covers.cache_delete_pattern"
+        "services.covers.invalidate_public_library_cache"
     ) as cache:
         reads = []
 
