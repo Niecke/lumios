@@ -69,6 +69,15 @@ export function displayErrorMessage(display: DisplayError, t: TFunction): string
   return "key" in display ? t(display.key) : getApiErrorMessage(display.error, t);
 }
 
+// True when the error carries a code or message this module translates. Callers
+// use it to show their own text for anything else (network failures, HTML error
+// pages such as Flask-Limiter's 429 that become "Request failed (429)").
+export function isKnownApiError(error: unknown): boolean {
+  const err = error as { message?: unknown; code?: unknown } | null | undefined;
+  if (typeof err?.code === "string" && hasKey(CODES, err.code)) return true;
+  return typeof err?.message === "string" && hasKey(EXACT, err.message);
+}
+
 export function getApiErrorMessage(error: unknown, t: TFunction): string {
   const err = error as { message?: string; code?: string } | null | undefined;
   if (err?.code && hasKey(CODES, err.code)) return t(CODES[err.code]);

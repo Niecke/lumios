@@ -8,7 +8,7 @@ import { useQuery, useInfiniteQuery, useQueryClient, useMutation, type InfiniteD
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { authApi } from "../api/auth";
-import { displayErrorMessage, type DisplayError } from "../api/errors";
+import { displayErrorMessage, isKnownApiError, type DisplayError } from "../api/errors";
 import { formatBytes } from "../i18n";
 import { LanguageSwitcher } from "../components/LanguageSwitcher";
 import { librariesApi } from "../api/libraries";
@@ -1245,10 +1245,9 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
       finalState = res.customer_state;
       setLikeError(null);
     } catch (err) {
-      // A network failure is a TypeError ("Failed to fetch"): show our own text.
-      setLikeError(err instanceof Error && !(err instanceof TypeError)
-        ? { error: err }
-        : { key: "public.likeFailed" });
+      // Known API errors keep their own text. Anything else (a network TypeError,
+      // Flask-Limiter's HTML 429 as "Request failed (429)") shows our own text.
+      setLikeError(isKnownApiError(err) ? { error: err } : { key: "public.likeFailed" });
     } finally {
       if (await cancelFetch()) refetch = true;
       setState(finalState);
