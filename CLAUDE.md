@@ -59,6 +59,7 @@ lumios/
 │   │   │   ├── mail_texts.py # Per-language text catalogue of the user-facing mails (de/en)
 │   │   │   ├── metrics.py    # Prometheus counters, queue gauge collector, /metrics server (see Metrics)
 │   │   │   ├── redis_client.py # Shared Redis client
+│   │   │   ├── scan.py       # Upload check of photos/videos in the workers (verdicts) + quarantine of rejected files
 │   │   │   ├── schema.py     # Is the DB schema at/past this code's Alembic head? (readiness checks)
 │   │   │   ├── storage.py    # S3-compatible storage operations
 │   │   │   ├── token.py      # JWT token generation/validation
@@ -294,9 +295,10 @@ User                --> AuditLog                # append-only
 - `CustomerState`: `none`, `liked`
 - `VideoProcessingStatus`: `uploading`, `processing`, `ready`, `failed`
 - `ImageProcessingStatus`: `processing`, `ready`, `failed`
-- `NotificationType`: `library_marked`, `library_viewed`, `ticket_comment_added`
+- `ScanStatus`: `pending`, `clean`, `rejected` (see Upload checks)
+- `NotificationType`: `library_marked`, `library_viewed`, `ticket_comment_added`, `upload_rejected`
 - `SupportTicketStatus`: `open`, `closed`
-- `AuditLogType`: `user_created`, `user_activated`, `user_deactivated`, `user_reactivated`, `user_deleted`, `password_changed`, `password_set_by_admin`, `login_backend`, `login_frontend`, `login_failed`, `library_created`, `library_edited`, `library_deleted`, `library_finished`, `library_downloaded`, `picture_uploaded`, `picture_deleted`, `picture_downloaded`, `gdpr_export`, `activation_token_resent`, `video_uploaded`, `video_deleted`, `video_downloaded`, `worker_job_retried`, `worker_job_discarded`
+- `AuditLogType`: `user_created`, `user_activated`, `user_deactivated`, `user_reactivated`, `user_deleted`, `password_changed`, `password_set_by_admin`, `login_backend`, `login_frontend`, `login_failed`, `library_created`, `library_edited`, `library_deleted`, `library_finished`, `library_downloaded`, `picture_uploaded`, `picture_deleted`, `picture_downloaded`, `gdpr_export`, `activation_token_resent`, `video_uploaded`, `video_deleted`, `video_downloaded`, `worker_job_retried`, `worker_job_discarded`, `upload_rejected`
 
 ### Tables
 
@@ -318,13 +320,13 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 
 The `watermark_run_*` columns hold the progress of the last watermark run (see Photo processing); `Library.watermark_run_state()` returns `{total, done, failed, active}` (`done + failed` clamped to `total`) or `None` before the first run, served as `watermark_run` by the library endpoints.
 
-**images** — `id, uuid (unique, indexed), library_id FK, s3_key, original_filename, content_type, size, width, height, customer_state (CustomerState, default none), is_external, created_at, deleted_at, processing_status (ImageProcessingStatus, server default ready)`
+**images** — `id, uuid (unique, indexed), library_id FK, s3_key, original_filename, content_type, size, width, height, customer_state (CustomerState, default none), is_external, created_at, deleted_at, processing_status (ImageProcessingStatus, server default ready), scan_status (ScanStatus, server default clean; uploads start pending), scan_reason (reason code of a rejection)`
 
 `processing_status` is `processing` from the upload until the `photo` worker has written the thumbnail and the preview (`ready`), or `failed` after the last run. Rows created any other way (and all rows older than the photo worker) are `ready`.
 
-`Image.storage_path(variant)` builds the full S3 key: `photos/{photographer_id}/{library_id}/{variant}/{uuid}.{ext}` where variant is `originals`, `previews`, or `thumbs`.
+`Image.storage_path(variant)` builds the full S3 key: `photos/{photographer_id}/{library_id}/{variant}/{uuid}.{ext}` where variant is `originals`, `previews`, `thumbs` or `quarantine` (original of a rejected upload).
 
-**videos** — `id, uuid (unique, indexed), library_id FK, s3_key, original_filename, content_type, size, width, height, duration_ms, video_codec, audio_codec, bitrate, processing_status (VideoProcessingStatus, default uploading), hevc_warning, customer_state (CustomerState, default none), is_external, created_at, deleted_at`
+**videos** — `id, uuid (unique, indexed), library_id FK, s3_key, original_filename, content_type, size, width, height, duration_ms, video_codec, audio_codec, bitrate, processing_status (VideoProcessingStatus, default uploading), hevc_warning, customer_state (CustomerState, default none), is_external, created_at, deleted_at, scan_status (ScanStatus, server default clean; init starts pending), scan_reason`
 
 `Video.storage_path(variant)` builds `photos/{photographer_id}/{library_id}/originals/{uuid}.{ext}` or `.../thumbs/{uuid}.jpg`. There is no `previews` variant: originals are served for streaming and thumbnails are always JPEG.
 
@@ -426,6 +428,7 @@ f"photos/{photographer_id}/{library_id}/originals/{uuid}.{ext}"
 f"photos/{photographer_id}/{library_id}/previews/{uuid}.{ext}"   # watermarked
 f"photos/{photographer_id}/{library_id}/thumbs/{uuid}.{ext}"     # 600px longest side
 f"photos/{photographer_id}/{library_id}/covers/cover-{8 hex}.jpg"  # library cover (640x400), fresh key per run
+f"photos/{photographer_id}/{library_id}/quarantine/{uuid}.{ext}"   # original of a rejected upload (see Upload checks)
 
 # Access rules
 # - Originals: NEVER served to customers, no signed URLs issued
@@ -489,6 +492,18 @@ Jobs are enqueued by the backend and run by separate worker pods. Queue and resu
 - **Chart:** worker pods and the cleanup CronJobs read the reduced Secret `<fullname>-worker` (`charts/lumios/templates/worker-secret.yaml`: database, Redis, S3, Brevo, Sentry; no Google client secret, no backup keys; `SECRET_KEY`/`JWT_SECRET` are placeholders derived by sha256, so a worker task must never sign anything the backend verifies). Backend, worker and cleanup containers run with `readOnlyRootFilesystem` and a size-limited `emptyDir` at `/tmp` (`tmpSizeLimit` in `values.yaml`; the video worker's must exceed `backend.maxVideoFileSize`); the image's `/app` belongs to root.
 - **Local dev:** `podman-compose up` starts `worker-default`, `worker-video`, `worker-photo` and `worker-export`; inspect jobs with `podman exec -it lumios-worker-video /usr/bin/python3 -m procrastinate --app=worker.worker_app shell` (`list_jobs`, `retry <id>`).
 - **Schema and upgrades:** the queue tables are created by an Alembic revision that calls `migrations/procrastinate_schema.py::ensure_schema(bind, "<procrastinate migration version>")`. The helper records the applied version in `procrastinate_schema_version` and replays the library's SQL migrations up to that version. `procrastinate[psycopg]` is pinned exactly in `pyproject.toml`; **a bump needs a new Alembic revision** calling `ensure_schema` with the new highest version in `procrastinate/sql/migrations/` (the `pre` and `post` scripts of a version run together in the migrate Job, which is fine while no new pod runs; a later upgrade that ships `pre`/`post` scripts may need the two-step procedure of the Procrastinate docs for rolling workers). `procrastinate_*` tables are excluded from Alembic autogenerate (`include_object`). Migration files run inside the Alembic transaction, so `ensure_schema` strips `CONCURRENTLY` from their `CREATE`/`DROP INDEX` statements (never from `schema.sql`); `tests/test_procrastinate_schema.py` fails when the highest `PROCRASTINATE_VERSION` in `migrations/versions/` lags the installed library, and Renovate never automerges procrastinate (label `needs-schema-revision`).
+
+### Upload checks
+
+Every photo and video upload gets a structural check in the worker (#523, owner decision of 2026-12-02): no virus scanner, no content moderation, no external service, so the privacy policy and AVV are unchanged. `services/scan.py` holds the pure checks (they return a `ScanResult` verdict) and the quarantine helpers.
+
+- **Status:** `images.scan_status` / `videos.scan_status` is `pending` for new uploads (`process_and_store_image`, `init_video_upload`), `clean` after the check, `rejected` with a `scan_reason` code. Rows that existed before (and rows created elsewhere) are `clean` (server default).
+- **Photos** (`process_photo`, before the preview; also within a watermark run while the photo is still `pending`, never again once `clean`): magic bytes of the stored object and Pillow's format against `content_type` (`type_mismatch`), header over `MAX_IMAGE_PIXELS` (`too_many_pixels`), Pillow's bomb guard firing while decoding, warnings as errors (`decompression_bomb`), any decoder error of a full `load()` (`undecodable`). The upload request already ran `validate_upload` (magic bytes, pixel limit, `verify()`, metadata stripping); the worker adds the full decode. The original is not rewritten; customers only get the re-encoded preview and thumbnail (or the original with `use_original_as_preview`).
+- **Videos** (`process_video`, before the thumbnail): the first 16 bytes against the declared type (ISO BMFF box `ftyp`/`moov`/`mdat`/`wide`/`free`/`skip`/`pnot` at offset 4 for MP4/MOV/M4V, EBML magic for WebM: `type_mismatch`), the `Input #0, <demuxer>` line of the `ffmpeg -i` call (only `mov,mp4,m4a,3gp,3g2,mj2` and `matroska,webm`, else `format_not_allowed`; ffmpeg runs with `-format_whitelist` of these names, so another format gets no such line) and a `Stream #0:n: Video:` line (`no_video_stream`). Every ffmpeg call has `-protocol_whitelist file -format_whitelist …` before `-i`.
+- **Rejected:** `quarantine_image` / `quarantine_video` copy the original to the `quarantine/` variant, commit `scan_status=rejected`, `scan_reason`, `processing_status=failed`, an `upload_rejected` audit entry (related object = image/video uuid) and an `upload_rejected` notification for the owner (related object = library uuid), then delete original, preview and thumbnail (a failed delete is only logged). The job succeeds: a verdict is final. Rejected files are never listed for customers, not counted by finish, not used for covers or watermark runs; the photographer sees a rejected tile with the translated reason (`media.rejected.<reason>`, no URLs) and can delete it; `/admin/workers` lists the 100 newest under **Rejected uploads**; `purge-deleted-accounts` deletes the quarantine copy.
+- **Downloads:** only `clean` files. A single download of a `pending` file is 409 `File is still being checked`, the ZIP leaves pending files out (404 `Library has no media` if nothing is left), and the public media list has `download_url: null` until the file is `clean`. Previews stay visible while pending (owner decision).
+- **Checker errors** (S3, ffmpeg timeout, `MemoryError`) are not verdicts: they propagate and the job is retried by `PHOTO_RETRY`/`VIDEO_RETRY`. After the last run the file is `processing_status=failed` but stays `pending` (download blocked, never `rejected`); an admin Retry on `/admin/workers` checks it again. There is no setting for this: the owner fixed the behaviour. There is no periodic re-check.
+- **Options not chosen** (figures from the issue, unverified): ClamAV `clamd` (signatures, about 1 GB RAM on a shared 8 GB node, catches classic malware, rare in photos), cloud moderation APIs (photos leave our infrastructure: DPA + privacy policy), self-hosted NSFW classifiers (RAM/CPU, false positives), hash lists such as PhotoDNA (restricted to approved organisations), Cloudflare's CSAM tool (does not see presigned S3 URLs).
 
 ### Mail languages
 
@@ -606,13 +621,13 @@ GET  /api/v1/public/libraries/<uuid>                # Get library + image metada
 PATCH /api/v1/public/libraries/<uuid>/images/<image_uuid>/state  # Set customer state (liked/none)
 PATCH /api/v1/public/libraries/<uuid>/videos/<video_uuid>/state  # Set customer state (liked/none)
 POST /api/v1/public/libraries/<uuid>/finish          # Mark selection complete
-GET  /api/v1/public/libraries/<uuid>/images/<id>/download  # Download original (if enabled)
-GET  /api/v1/public/libraries/<uuid>/download        # Stream all images and videos as ZIP (if enabled); one `library_downloaded` audit row per ZIP
+GET  /api/v1/public/libraries/<uuid>/images/<id>/download  # Download original (if enabled; 409 while the upload check is pending)
+GET  /api/v1/public/libraries/<uuid>/download        # Stream all images and videos as ZIP (if enabled; only files that passed the upload check); one `library_downloaded` audit row per ZIP
 POST /api/v1/public/libraries/<uuid>/images          # Customer image upload (if public_upload_enabled)
 POST /api/v1/public/libraries/<uuid>/videos/init     # Customer video upload: presigned PUT URL
 POST /api/v1/public/libraries/<uuid>/videos/<video_uuid>/finalize  # Customer video upload: finalize
 GET  /api/v1/public/libraries/<uuid>/videos/<video_uuid>           # Video metadata / status
-GET  /api/v1/public/libraries/<uuid>/videos/<video_uuid>/download  # Download video original (if enabled)
+GET  /api/v1/public/libraries/<uuid>/videos/<video_uuid>/download  # Download video original (if enabled; 409 while the upload check is pending)
 GET  /api/v1/public/registration_status              # Check if registration is open
 POST /api/v1/public/waitlist                         # Join waitlist
 POST /api/v1/public/client-errors                    # Report frontend errors
@@ -648,7 +663,7 @@ GET  /admin/feedback
 POST /admin/feedback/<feedback_id>/note
 GET/POST /admin/notify_agb
 GET  /admin/system                                  # Build info, dependency checks, job recency, Backups section
-GET  /admin/workers                                 # Queue counts, worker pods, running + failed + finished jobs (?pipeline=, ?task= filter the finished list)
+GET  /admin/workers                                 # Queue counts, worker pods, running + failed + finished jobs (?pipeline=, ?task= filter the finished list), rejected uploads
 POST /admin/workers/jobs/<id>/retry                 # Queue a failed job again (audit worker_job_retried)
 POST /admin/workers/jobs/<id>/discard               # Delete a failed job (audit worker_job_discarded)
 GET  /admin/auditlogs
@@ -716,6 +731,7 @@ tests/
 ├── test_procrastinate_schema.py
 ├── test_quota.py
 ├── test_redis_client.py
+├── test_scan.py              # services/scan.py: photo/video checks, quarantine, the check in process_photo/process_video
 ├── test_security.py
 ├── test_sentry.py
 ├── test_storage.py
