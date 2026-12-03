@@ -257,6 +257,7 @@ Also read in `backend/app/config.py`, `backend/entrypoint.py` or `services/stora
 | `PASSWORD_HASHER_PARALLELISM` | `4` | Argon2id parallelism |
 | `RATELIMIT_ENABLED` | `true` | Rate limiter switch; only disabled in tests |
 | `GUNICORN_WORKERS` | `2*cpu+1` | Gunicorn worker count |
+| `GUNICORN_THREADS` | `4` | Threads per Gunicorn worker (`gthread`; Helm: `backend.gunicornThreads`). `--timeout 60` is then only the worker heartbeat timeout, not a per-request limit, so a long ZIP download is not killed; keep threads ≤ the SQLAlchemy pool per process (3 + 3) |
 | `STORAGE_STARTUP_CHECK` | `true` | Read by `entrypoint.py`: only `false`/`0`/`no` skips it, any other value runs `flask check-storage` before Gunicorn and exit 1 when the bucket is missing or unreachable. The app never creates a bucket. With `DEBUG=true` the check also sets the dev bucket CORS rule, so skipping it skips that too |
 | `SEED_TEST_DATA` | unset | `true` makes the entrypoint run `flask seed-test-data` (needs `DEBUG=true`) |
 | `SQLALCHEMY_TRACK_MODIFICATIONS` | `false` | Flask-SQLAlchemy modification tracking |
@@ -295,7 +296,7 @@ User                --> AuditLog                # append-only
 - `ImageProcessingStatus`: `processing`, `ready`, `failed`
 - `NotificationType`: `library_marked`, `library_viewed`, `ticket_comment_added`
 - `SupportTicketStatus`: `open`, `closed`
-- `AuditLogType`: `user_created`, `user_activated`, `user_deactivated`, `user_reactivated`, `user_deleted`, `password_changed`, `password_set_by_admin`, `login_backend`, `login_frontend`, `login_failed`, `library_created`, `library_edited`, `library_deleted`, `library_finished`, `picture_uploaded`, `picture_deleted`, `picture_downloaded`, `gdpr_export`, `activation_token_resent`, `video_uploaded`, `video_deleted`, `video_downloaded`, `worker_job_retried`, `worker_job_discarded`
+- `AuditLogType`: `user_created`, `user_activated`, `user_deactivated`, `user_reactivated`, `user_deleted`, `password_changed`, `password_set_by_admin`, `login_backend`, `login_frontend`, `login_failed`, `library_created`, `library_edited`, `library_deleted`, `library_finished`, `library_downloaded`, `picture_uploaded`, `picture_deleted`, `picture_downloaded`, `gdpr_export`, `activation_token_resent`, `video_uploaded`, `video_deleted`, `video_downloaded`, `worker_job_retried`, `worker_job_discarded`
 
 ### Tables
 
@@ -604,7 +605,7 @@ PATCH /api/v1/public/libraries/<uuid>/images/<image_uuid>/state  # Set customer 
 PATCH /api/v1/public/libraries/<uuid>/videos/<video_uuid>/state  # Set customer state (liked/none)
 POST /api/v1/public/libraries/<uuid>/finish          # Mark selection complete
 GET  /api/v1/public/libraries/<uuid>/images/<id>/download  # Download original (if enabled)
-GET  /api/v1/public/libraries/<uuid>/download        # Stream all images as ZIP (if enabled)
+GET  /api/v1/public/libraries/<uuid>/download        # Stream all images and videos as ZIP (if enabled); one `library_downloaded` audit row per ZIP
 POST /api/v1/public/libraries/<uuid>/images          # Customer image upload (if public_upload_enabled)
 POST /api/v1/public/libraries/<uuid>/videos/init     # Customer video upload: presigned PUT URL
 POST /api/v1/public/libraries/<uuid>/videos/<video_uuid>/finalize  # Customer video upload: finalize
