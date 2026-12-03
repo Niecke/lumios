@@ -63,11 +63,30 @@ class TestNoRedis:
         with patch.object(mod, "get_redis", return_value=None):
             mod.cache_delete("key")
 
-    def test_cache_delete_pattern_noop(self):
+    def test_cache_version_returns_zero(self):
         import services.redis_client as mod
 
         with patch.object(mod, "get_redis", return_value=None):
-            mod.cache_delete_pattern("prefix:*")
+            assert mod.cache_version("ver") == 0
+
+    def test_cache_bump_version_noop(self):
+        import services.redis_client as mod
+
+        with patch.object(mod, "get_redis", return_value=None):
+            mod.cache_bump_version("ver")
+
+    def test_cache_delete_indexed_noop(self):
+        import services.redis_client as mod
+
+        with patch.object(mod, "get_redis", return_value=None):
+            mod.cache_delete_indexed("idx")
+
+    def test_public_library_cache_key_uses_version_zero(self):
+        import services.redis_client as mod
+
+        with patch.object(mod, "get_redis", return_value=None):
+            assert mod.public_library_cache_key("abc", 2, 50) == "public:library:abc:v0:p2:s50"
+            mod.invalidate_public_library_cache("abc")
 
 
 # ---------------------------------------------------------------------------
@@ -141,27 +160,125 @@ class TestWithRedis:
             mod.cache_delete("mykey")
             mock_r.delete.assert_called_once_with("mykey")
 
-    def test_cache_delete_pattern_scans_and_deletes(self):
+    def test_cache_version_miss_returns_zero(self):
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
-        # Simulate a single SCAN iteration that returns keys, then cursor 0
-        mock_r.scan.return_value = (0, ["prefix:a", "prefix:b"])
+        mock_r.get.return_value = None
 
         with patch.object(mod, "get_redis", return_value=mock_r):
-            mod.cache_delete_pattern("prefix:*")
-            mock_r.scan.assert_called_once_with(0, match="prefix:*", count=100)
-            mock_r.delete.assert_called_once_with("prefix:a", "prefix:b")
+            assert mod.cache_version("ver") == 0
+            mock_r.get.assert_called_once_with("ver")
 
-    def test_cache_delete_pattern_handles_exception(self):
+    def test_cache_version_hit_returns_int(self):
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
-        mock_r.scan.side_effect = ConnectionError("Redis down")
+        mock_r.get.return_value = b"3"
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.cache_version("ver") == 3
+
+    def test_cache_version_read_error_returns_none(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.get.side_effect = ConnectionError("Redis down")
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.cache_version("ver") is None
+
+    def test_public_library_cache_key_none_on_version_read_error(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.get.side_effect = ConnectionError("Redis down")
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.public_library_cache_key("abc", 1, 100) is None
+
+    def test_cache_bump_version_runs_atomic_script(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+
+        with patch.object(mod, "get_redis", return_value=mock_r), patch.object(
+            mod, "time"
+        ) as fake_time:
+            fake_time.time.return_value = 1700000000.123
+            mod.cache_bump_version("ver", ttl=600)
+            mock_r.eval.assert_called_once_with(
+                mod._BUMP_VERSION_LUA, 1, "ver", 600, 1700000000123
+            )
+            mock_r.scan.assert_not_called()
+        # a new counter is seeded with the time, never restarted at 1
+        assert "INCR" in mod._BUMP_VERSION_LUA
+        assert "SET" in mod._BUMP_VERSION_LUA
+        assert "EXPIRE" in mod._BUMP_VERSION_LUA
+
+    def test_cache_bump_version_handles_exception(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.eval.side_effect = ConnectionError("Redis down")
 
         with patch.object(mod, "get_redis", return_value=mock_r):
             # Should not raise
-            mod.cache_delete_pattern("prefix:*")
+            mod.cache_bump_version("ver")
+
+    def test_cache_delete_indexed_runs_atomic_script(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            mod.cache_delete_indexed("wp:7:index")
+            mock_r.eval.assert_called_once_with(
+                mod._DELETE_INDEXED_LUA, 1, "wp:7:index"
+            )
+            # members are read and deleted inside the script, not client-side
+            mock_r.zrange.assert_not_called()
+            mock_r.delete.assert_not_called()
+            mock_r.scan.assert_not_called()
+        assert "ZRANGE" in mod._DELETE_INDEXED_LUA
+        assert "DEL" in mod._DELETE_INDEXED_LUA
+
+    def test_cache_delete_indexed_handles_exception(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.eval.side_effect = ConnectionError("Redis down")
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            # Should not raise
+            mod.cache_delete_indexed("wp:7:index")
+
+    def test_public_library_cache_key_contains_version(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+        mock_r.get.return_value = b"4"
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            key = mod.public_library_cache_key("abc", 1, 100)
+            mock_r.get.assert_called_once_with("public:library:abc:ver")
+        assert key == "public:library:abc:v4:p1:s100"
+
+    def test_invalidate_public_library_cache_bumps_version(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+
+        with patch.object(mod, "get_redis", return_value=mock_r):
+            mod.invalidate_public_library_cache("abc")
+            args = mock_r.eval.call_args.args
+            assert args[:4] == (
+                mod._BUMP_VERSION_LUA,
+                1,
+                "public:library:abc:ver",
+                mod.PUBLIC_LIBRARY_CACHE_VERSION_TTL,
+            )
+        assert mod.PUBLIC_LIBRARY_CACHE_VERSION_TTL > 300
 
     def test_cache_set_string_value(self):
         """cache_set should handle plain string values (e.g. presigned URLs)."""

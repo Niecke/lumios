@@ -21,7 +21,7 @@ from services.audit import write_audit_log
 from services import storage
 from services.covers import enqueue_library_cover
 from services.metrics import record_upload
-from services.redis_client import cache_delete, cache_delete_pattern
+from services.redis_client import cache_delete, cache_delete_indexed, invalidate_public_library_cache
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +68,7 @@ _ORIENTATION_SWAPS_AXES = frozenset({5, 6, 7, 8})
 
 def invalidate_watermark_previews(library_id: int) -> None:
     """Drop all cached watermark previews (and their index) of a library."""
-    cache_delete_pattern(f"watermark_preview:{library_id}:*")
+    cache_delete_indexed(f"watermark_preview:{library_id}:index")
 
 
 class ImageTooLargeError(ValueError):
@@ -671,7 +671,7 @@ def process_and_store_image(
         related_object_id=image.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     invalidate_watermark_previews(library.id)
     cache_delete(f"user:storage:{owner.id}")
     if not enqueue_process_photo(image.id):
@@ -830,7 +830,7 @@ def process_photo(image_id: int, run_id: str | None = None) -> None:
 
     image.processing_status = ImageProcessingStatus.ready
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     invalidate_watermark_previews(library.id)
     enqueue_library_cover(library.id)
 

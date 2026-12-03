@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from services import storage
 from services.covers import enqueue_library_cover
 from services.quota import check_upload_allowed
-from services.redis_client import cache_delete, cache_delete_pattern
+from services.redis_client import cache_delete, invalidate_public_library_cache
 from services.images import (
     invalidate_watermark_previews,
     validate_upload,
@@ -255,7 +255,7 @@ def delete_image(library_id: int, image_id: int):
         related_object_id=image.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     invalidate_watermark_previews(library.id)
     cache_delete(f"user:storage:{user_id}")
     enqueue_library_cover(library.id)
