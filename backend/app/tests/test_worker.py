@@ -1695,3 +1695,73 @@ def test_get_flask_app_is_built_once_across_threads(monkeypatch):
 
     assert len(calls) == 1
     assert results[0] is results[1]
+
+
+class TestUploadCheckInTheQueue:
+    """#523: a verdict ends the job successfully, a checker error is retried and
+    leaves the file pending (download blocked), never rejected."""
+
+    def test_rejected_video_job_succeeds_without_retry(self, video, storage):
+        from models import ScanStatus
+
+        video.scan_status = ScanStatus.pending
+        db.session.commit()
+        storage.iter_object_chunks.return_value = iter([b"\x89PNG\r\n\x1a\n not a video"])
+        finalize_video_upload(video)
+
+        with patch("services.scan.storage"):
+            _run_worker("video")
+
+        (job,) = [j for j in _jobs() if j["task_name"] == "process_video"]
+        assert job["status"] == "succeeded"
+        assert job["attempts"] == 1
+        done = _reload(video)
+        assert done.scan_status == ScanStatus.rejected
+        assert done.scan_reason == "type_mismatch"
+        assert done.processing_status == VideoProcessingStatus.failed
+
+    def test_exhausted_video_retries_keep_the_video_pending(self, video, storage, probe):
+        from models import ScanStatus
+
+        video.scan_status = ScanStatus.pending
+        db.session.commit()
+        storage.iter_object_chunks.side_effect = OSError("storage down")
+        finalize_video_upload(video)
+
+        for _ in range(worker.VIDEO_MAX_RUNS):
+            _run_worker("video")
+            _make_due()
+
+        done = _reload(video)
+        assert done.processing_status == VideoProcessingStatus.failed
+        assert done.scan_status == ScanStatus.pending
+
+    def test_exhausted_photo_retries_keep_the_photo_pending(self, video):
+        from models import ImageProcessingStatus, ScanStatus
+        from services.images import enqueue_process_photo
+
+        img = Image(
+            library_id=video.library_id,
+            s3_key="p.jpg",
+            original_filename="p.jpg",
+            content_type="image/jpeg",
+            size=10,
+            processing_status=ImageProcessingStatus.processing,
+            scan_status=ScanStatus.pending,
+        )
+        db.session.add(img)
+        db.session.commit()
+        image_id = img.id
+        assert enqueue_process_photo(image_id)
+
+        with patch("services.images.storage") as st:
+            st.get_object_bytes.side_effect = OSError("storage down")
+            for _ in range(worker.PHOTO_MAX_RUNS):
+                _run_worker("photo")
+                _make_due()
+
+        (job,) = [j for j in _jobs() if j["task_name"] == "process_photo"]
+        assert job["status"] == "failed"
+        done = db.session.get(Image, image_id)
+        assert done.processing_status == ImageProcessingStatus.failed
+        assert done.scan_status == ScanStatus.pending

@@ -635,7 +635,8 @@ class TestExtractVideoInfo:
         _, run = self._run(frames={1: _jpeg()})
 
         probe, *extracts = run.calls
-        assert probe[:3] == ["/usr/bin/ffmpeg", "-i", "/tmp/in.mp4"]
+        assert probe[0] == "/usr/bin/ffmpeg"
+        assert probe[probe.index("-i") + 1] == "/tmp/in.mp4"
         assert len(extracts) == 1
         assert extracts[0][extracts[0].index("-ss") + 1] == "1"
 

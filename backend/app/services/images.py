@@ -16,7 +16,7 @@ from sqlalchemy import func, select, update
 
 import piexif
 
-from models import db, Image, ImageProcessingStatus, Library, AuditLogType
+from models import db, Image, ImageProcessingStatus, Library, AuditLogType, ScanStatus
 from services.audit import write_audit_log
 from services import storage
 from services.storage import sanitize_filename
@@ -658,6 +658,7 @@ def process_and_store_image(
         height=height,
         is_external=is_external,
         processing_status=ImageProcessingStatus.processing,
+        scan_status=ScanStatus.pending,
     )
     db.session.add(image)
     db.session.flush()
@@ -779,13 +780,18 @@ def _build_thumbnail(pil_img: PilImage.Image) -> io.BytesIO:
 def process_photo(image_id: int, run_id: str | None = None) -> None:
     """Build the thumbnail and the watermarked preview of one photo (worker body).
 
-    Idempotent: without ``run_id`` a ``ready`` image is left alone; within a
-    watermark run the preview is rewritten under the same key. A deleted or
-    missing image (or library) returns quietly. Errors propagate so the job is
-    retried. Needs an app context.
+    A ``pending`` photo is checked first (services.scan): a rejected one is
+    quarantined and the job ends without derivatives; a clean one becomes
+    ``clean`` together with ``ready``. Idempotent: without ``run_id`` a
+    ``ready`` image is left alone; within a watermark run the preview is
+    rewritten under the same key. A deleted, missing or rejected image (or a
+    deleted library) returns quietly. Errors propagate so the job is retried.
+    Needs an app context.
     """
     image = db.session.get(Image, image_id)
     if image is None or image.deleted_at is not None:
+        return
+    if image.scan_status == ScanStatus.rejected:
         return
     library = db.session.get(Library, image.library_id)
     if library is None or library.deleted_at is not None:
@@ -796,6 +802,15 @@ def process_photo(image_id: int, run_id: str | None = None) -> None:
 
     user_id = library.user_id
     original_data = storage.get_object_bytes(image.storage_path("originals", user_id=user_id))
+    if image.scan_status == ScanStatus.pending:
+        # Imported here: services.scan imports this module.
+        from services.scan import quarantine_image, scan_image_bytes
+
+        verdict = scan_image_bytes(original_data, image.content_type)
+        if not verdict.ok:
+            del original_data
+            quarantine_image(image, library, verdict.reason)
+            return
     pil_img = None
     logo = None
     try:
@@ -826,6 +841,7 @@ def process_photo(image_id: int, run_id: str | None = None) -> None:
     storage.upload_fileobj(preview_buf, image.storage_path("previews", user_id=user_id), "image/jpeg")
 
     image.processing_status = ImageProcessingStatus.ready
+    image.scan_status = ScanStatus.clean
     db.session.commit()
     invalidate_public_library_cache(library.uuid)
     invalidate_watermark_previews(library.id)
@@ -897,9 +913,12 @@ def uncount_watermark_run_failure(library_id: int, run_id: str) -> bool:
 
 
 def _image_count(library_id: int) -> int:
+    """Photos a watermark run covers: not deleted, not rejected (no preview)."""
     return db.session.scalar(
         select(func.count(Image.id)).where(
-            Image.library_id == library_id, Image.deleted_at.is_(None)
+            Image.library_id == library_id,
+            Image.deleted_at.is_(None),
+            Image.scan_status != ScanStatus.rejected,
         )
     ) or 0
 
@@ -985,7 +1004,11 @@ def apply_library_watermark(library_id: int, run_id: str) -> int:
     image_ids = list(
         db.session.execute(
             select(Image.id)
-            .where(Image.library_id == library_id, Image.deleted_at.is_(None))
+            .where(
+                Image.library_id == library_id,
+                Image.deleted_at.is_(None),
+                Image.scan_status != ScanStatus.rejected,
+            )
             .order_by(Image.id)
         ).scalars()
     )
