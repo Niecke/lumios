@@ -111,21 +111,36 @@ def list_images(library_id: int):
     total = _media_count(library_id)
     items = _media_page(library_id, (page - 1) * page_size, page_size)
 
+    # Collect every URL of the page first: one cache MGET + one pipelined write.
+    requests = []
+    for media_type, obj in items:
+        if media_type == "photo":
+            variants = ("originals", "previews", "thumbs")
+        elif obj.processing_status == VideoProcessingStatus.ready:
+            variants = ("originals", "thumbs")
+        else:
+            continue
+        requests.extend((obj.storage_path(v, user_id=user_id), None) for v in variants)
+    urls = storage.presign_many(requests)
+
+    def url(obj, variant):
+        return urls[(obj.storage_path(variant, user_id=user_id), None)]
+
     media_dicts = []
     for media_type, obj in items:
         if media_type == "photo":
             media_dicts.append(
                 obj.to_dict(
-                    original_url=storage.get_presigned_url(obj.storage_path("originals", user_id=user_id)),
-                    preview_url=storage.get_presigned_url(obj.storage_path("previews", user_id=user_id)),
-                    thumb_url=storage.get_presigned_url(obj.storage_path("thumbs", user_id=user_id)),
+                    original_url=url(obj, "originals"),
+                    preview_url=url(obj, "previews"),
+                    thumb_url=url(obj, "thumbs"),
                 )
             )
         else:
             orig_url = thumb_url = None
             if obj.processing_status == VideoProcessingStatus.ready:
-                orig_url = storage.get_presigned_url(obj.storage_path("originals", user_id=user_id))
-                thumb_url = storage.get_presigned_url(obj.storage_path("thumbs", user_id=user_id))
+                orig_url = url(obj, "originals")
+                thumb_url = url(obj, "thumbs")
             media_dicts.append(obj.to_dict(original_url=orig_url, thumb_url=thumb_url))
 
     return jsonify(

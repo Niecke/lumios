@@ -145,13 +145,38 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
     )
 
     preview_variant = "originals" if library.use_original_as_preview else "previews"
-    media_dicts = []
+    owner_id = library.user_id
 
+    # Collect every URL of the page first: one cache MGET + one pipelined write.
+    requests = []
     for row in rows:
         if row.media_type == "photo":
             img = images_by_id.get(row.id)
             if not img:
                 continue
+            preview_path = img.storage_path(preview_variant, user_id=owner_id)
+            requests.append((preview_path, None))
+            requests.append((img.storage_path("thumbs", user_id=owner_id), None))
+            if library.download_enabled:
+                requests.append((preview_path, img.original_filename))
+        else:
+            vid = videos_by_id.get(row.id)
+            if not vid or vid.processing_status != VideoProcessingStatus.ready:
+                continue
+            orig_path = vid.storage_path("originals", user_id=owner_id)
+            requests.append((orig_path, None))
+            requests.append((vid.storage_path("thumbs", user_id=owner_id), None))
+            if library.download_enabled:
+                requests.append((orig_path, vid.original_filename))
+    urls = storage.presign_many(requests)
+
+    media_dicts = []
+    for row in rows:
+        if row.media_type == "photo":
+            img = images_by_id.get(row.id)
+            if not img:
+                continue
+            preview_path = img.storage_path(preview_variant, user_id=owner_id)
             media_dicts.append(
                 {
                     "uuid": img.uuid,
@@ -160,14 +185,10 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
                     "height": img.height,
                     "media_type": "photo",
                     "customer_state": img.customer_state.value,
-                    "preview_url": storage.get_presigned_url(
-                        img.storage_path(preview_variant, user_id=library.user_id)
-                    ),
-                    "thumb_url": storage.get_presigned_url(img.storage_path("thumbs", user_id=library.user_id)),
+                    "preview_url": urls[(preview_path, None)],
+                    "thumb_url": urls[(img.storage_path("thumbs", user_id=owner_id), None)],
                     "download_url": (
-                        storage.get_presigned_download_url(
-                            img.storage_path(preview_variant, user_id=library.user_id), img.original_filename
-                        )
+                        urls[(preview_path, img.original_filename)]
                         if library.download_enabled
                         else None
                     ),
@@ -178,9 +199,10 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
             if not vid:
                 continue
             orig_url = thumb_url = None
+            orig_path = vid.storage_path("originals", user_id=owner_id)
             if vid.processing_status == VideoProcessingStatus.ready:
-                orig_url = storage.get_presigned_url(vid.storage_path("originals", user_id=library.user_id))
-                thumb_url = storage.get_presigned_url(vid.storage_path("thumbs", user_id=library.user_id))
+                orig_url = urls[(orig_path, None)]
+                thumb_url = urls[(vid.storage_path("thumbs", user_id=owner_id), None)]
             media_dicts.append(
                 {
                     "uuid": vid.uuid,
@@ -195,9 +217,7 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
                     "preview_url": orig_url,
                     "thumb_url": thumb_url,
                     "download_url": (
-                        storage.get_presigned_download_url(
-                            vid.storage_path("originals", user_id=library.user_id), vid.original_filename
-                        )
+                        urls[(orig_path, vid.original_filename)]
                         if library.download_enabled and orig_url
                         else None
                     ),
