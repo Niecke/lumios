@@ -42,14 +42,17 @@ def login_password(email: str, password: str, ip: str | None = None) -> User:
     user = db.session.execute(select(User).filter_by(email=email)).scalar_one_or_none()
 
     if user and user.deleted_at is None:
-        if user.activation_pending:
-            raise AuthError(
-                "Your account is not yet activated. Please check your email for the activation link.",
-                status=403,
-            )
-        if not user.active:
-            raise AuthError("Account is inactive", status=403)
+        # Check the password first: the account status is only revealed to
+        # someone who knows it, so a wrong password never tells pending or
+        # inactive accounts apart from unknown ones (#726).
         if user.verify_password(password):
+            if user.activation_pending:
+                raise AuthError(
+                    "Your account is not yet activated. Please check your email for the activation link.",
+                    status=403,
+                )
+            if not user.active:
+                raise AuthError("Account is inactive", status=403)
             current_app.logger.info("Login: %s", email, extra={"log_type": "audit"})
             user.last_login = datetime.now(timezone.utc)
             db.session.commit()
