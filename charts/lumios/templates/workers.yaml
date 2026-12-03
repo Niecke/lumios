@@ -1,6 +1,8 @@
 {{- /*
 Background workers, one Deployment per enabled pipeline (default, video, photo, export).
-Same image and credentials Secret as the backend, a different command. Jobs live
+Same image as the backend, a different command, and the reduced credentials
+Secret <fullname>-worker (worker-secret.yaml): no Google client secret, no
+backup keys and placeholder SECRET_KEY/JWT_SECRET. Jobs live
 in PostgreSQL, so a worker restart loses nothing: a job it was running is picked
 up again by the recovery task of the default worker (backend/app/worker.py).
 
@@ -13,6 +15,11 @@ restarted, one that is merely busy is left alone. /ready also needs the schema
 at or past the code's head, so a worker is not ready (and Helm's wait does not
 finish) until the migration has run.
 
+The root filesystem is read-only, so neither the code nor the venv can be
+changed at runtime; /tmp is a size-limited emptyDir (tmpSizeLimit). The video
+worker writes the whole upload there before ffmpeg reads it, so its limit must
+stay above backend.maxVideoFileSize: a full emptyDir evicts the pod.
+
 Prometheus metrics are served on the `metrics` port (metrics.port, default 9090),
 which does have a Service: the headless `-workers-metrics` Service at the end
 selects every worker pod through the pod-template label lumios.at/metrics: worker.
@@ -21,6 +28,7 @@ That label is not part of the Deployment selector, which is immutable.
 {{- $pw := required "postgres.password is required — generate one with `openssl rand -base64 24`" .Values.postgres.password }}
 {{- $secretKey := required "backend.secretKey is required — generate one with `openssl rand -hex 32`" .Values.backend.secretKey }}
 {{- $jwt := required "backend.jwtSecret is required — generate one with `openssl rand -hex 32`" .Values.backend.jwtSecret }}
+{{- $redisPw := required "redis.password is required — generate one with `openssl rand -hex 24`" .Values.redis.password }}
 {{- range $name, $worker := .Values.workers }}
 {{- if $worker.enabled }}
 ---
@@ -44,7 +52,8 @@ spec:
         app.kubernetes.io/component: worker-{{ $name }}
         lumios.at/metrics: worker
       annotations:
-        checksum/credentials: {{ printf "%s|%s|%s|%s|%s|%s|%s" $pw $secretKey $jwt $.Values.s3.accessKey $.Values.s3.secretKey $.Values.backend.mail.brevoApiKey $.Values.backend.google.clientSecret | sha256sum }}
+        # Covers what the worker Secret is derived from (worker-secret.yaml).
+        checksum/credentials: {{ printf "%s|%s|%s|%s|%s|%s|%s|%s" $pw $secretKey $jwt $redisPw $.Values.s3.accessKey $.Values.s3.secretKey $.Values.backend.mail.brevoApiKey $.Values.sentry.backendDsn | sha256sum }}
     spec:
       {{- include "lumios.podServiceAccount" (include "lumios.fullname" $) | nindent 6 }}
       {{- with (default $.Values.priorityClassName $worker.priorityClassName) }}
@@ -66,6 +75,7 @@ spec:
         - name: worker
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           image: {{ include "lumios.image" (list "backend" $.Values.backend.image) | quote }}
@@ -80,7 +90,7 @@ spec:
             - {{ $worker.concurrency | quote }}
           envFrom:
             - secretRef:
-                name: {{ include "lumios.fullname" $ }}-backend
+                name: {{ include "lumios.fullname" $ }}-worker
           env:
             {{- include "lumios.backendEnv" $ | nindent 12 }}
             # Migrations belong to the migrate Job (install) and hook (upgrade).
