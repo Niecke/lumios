@@ -179,66 +179,75 @@ class TestWithRedis:
         with patch.object(mod, "get_redis", return_value=mock_r):
             assert mod.cache_version("ver") == 3
 
-    def test_cache_version_handles_exception(self):
+    def test_cache_version_read_error_returns_none(self):
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
         mock_r.get.side_effect = ConnectionError("Redis down")
 
         with patch.object(mod, "get_redis", return_value=mock_r):
-            assert mod.cache_version("ver") == 0
+            assert mod.cache_version("ver") is None
 
-    def test_cache_bump_version_incr_and_expire(self):
+    def test_public_library_cache_key_none_on_version_read_error(self):
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
-        pipe = mock_r.pipeline.return_value
+        mock_r.get.side_effect = ConnectionError("Redis down")
 
         with patch.object(mod, "get_redis", return_value=mock_r):
+            assert mod.public_library_cache_key("abc", 1, 100) is None
+
+    def test_cache_bump_version_runs_atomic_script(self):
+        import services.redis_client as mod
+
+        mock_r = self._make_mock_redis()
+
+        with patch.object(mod, "get_redis", return_value=mock_r), patch.object(
+            mod, "time"
+        ) as fake_time:
+            fake_time.time.return_value = 1700000000.123
             mod.cache_bump_version("ver", ttl=600)
-            pipe.incr.assert_called_once_with("ver")
-            pipe.expire.assert_called_once_with("ver", 600)
-            pipe.execute.assert_called_once_with()
+            mock_r.eval.assert_called_once_with(
+                mod._BUMP_VERSION_LUA, 1, "ver", 600, 1700000000123
+            )
             mock_r.scan.assert_not_called()
+        # a new counter is seeded with the time, never restarted at 1
+        assert "INCR" in mod._BUMP_VERSION_LUA
+        assert "SET" in mod._BUMP_VERSION_LUA
+        assert "EXPIRE" in mod._BUMP_VERSION_LUA
 
     def test_cache_bump_version_handles_exception(self):
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
-        mock_r.pipeline.return_value.execute.side_effect = ConnectionError("Redis down")
+        mock_r.eval.side_effect = ConnectionError("Redis down")
 
         with patch.object(mod, "get_redis", return_value=mock_r):
             # Should not raise
             mod.cache_bump_version("ver")
 
-    def test_cache_delete_indexed_deletes_members_and_index(self):
+    def test_cache_delete_indexed_runs_atomic_script(self):
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
-        mock_r.zrange.return_value = [b"wp:7:a", b"wp:7:b"]
 
         with patch.object(mod, "get_redis", return_value=mock_r):
             mod.cache_delete_indexed("wp:7:index")
-            mock_r.zrange.assert_called_once_with("wp:7:index", 0, -1)
-            mock_r.delete.assert_called_once_with(b"wp:7:a", b"wp:7:b", "wp:7:index")
-            mock_r.scan.assert_not_called()
-
-    def test_cache_delete_indexed_empty_index_is_noop(self):
-        import services.redis_client as mod
-
-        mock_r = self._make_mock_redis()
-        mock_r.zrange.return_value = []
-
-        with patch.object(mod, "get_redis", return_value=mock_r):
-            mod.cache_delete_indexed("wp:7:index")
+            mock_r.eval.assert_called_once_with(
+                mod._DELETE_INDEXED_LUA, 1, "wp:7:index"
+            )
+            # members are read and deleted inside the script, not client-side
+            mock_r.zrange.assert_not_called()
             mock_r.delete.assert_not_called()
             mock_r.scan.assert_not_called()
+        assert "ZRANGE" in mod._DELETE_INDEXED_LUA
+        assert "DEL" in mod._DELETE_INDEXED_LUA
 
     def test_cache_delete_indexed_handles_exception(self):
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
-        mock_r.zrange.side_effect = ConnectionError("Redis down")
+        mock_r.eval.side_effect = ConnectionError("Redis down")
 
         with patch.object(mod, "get_redis", return_value=mock_r):
             # Should not raise
@@ -259,13 +268,15 @@ class TestWithRedis:
         import services.redis_client as mod
 
         mock_r = self._make_mock_redis()
-        pipe = mock_r.pipeline.return_value
 
         with patch.object(mod, "get_redis", return_value=mock_r):
             mod.invalidate_public_library_cache("abc")
-            pipe.incr.assert_called_once_with("public:library:abc:ver")
-            pipe.expire.assert_called_once_with(
-                "public:library:abc:ver", mod.PUBLIC_LIBRARY_CACHE_VERSION_TTL
+            args = mock_r.eval.call_args.args
+            assert args[:4] == (
+                mod._BUMP_VERSION_LUA,
+                1,
+                "public:library:abc:ver",
+                mod.PUBLIC_LIBRARY_CACHE_VERSION_TTL,
             )
         assert mod.PUBLIC_LIBRARY_CACHE_VERSION_TTL > 300
 

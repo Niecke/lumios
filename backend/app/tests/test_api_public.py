@@ -210,6 +210,14 @@ class _FakeRedis:
     def scan(self, *args, **kwargs):
         raise AssertionError("SCAN must not be used for cache invalidation")
 
+    def eval(self, script, numkeys, key, *args):
+        # Only the version bump script runs here (see cache_bump_version).
+        assert "INCR" in script
+        if key in self.data:
+            self.incr(key)
+        else:
+            self.data[key] = str(args[1]).encode()
+
     def pipeline(self):
         fake = self
 
@@ -251,15 +259,70 @@ class TestPublicLibraryCacheInvalidation:
                 json={"customer_state": "liked"},
             )
             assert res.status_code == 200
-            assert fake.data[f"public:library:{uuid}:ver"] == b"1"
+            version = int(fake.data[f"public:library:{uuid}:ver"])
+            assert version > 0
 
             fake.reads.clear()
             fresh = client.get(url).get_json()
 
-        assert f"public:library:{uuid}:v1:p1:s20" in fake.reads
-        assert f"public:library:{uuid}:v1:p1:s20" in fake.data
+        assert f"public:library:{uuid}:v{version}:p1:s20" in fake.reads
+        assert f"public:library:{uuid}:v{version}:p1:s20" in fake.data
         assert first["images"][0]["customer_state"] == "none"
         assert fresh["images"][0]["customer_state"] == "liked"
+
+    def test_expired_version_is_never_reused(
+        self, client, public_library, image_in_library
+    ):
+        fake = _FakeRedis()
+        uuid = public_library.uuid
+        url = f"{BASE}/libraries/{uuid}"
+        ver_key = f"public:library:{uuid}:ver"
+        with patch("services.redis_client.get_redis", return_value=fake), patch(
+            "services.storage.get_presigned_url", return_value="http://example.com/img"
+        ), patch("services.redis_client.time") as fake_time:
+            fake_time.time.side_effect = [1000.0, 2000.0]
+            client.patch(
+                f"{url}/images/{image_in_library.uuid}/state",
+                json={"customer_state": "liked"},
+            )
+            old_version = fake.data[ver_key]
+            client.get(url)  # cache a page under the first version
+            del fake.data[ver_key]  # the counter expires, the page survives
+
+            client.patch(
+                f"{url}/images/{image_in_library.uuid}/state",
+                json={"customer_state": "none"},
+            )
+            assert fake.data[ver_key] != old_version
+            fresh = client.get(url).get_json()
+
+        assert fresh["images"][0]["customer_state"] == "none"
+
+    def test_failed_version_read_bypasses_cache(
+        self, client, public_library, image_in_library
+    ):
+        fake = _FakeRedis()
+        uuid = public_library.uuid
+        url = f"{BASE}/libraries/{uuid}"
+        # A stale page of version 0 is still cached.
+        fake.data[f"public:library:{uuid}:v0:p1:s20"] = b'{"stale": true}'
+        real_get = fake.get
+
+        def failing_get(key):
+            if key.endswith(":ver"):
+                raise ConnectionError("Redis blip")
+            return real_get(key)
+
+        fake.get = failing_get
+        with patch("services.redis_client.get_redis", return_value=fake), patch(
+            "services.storage.get_presigned_url", return_value="http://example.com/img"
+        ):
+            body = client.get(url).get_json()
+
+        assert "stale" not in body
+        assert body["images"][0]["uuid"] == image_in_library.uuid
+        assert fake.reads == []
+        assert list(fake.data) == [f"public:library:{uuid}:v0:p1:s20"]
 
 
 # ---------------------------------------------------------------------------
