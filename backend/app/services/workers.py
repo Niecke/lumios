@@ -2,12 +2,13 @@
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, literal, select, text, union_all
 
 from models import (
     AuditLogType,
     Image,
     ImageProcessingStatus,
+    ScanStatus,
     Video,
     VideoProcessingStatus,
     WorkerHeartbeat,
@@ -28,6 +29,8 @@ REQUIRED_QUEUES = ("default", "video", "photo", "export")
 # must agree on the retention
 FINISHED_JOBS_LIMIT = 100
 FINISHED_JOBS_RETENTION_DAYS = 30
+# Newest uploads rejected by the upload check shown on the page
+REJECTED_UPLOADS_LIMIT = 100
 
 
 def _queues() -> tuple[str, ...]:
@@ -267,6 +270,29 @@ def _finished_jobs(
     return jobs
 
 
+def _rejected_uploads(limit: int = REJECTED_UPLOADS_LIMIT) -> list[dict]:
+    """Newest photos and videos the upload check rejected (not deleted), newest first."""
+    images = select(
+        literal("photo").label("kind"),
+        Image.library_id.label("library_id"),
+        Image.uuid.label("uuid"),
+        Image.scan_reason.label("reason"),
+        Image.created_at.label("created_at"),
+    ).where(Image.scan_status == ScanStatus.rejected, Image.deleted_at.is_(None))
+    videos = select(
+        literal("video").label("kind"),
+        Video.library_id.label("library_id"),
+        Video.uuid.label("uuid"),
+        Video.scan_reason.label("reason"),
+        Video.created_at.label("created_at"),
+    ).where(Video.scan_status == ScanStatus.rejected, Video.deleted_at.is_(None))
+    combined = union_all(images, videos).subquery()
+    rows = db.session.execute(
+        select(combined).order_by(combined.c.created_at.desc()).limit(limit)
+    ).mappings()
+    return [dict(row) for row in rows]
+
+
 def _verdict(pipelines: dict[str, dict]) -> tuple[str, str]:
     for queue, p in pipelines.items():
         needed = queue in REQUIRED_QUEUES or p["queued"] or p["running"]
@@ -299,6 +325,7 @@ def get_workers_status(pipeline: str | None = None, task: str | None = None) -> 
         "running": _running_jobs(now),
         "failed": _failed_jobs(),
         "finished": _finished_jobs(now, pipeline, task),
+        "rejected_uploads": _rejected_uploads(),
         "selected_pipeline": pipeline,
         "selected_task": task,
         "queues": _queues(),

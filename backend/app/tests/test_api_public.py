@@ -1308,6 +1308,7 @@ class TestPublicVideoInit:
         assert video.uuid == body["uuid"]
         assert video.is_external is True
         assert video.processing_status == VideoProcessingStatus.uploading
+        assert video.scan_status.value == "pending"
         (log,) = _audit_logs(AuditLogType.video_uploaded)
         assert log.creator_id is None
         assert log.related_object_id == video.uuid
@@ -2190,3 +2191,171 @@ class TestPublicLibraryPresignBatching:
         pipe = redis.pipeline.return_value
         pipe.execute.assert_called_once()
         assert sorted(c.args[0] for c in pipe.setex.call_args_list) == evicted
+
+
+# ---------------------------------------------------------------------------
+# Upload check (#523): pending files cannot be downloaded, rejected ones are gone
+# ---------------------------------------------------------------------------
+
+from models import ScanStatus as _ScanStatus  # noqa: E402
+
+
+class TestUploadCheckForCustomers:
+    @pytest.fixture
+    def dl_library(self, public_library):
+        public_library.download_enabled = True
+        db.session.commit()
+        return public_library
+
+    def _image(self, library, name, scan_status, processing=ImageProcessingStatus.ready, **kw):
+        img = Image(
+            library_id=library.id,
+            s3_key=f"{name}.jpg",
+            original_filename=f"{name}.jpg",
+            content_type="image/jpeg",
+            size=1024,
+            width=100,
+            height=100,
+            processing_status=processing,
+            scan_status=scan_status,
+            **kw,
+        )
+        db.session.add(img)
+        db.session.commit()
+        return img
+
+    def _video(self, library, uuid, scan_status, status=VideoProcessingStatus.ready, **kw):
+        video = _add_video(library, status=status, uuid=uuid, filename=f"{uuid[:4]}.mp4")
+        video.scan_status = scan_status
+        for key, value in kw.items():
+            setattr(video, key, value)
+        db.session.commit()
+        return video
+
+    def _rejected_image(self, library, **kw):
+        return self._image(
+            library,
+            "rejected",
+            _ScanStatus.rejected,
+            processing=ImageProcessingStatus.failed,
+            scan_reason="undecodable",
+            **kw,
+        )
+
+    def _rejected_video(self, library, **kw):
+        return self._video(
+            library,
+            "33333333-3333-3333-3333-333333333333",
+            _ScanStatus.rejected,
+            status=VideoProcessingStatus.failed,
+            scan_reason="format_not_allowed",
+            **kw,
+        )
+
+    def test_pending_image_download_is_409(self, client, dl_library):
+        img = self._image(dl_library, "pending", _ScanStatus.pending)
+        with patch("services.storage.get_presigned_download_url") as presign:
+            res = client.get(f"{BASE}/libraries/{dl_library.uuid}/images/{img.uuid}/download")
+        assert res.status_code == 409
+        assert res.get_json() == {"error": "File is still being checked"}
+        presign.assert_not_called()
+        assert _audit_logs(AuditLogType.picture_downloaded) == []
+
+    def test_rejected_image_download_is_404(self, client, dl_library):
+        # Even if a rejected row were ready, it is never served
+        img = self._image(dl_library, "odd", _ScanStatus.rejected)
+        res = client.get(f"{BASE}/libraries/{dl_library.uuid}/images/{img.uuid}/download")
+        assert res.status_code == 404
+
+    def test_pending_video_download_is_409(self, client, dl_library):
+        video = self._video(dl_library, PUBLIC_VIDEO_UUID, _ScanStatus.pending)
+        with patch("services.storage.get_presigned_download_url") as presign:
+            res = client.get(f"{BASE}/libraries/{dl_library.uuid}/videos/{video.uuid}/download")
+        assert res.status_code == 409
+        assert res.get_json() == {"error": "File is still being checked"}
+        presign.assert_not_called()
+
+    def test_rejected_video_download_is_404(self, client, dl_library):
+        video = self._video(dl_library, PUBLIC_VIDEO_UUID, _ScanStatus.rejected)
+        res = client.get(f"{BASE}/libraries/{dl_library.uuid}/videos/{video.uuid}/download")
+        assert res.status_code == 404
+
+    def test_rejected_files_are_not_listed(self, client, dl_library, image_in_library):
+        self._rejected_image(dl_library)
+        self._rejected_video(dl_library)
+        # A ready but rejected photo (defensive) is not listed either
+        self._image(dl_library, "odd", _ScanStatus.rejected)
+
+        with _patch("blueprints.api.public.storage") as st:
+            st.presign_many.side_effect = lambda reqs, **kw: {r: "http://s3/x" for r in reqs}
+            body = client.get(f"{BASE}/libraries/{dl_library.uuid}").get_json()
+
+        assert body["total"] == 1
+        assert [i["uuid"] for i in body["images"]] == [image_in_library.uuid]
+
+    def test_pending_files_are_listed_without_download_url(self, client, dl_library):
+        img = self._image(dl_library, "pending", _ScanStatus.pending)
+        video = self._video(dl_library, PUBLIC_VIDEO_UUID, _ScanStatus.pending)
+        clean = self._image(dl_library, "clean", _ScanStatus.clean)
+
+        with _patch("blueprints.api.public.storage") as st:
+            st.presign_many.side_effect = lambda reqs, **kw: {
+                (key, name): f"http://s3/{key}" if name is None else f"http://s3/dl/{key}"
+                for key, name in reqs
+            }
+            body = client.get(f"{BASE}/libraries/{dl_library.uuid}").get_json()
+
+        items = {i["uuid"]: i for i in body["images"]}
+        assert set(items) == {img.uuid, video.uuid, clean.uuid}
+        assert items[img.uuid]["preview_url"] is not None  # previews stay visible
+        assert items[img.uuid]["download_url"] is None
+        assert items[video.uuid]["preview_url"] is not None
+        assert items[video.uuid]["download_url"] is None
+        assert items[clean.uuid]["download_url"] is not None
+        assert "scan_reason" not in items[img.uuid]
+        assert "scan_status" not in items[img.uuid]
+
+    def test_state_change_of_rejected_files_is_404(self, client, dl_library):
+        img = self._rejected_image(dl_library)
+        video = self._rejected_video(dl_library)
+        res = client.patch(
+            f"{BASE}/libraries/{dl_library.uuid}/images/{img.uuid}/state",
+            json={"customer_state": "liked"},
+        )
+        assert res.status_code == 404
+        res = client.patch(
+            f"{BASE}/libraries/{dl_library.uuid}/videos/{video.uuid}/state",
+            json={"customer_state": "liked"},
+        )
+        assert res.status_code == 404
+
+    def test_finish_ignores_rejected_likes(self, client, dl_library):
+        self._rejected_image(dl_library, customer_state=CustomerState.liked)
+        self._rejected_video(dl_library, customer_state=CustomerState.liked)
+        res = client.post(f"{BASE}/libraries/{dl_library.uuid}/finish")
+        assert res.status_code == 422
+
+    def test_zip_skips_pending_and_rejected_files(self, client, dl_library, image_in_library):
+        self._image(dl_library, "pending", _ScanStatus.pending)
+        self._rejected_image(dl_library)
+        self._video(dl_library, PUBLIC_VIDEO_UUID, _ScanStatus.pending)
+        keys = []
+
+        def fake_chunks(key):
+            keys.append(key)
+            yield b"x"
+
+        with _patch("services.storage.iter_object_chunks", side_effect=fake_chunks):
+            res = client.get(f"{BASE}/libraries/{dl_library.uuid}/download")
+            b"".join(res.response)
+
+        assert res.status_code == 200
+        assert len(keys) == 1
+        assert keys[0].endswith("/test-uuid.jpg")
+
+    def test_zip_with_only_pending_files_is_404(self, client, dl_library):
+        self._image(dl_library, "pending", _ScanStatus.pending)
+        self._video(dl_library, PUBLIC_VIDEO_UUID, _ScanStatus.pending)
+        res = client.get(f"{BASE}/libraries/{dl_library.uuid}/download")
+        assert res.status_code == 404
+        assert res.get_json() == {"error": "Library has no media"}

@@ -28,6 +28,7 @@ from models import (
     SupportTicketComment,
     roles_users,
     JobRun,
+    ScanStatus,
     AuditLog,
     AuditLogType,
 )
@@ -591,6 +592,13 @@ def _delete_key(key: str) -> None:
         )
 
 
+def _purge_variants(media, variants: tuple[str, ...]) -> tuple[str, ...]:
+    """Object variants of an image/video to delete; a rejected upload has a quarantine copy."""
+    if media.scan_status == ScanStatus.rejected:
+        return variants + ("quarantine",)
+    return variants
+
+
 def _purge_library(library: Library) -> None:
     images = (
         db.session.execute(select(Image).where(Image.library_id == library.id))
@@ -599,7 +607,7 @@ def _purge_library(library: Library) -> None:
     )
 
     for image in images:
-        for variant in ("originals", "previews", "thumbs"):
+        for variant in _purge_variants(image, ("originals", "previews", "thumbs")):
             _delete_key(image.storage_path(variant, user_id=library.user_id))
         db.session.delete(image)
 
@@ -610,7 +618,7 @@ def _purge_library(library: Library) -> None:
     )
 
     for video in videos:
-        for variant in ("originals", "thumbs"):
+        for variant in _purge_variants(video, ("originals", "thumbs")):
             _delete_key(video.storage_path(variant, user_id=library.user_id))
         db.session.delete(video)
 

@@ -475,6 +475,9 @@ class TestUploadValidImages:
         assert data["width"] == 2
         assert data["height"] == 2
         assert data["processing_status"] == "processing"
+        # The upload check runs in the photo worker (#523)
+        assert data["scan_status"] == "pending"
+        assert data["scan_reason"] is None
         assert data["original_url"] is not None
         assert data["preview_url"] is None
         assert data["thumb_url"] is None
@@ -1387,6 +1390,35 @@ class TestListMedia:
 
         assert photo["processing_status"] == status.value
         assert photo["original_url"]
+        assert photo["preview_url"] is None
+        assert photo["thumb_url"] is None
+
+    def test_photo_lists_its_scan_status(self, client, photographer, mixed):
+        items = {i["uuid"]: i for i in self._list(client, photographer, mixed).get_json()["images"]}
+
+        assert items["photo-new"]["scan_status"] == "clean"
+        assert items["photo-new"]["scan_reason"] is None
+        assert items["video-ready"]["scan_status"] == "clean"
+
+    def test_rejected_photo_is_listed_with_its_reason_and_no_urls(
+        self, client, photographer, library
+    ):
+        from models import ScanStatus
+
+        self._add_image(
+            library, "photo-bad", datetime(2026, 1, 5, tzinfo=timezone.utc),
+            ImageProcessingStatus.failed,
+        )
+        img = db.session.execute(select(Image).where(Image.uuid == "photo-bad")).scalar_one()
+        img.scan_status = ScanStatus.rejected
+        img.scan_reason = "type_mismatch"
+        db.session.commit()
+
+        (photo,) = self._list(client, photographer, library).get_json()["images"]
+
+        assert photo["scan_status"] == "rejected"
+        assert photo["scan_reason"] == "type_mismatch"
+        assert photo["original_url"] is None
         assert photo["preview_url"] is None
         assert photo["thumb_url"] is None
 

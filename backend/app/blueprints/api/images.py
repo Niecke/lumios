@@ -6,6 +6,7 @@ from models import (
     Library,
     Image,
     ImageProcessingStatus,
+    ScanStatus,
     Video,
     VideoProcessingStatus,
     AuditLogType,
@@ -42,7 +43,13 @@ PAGE_SIZE_MAX = 50
 
 
 def _photo_variants(image: Image) -> tuple[str, ...]:
-    """Variants whose URLs the photographer gets: previews and thumbs only once they exist."""
+    """Variants whose URLs the photographer gets: previews and thumbs only once they exist.
+
+    A photo rejected by the upload check has none (its objects are deleted, the
+    original sits in quarantine/).
+    """
+    if image.scan_status == ScanStatus.rejected:
+        return ()
     if image.processing_status == ImageProcessingStatus.ready:
         return ("originals", "previews", "thumbs")
     return ("originals",)
@@ -61,7 +68,7 @@ def _photo_dict(image: Image, user_id: int, urls: dict | None = None) -> dict:
 
     variants = _photo_variants(image)
     return image.to_dict(
-        original_url=url("originals"),
+        original_url=url("originals") if "originals" in variants else None,
         preview_url=url("previews") if "previews" in variants else None,
         thumb_url=url("thumbs") if "thumbs" in variants else None,
     )

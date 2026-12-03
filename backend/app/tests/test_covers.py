@@ -168,6 +168,19 @@ class TestSources:
         assert not any("img4.jpg" in k for k in st.reads)
         assert len(st.reads) == 4
 
+    def test_rejected_photos_are_not_read(self, st, library):
+        from models import ScanStatus
+
+        images = _add_images(library, 5)
+        # Defensive: even a ready row is skipped once the upload check rejected it
+        images[4].scan_status = ScanStatus.rejected
+        db.session.commit()
+
+        generate_library_cover(library.id)
+
+        assert not any("img4.jpg" in k for k in st.reads)
+        assert len(st.reads) == 4
+
     def test_empty_library_does_nothing(self, st, library):
         generate_library_cover(library.id)
 

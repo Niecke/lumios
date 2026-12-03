@@ -403,6 +403,24 @@ class TestGcsDeletion:
             img.storage_path("thumbs"),
         }
 
+    def test_deletes_quarantine_copies_of_rejected_uploads(self, app):
+        from models import ScanStatus
+
+        user = _soft_deleted_user("quarantine@test.com", deleted_days_ago=31)
+        lib = _make_library(user)
+        img = _make_image(lib)
+        img.scan_status = ScanStatus.rejected
+        video = _make_video(lib)
+        video.scan_status = ScanStatus.rejected
+        db.session.commit()
+        keys = {img.storage_path("quarantine"), video.storage_path("quarantine")}
+
+        with patch("services.storage.delete_object") as mock_del:
+            app.test_cli_runner().invoke(args=["purge-deleted-accounts"])
+
+        assert keys <= {c.args[0] for c in mock_del.call_args_list}
+        assert all("/quarantine/" in k for k in keys)
+
     def test_deletes_library_cover(self, app):
         user = _soft_deleted_user("cover@test.com", deleted_days_ago=31)
         lib = _make_library(user)

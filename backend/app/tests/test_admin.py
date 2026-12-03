@@ -1453,6 +1453,51 @@ class TestAdminWorkers:
         assert "No job is running." in html
         assert "No failed jobs." in html
 
+    def test_workers_lists_rejected_uploads(self, client, admin_user):
+        from models import (
+            Image, ImageProcessingStatus, Library, ScanStatus, User, Video,
+            VideoProcessingStatus,
+        )
+
+        owner = User(email="rejected@test.com", active=True)
+        db.session.add(owner)
+        db.session.commit()
+        lib = Library(user_id=owner.id, name="Lib")
+        db.session.add(lib)
+        db.session.commit()
+        img = Image(
+            library_id=lib.id, s3_key="bad.jpg", original_filename="bad.jpg",
+            content_type="image/jpeg", size=1,
+            processing_status=ImageProcessingStatus.failed,
+            scan_status=ScanStatus.rejected, scan_reason="undecodable",
+        )
+        vid = Video(
+            library_id=lib.id, s3_key="bad.mp4", original_filename="bad.mp4",
+            content_type="video/mp4", size=1,
+            processing_status=VideoProcessingStatus.failed,
+            scan_status=ScanStatus.rejected, scan_reason="no_video_stream",
+        )
+        deleted = Image(
+            library_id=lib.id, s3_key="gone.jpg", original_filename="gone.jpg",
+            content_type="image/jpeg", size=1,
+            scan_status=ScanStatus.rejected, scan_reason="type_mismatch",
+            deleted_at=datetime.now(timezone.utc),
+        )
+        db.session.add_all([img, vid, deleted])
+        db.session.commit()
+
+        login_admin(client, admin_user)
+        html = html_text(client.get("/admin/workers"))
+
+        assert 'id="rejected-uploads-table"' in html
+        assert img.uuid in html and "undecodable" in html
+        assert vid.uuid in html and "no_video_stream" in html
+        assert deleted.uuid not in html
+
+    def test_workers_without_rejected_uploads(self, client, admin_user):
+        login_admin(client, admin_user)
+        assert "No rejected uploads." in html_text(client.get("/admin/workers"))
+
     def test_workers_renders_pipeline_overview(self, client, admin_user):
         from sqlalchemy import text
 
