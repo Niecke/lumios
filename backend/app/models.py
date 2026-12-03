@@ -507,6 +507,7 @@ class AuditLogType(enum.Enum):
     library_edited = "library_edited"
     library_deleted = "library_deleted"
     library_finished = "library_finished"
+    library_downloaded = "library_downloaded"
     picture_uploaded = "picture_uploaded"
     picture_deleted = "picture_deleted"
     picture_downloaded = "picture_downloaded"

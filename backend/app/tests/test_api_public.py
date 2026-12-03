@@ -620,21 +620,36 @@ class TestDownloadLibraryZip:
 
         assert any("/previews/" in k for k in seen_keys)
 
-    def test_writes_audit_log_per_image(self, client, public_library):
+    def test_writes_one_library_audit_log(self, client, public_library):
         public_library.download_enabled = True
         make_images_in_library(public_library, 2)
-        db.session.commit()
-
-        from models import AuditLog, AuditLogType
-        from sqlalchemy import select as _select
+        _add_video(public_library, status=VideoProcessingStatus.ready)
 
         with _patch("services.storage.iter_object_chunks", side_effect=lambda k: [b"x"]):
-            client.get(f"{BASE}/libraries/{public_library.uuid}/download").response
+            res = client.get(f"{BASE}/libraries/{public_library.uuid}/download")
+            b"".join(res.response)
 
-        logs = db.session.execute(
-            _select(AuditLog).where(AuditLog.audit_type == AuditLogType.picture_downloaded)
-        ).scalars().all()
-        assert len(logs) == 2
+        assert res.status_code == 200
+        (log,) = _audit_logs(AuditLogType.library_downloaded)
+        assert log.related_object_type == "library"
+        assert log.related_object_id == public_library.uuid
+        assert _audit_logs(AuditLogType.picture_downloaded) == []
+        assert _audit_logs(AuditLogType.video_downloaded) == []
+
+    def test_download_disabled_writes_no_audit_log(self, client, public_library, image_in_library):
+        res = client.get(f"{BASE}/libraries/{public_library.uuid}/download")
+
+        assert res.status_code == 403
+        assert db.session.execute(select(AuditLog)).scalars().all() == []
+
+    def test_empty_library_writes_no_audit_log(self, client, public_library):
+        public_library.download_enabled = True
+        db.session.commit()
+
+        res = client.get(f"{BASE}/libraries/{public_library.uuid}/download")
+
+        assert res.status_code == 404
+        assert db.session.execute(select(AuditLog)).scalars().all() == []
 
 
 # ---------------------------------------------------------------------------
@@ -1378,13 +1393,14 @@ class TestDownloadLibraryZipWithVideos:
 
         assert _zipfile.ZipFile(_io.BytesIO(body)).namelist() == ["img-0.jpg"]
 
-    def test_writes_video_audit_log(self, client, zip_library):
-        video = _add_video(zip_library, status=VideoProcessingStatus.ready)
+    def test_writes_library_audit_log_not_video_rows(self, client, zip_library):
+        _add_video(zip_library, status=VideoProcessingStatus.ready)
 
         self._zip(client, zip_library)
 
-        (log,) = _audit_logs(AuditLogType.video_downloaded)
-        assert log.related_object_id == video.uuid
+        assert _audit_logs(AuditLogType.video_downloaded) == []
+        (log,) = _audit_logs(AuditLogType.library_downloaded)
+        assert log.related_object_id == zip_library.uuid
 
 
 class TestPublicLibraryLazyLoading:
