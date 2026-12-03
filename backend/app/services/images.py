@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import uuid as uuid_module
 import zlib
+from datetime import datetime, timezone
 
 from flask import current_app
 from PIL import Image as PilImage, ImageDraw, ImageFont, ImageOps
+from procrastinate.exceptions import AlreadyEnqueued
+from sqlalchemy import func, select, update
 
 import piexif
 
-from models import db, Image, AuditLogType
+from models import db, Image, ImageProcessingStatus, Library, AuditLogType
 from services.audit import write_audit_log
 from services import storage
 from services.covers import enqueue_library_cover
+from services.metrics import record_upload
 from services.redis_client import cache_delete, cache_delete_indexed, invalidate_public_library_cache
+
+logger = logging.getLogger(__name__)
 
 # Type-only imports to avoid circular dependency at runtime
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from models import Library, User
+    from models import User
 
 _DEJAVU_FONT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -47,7 +54,14 @@ MAGIC_BYTES = {
 # File extension per allowed content type
 EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
-PREVIEW_MAX_PX = 2048  # max longest side for preview before watermarking
+# Largest photo (width x height) accepted for upload; the photo worker decodes it
+# in full, so this bounds its memory (one RGB copy plus the output, see
+# process_photo; measured in charts/lumios/values.yaml). Pillow's own limit (89.5 MP).
+MAX_IMAGE_PIXELS = PilImage.MAX_IMAGE_PIXELS or 89_478_485
+
+# EXIF Orientation values that rotate by 90/270 degrees (width and height swap)
+_ORIENTATION_SWAPS_AXES = frozenset({5, 6, 7, 8})
+
 
 def invalidate_watermark_previews(library_id: int) -> None:
     """Drop all cached watermark previews (and their index) of a library."""
@@ -67,9 +81,14 @@ def validate_upload(file_data: bytes, content_type: str) -> None:
         raise ValueError("File content does not match its declared type")
     try:
         img = PilImage.open(io.BytesIO(file_data))
+        width, height = img.size
         img.verify()
+    except PilImage.DecompressionBombError:
+        raise ValueError("Image dimensions too large")
     except Exception:
         raise ValueError("File is not a valid image")
+    if width * height > MAX_IMAGE_PIXELS:
+        raise ValueError("Image dimensions too large")
     if content_type in _STRIPPERS:
         # Fail closed: a file whose metadata cannot be removed is not stored
         strip = _STRIPPERS[content_type]
@@ -348,6 +367,10 @@ def _build_watermark_tile() -> PilImage.Image:
 
 
 _WATERMARK_TILE = _build_watermark_tile()
+# RGB colour and alpha mask of the tile: pasting them onto an opaque RGB photo
+# gives the same result as alpha_composite, without an RGBA copy of the photo
+_WATERMARK_TILE_RGB = _WATERMARK_TILE.convert("RGB")
+_WATERMARK_TILE_MASK = _WATERMARK_TILE.getchannel("A")
 
 _PLACEHOLDER_W = 1200
 _PLACEHOLDER_H = 800
@@ -385,7 +408,11 @@ def _apply_logo_watermark(
     logo_scale: float,
     logo_position: str,
 ) -> PilImage.Image:
-    """Alpha-composite a logo onto the preview at the given position and scale."""
+    """Composite a logo onto the preview (in place) at the given position and scale.
+
+    An RGBA preview gets alpha_composite; an RGB preview gets the logo pasted
+    through its alpha channel, which is the same for an opaque photo.
+    """
     img_w, img_h = preview.size
     logo_w = max(1, int(img_w * logo_scale))
     logo_h = max(1, int(logo.height * logo_w / logo.width))
@@ -403,9 +430,29 @@ def _apply_logo_watermark(
     x = max(0, min(x, img_w - logo_w))
     y = max(0, min(y, img_h - logo_h))
 
-    preview.alpha_composite(logo_resized, dest=(x, y))
+    if preview.mode == "RGBA":
+        preview.alpha_composite(logo_resized, dest=(x, y))
+    else:
+        preview.paste(logo_resized, (x, y), logo_resized)
     logo_resized.close()
     return preview
+
+
+def _apply_watermark(
+    preview: PilImage.Image,
+    logo: PilImage.Image | None,
+    logo_scale: float,
+    logo_position: str,
+) -> None:
+    """Watermark an RGB image in place: the library logo, or the text tile pattern."""
+    if logo is not None:
+        _apply_logo_watermark(preview, logo, logo_scale, logo_position)
+        return
+    w, h = preview.size
+    tw, th = _WATERMARK_TILE.size
+    for ty in range(-th, h, th):
+        for tx in range(-tw, w, tw):
+            preview.paste(_WATERMARK_TILE_RGB, (tx, ty), _WATERMARK_TILE_MASK)
 
 
 def _create_watermarked_preview(
@@ -414,8 +461,15 @@ def _create_watermarked_preview(
     logo: PilImage.Image | None = None,
     logo_scale: float = 0.2,
     logo_position: str = "bottom_right",
+    consume: bool = False,
 ) -> io.BytesIO:
-    """Create a preview with watermark that fits under PREVIEW_MAX_BYTES."""
+    """Create a preview with watermark that fits under PREVIEW_MAX_BYTES.
+
+    The watermark is drawn on an RGB image in place, so no RGBA copy of the
+    photo is made. With ``consume`` the caller hands ``pil_img`` over: an RGB
+    image is watermarked as it is and any other one is closed once converted,
+    so only one full-size copy exists at a time (photo worker memory).
+    """
     w, h = pil_img.size
     icc_profile = pil_img.info.get("icc_profile")
 
@@ -428,38 +482,31 @@ def _create_watermarked_preview(
         img.save(buf, **save_kwargs)
         return buf
 
+    def _full_size_rgb() -> PilImage.Image:
+        if consume and pil_img.mode == "RGB":
+            return pil_img
+        rgb = pil_img.convert("RGB")
+        if consume:
+            pil_img.close()
+        return rgb
+
     if original_file_size < PREVIEW_MAX_BYTES:
-        preview = pil_img.convert("RGBA")
-        if logo is not None:
-            preview = _apply_logo_watermark(preview, logo, logo_scale, logo_position)
-        else:
-            tw, th = _WATERMARK_TILE.size
-            for ty in range(-th, h, th):
-                for tx in range(-tw, w, tw):
-                    preview.alpha_composite(_WATERMARK_TILE, dest=(tx, ty))
-        preview = preview.convert("RGB")
+        preview = _full_size_rgb()
+        _apply_watermark(preview, logo, logo_scale, logo_position)
         start_quality = 99
     else:
         best_buf: io.BytesIO | None = None
         for scale_pct in range(90, 30, -10):
             scale = scale_pct / 100.0
             new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
-            candidate = pil_img.resize(
-                (new_w, new_h), PilImage.Resampling.LANCZOS
-            ).convert("RGBA")
-            if logo is not None:
-                candidate = _apply_logo_watermark(
-                    candidate, logo, logo_scale, logo_position
-                )
-            else:
-                tw, th = _WATERMARK_TILE.size
-                for ty in range(-th, new_h, th):
-                    for tx in range(-tw, new_w, tw):
-                        candidate.alpha_composite(_WATERMARK_TILE, dest=(tx, ty))
-            candidate_rgb = candidate.convert("RGB")
+            candidate = pil_img.resize((new_w, new_h), PilImage.Resampling.LANCZOS)
+            if candidate.mode != "RGB":
+                converted = candidate.convert("RGB")
+                candidate.close()
+                candidate = converted
+            _apply_watermark(candidate, logo, logo_scale, logo_position)
+            buf = _save_jpeg(candidate, quality=90)
             candidate.close()
-            buf = _save_jpeg(candidate_rgb, quality=90)
-            candidate_rgb.close()
             if buf.tell() <= PREVIEW_MAX_BYTES:
                 buf.seek(0)
                 return buf
@@ -467,21 +514,17 @@ def _create_watermarked_preview(
         if best_buf is not None:
             best_buf.seek(0)
             return best_buf
-        preview = pil_img.convert("RGBA")
-        if logo is not None:
-            preview = _apply_logo_watermark(preview, logo, logo_scale, logo_position)
-        preview = preview.convert("RGB")
+        preview = _full_size_rgb()
+        _apply_watermark(preview, logo, logo_scale, logo_position)
         start_quality = 60
 
     for quality in (start_quality, 80, 70, 60):
         buf = _save_jpeg(preview, quality=quality)
         if buf.tell() <= PREVIEW_MAX_BYTES:
-            buf.seek(0)
-            preview.close()
-            return buf
+            break
 
     buf.seek(0)
-    preview.close()
+    preview.close()  # a copy, or the caller's image handed over with consume
     return buf
 
 
@@ -506,6 +549,36 @@ _STRIPPERS = {
 }
 
 
+def _header_size(file_data: bytes) -> tuple[int, int]:
+    """Display size of a photo from its header only (no pixel decode).
+
+    Width and height are swapped when the EXIF Orientation rotates the photo by
+    90 or 270 degrees, so they match the previews the worker writes.
+    """
+    with PilImage.open(io.BytesIO(file_data)) as img:
+        width, height = img.size
+        try:
+            if img.format == "JPEG":
+                # The EXIF APP1 segment is part of the JPEG header
+                orientation = img.getexif().get(0x0112)
+            else:
+                # PNG/WebP: getexif() loads (decodes) the whole image when the
+                # EXIF is not in the header. Only an EXIF chunk read with the
+                # header counts; a PNG with eXIf after IDAT gets no swap, the
+                # worker still writes upright derivatives.
+                raw = img.info.get("exif")
+                orientation = None
+                if raw:
+                    exif = PilImage.Exif()
+                    exif.load(raw)
+                    orientation = exif.get(0x0112)
+        except Exception:
+            orientation = None
+    if orientation in _ORIENTATION_SWAPS_AXES:
+        return height, width
+    return width, height
+
+
 def process_and_store_image(
     library: "Library",
     owner: "User",
@@ -514,55 +587,22 @@ def process_and_store_image(
     content_type: str,
     is_external: bool = False,
 ) -> Image:
-    """Process an image upload and persist to S3 + DB.
+    """Store an uploaded photo and queue its preview job.
 
-    S3 path always uses owner.id (photographer). Raises ValueError on validation
-    failure, propagates storage exceptions.
+    Only the (metadata-stripped) original is stored here; the ``photo`` worker
+    builds the thumbnail and the watermarked preview (``process_photo``). The
+    image starts as ``processing``. S3 path always uses owner.id (photographer).
+    Propagates storage exceptions.
     """
-    pil_img = PilImage.open(io.BytesIO(file_data))
-    pil_img = ImageOps.exif_transpose(pil_img)
-    width, height = pil_img.size
-
-    icc_profile = pil_img.info.get("icc_profile")
-    thumb_img = pil_img.copy()
-    thumb_img.thumbnail((THUMB_SIZE, THUMB_SIZE))
-    if thumb_img.mode in ("RGBA", "P", "LA"):
-        thumb_img = thumb_img.convert("RGB")
-    thumb_buf = io.BytesIO()
-    thumb_save_kwargs: dict = {"format": "JPEG", "quality": 85, "comment": b""}
-    if icc_profile:
-        thumb_save_kwargs["icc_profile"] = icc_profile
-    thumb_img.save(thumb_buf, **thumb_save_kwargs)
-    thumb_buf.seek(0)
-    thumb_img.close()
-
-    logo = _load_library_logo(library)
-    preview_buf = _create_watermarked_preview(
-        pil_img,
-        original_file_size=len(file_data),
-        logo=logo,
-        logo_scale=library.watermark_scale or 0.2,
-        logo_position=library.watermark_position or "bottom_right",
-    )
-    if logo is not None:
-        logo.close()
-    pil_img.close()
-
+    width, height = _header_size(file_data)
     file_data = _STRIPPERS[content_type](file_data)
 
     ext = EXTENSIONS[content_type]
     photo_uuid = str(uuid_module.uuid4())
     s3_key = f"{photo_uuid}.{ext}"
+    original_path = f"photos/{owner.id}/{library.id}/originals/{s3_key}"
 
-    base_path = f"photos/{owner.id}/{library.id}"
-    original_path = f"{base_path}/originals/{s3_key}"
-    preview_path = f"{base_path}/previews/{s3_key}"
-    thumb_path = f"{base_path}/thumbs/{s3_key}"
-
-    storage.ensure_bucket()
     storage.upload_fileobj(io.BytesIO(file_data), original_path, content_type)
-    storage.upload_fileobj(preview_buf, preview_path, "image/jpeg")
-    storage.upload_fileobj(thumb_buf, thumb_path, "image/jpeg")
 
     image = Image(
         uuid=photo_uuid,
@@ -574,6 +614,7 @@ def process_and_store_image(
         width=width,
         height=height,
         is_external=is_external,
+        processing_status=ImageProcessingStatus.processing,
     )
     db.session.add(image)
     db.session.flush()
@@ -588,5 +629,341 @@ def process_and_store_image(
     invalidate_public_library_cache(library.uuid)
     invalidate_watermark_previews(library.id)
     cache_delete(f"user:storage:{owner.id}")
-    enqueue_library_cover(library.id)
+    if not enqueue_process_photo(image.id):
+        # The image stays "processing"; the admin sees the queue error in the
+        # logs and the photographer can upload the photo again.
+        logger.error("Image %s was stored but its preview job was not queued", image.id)
+    record_upload("image", "customer" if is_external else "photographer", len(file_data))
     return image
+
+
+# Priority of the jobs of a watermark run: below uploads (default 0), so a run
+# over a large gallery never holds back the new photos of other photographers
+WATERMARK_RUN_JOB_PRIORITY = -1
+
+
+def enqueue_process_photo(
+    image_id: int, run_id: str | None = None, library_id: int | None = None
+) -> bool:
+    """Queue the preview job of one photo; never raises.
+
+    Without ``run_id`` (upload) a second call while the job still waits is a
+    no-op. A watermark run (``run_id``, with its ``library_id`` so the result is
+    counted even if the image row disappears) uses its own queueing lock, so a
+    waiting upload job never swallows the job the run counts; ``lock`` keeps
+    the two from running at the same time. Run jobs get a lower priority than
+    uploads. Returns False when the job was not queued.
+    """
+    # Imported here: worker.py imports the services for the job bodies.
+    from worker import open_for_defer, process_photo_task
+
+    queueing_lock = (
+        f"photo-{image_id}" if run_id is None else f"photo-{image_id}-run-{run_id}"
+    )
+    options: dict = {"lock": f"photo-{image_id}", "queueing_lock": queueing_lock}
+    kwargs: dict = {"image_id": image_id, "run_id": run_id}
+    if run_id is not None:
+        options["priority"] = WATERMARK_RUN_JOB_PRIORITY
+        kwargs["library_id"] = library_id
+    try:
+        open_for_defer()
+        process_photo_task.configure(**options).defer(**kwargs)
+    except AlreadyEnqueued:
+        pass
+    except Exception:
+        logger.exception("Could not queue the preview job of image %s", image_id)
+        return False
+    return True
+
+
+def _to_8bit(pil_img: PilImage.Image) -> PilImage.Image:
+    """Scale a 16/32-bit integer image (16-bit grayscale PNG) to 8-bit L.
+
+    point() keeps the I;16 mode (values 0-255), so the result is converted to L
+    explicitly.
+
+    A plain convert("RGB") clips every value above 255 to white. Other modes
+    are returned as they are; the input is closed when a new image is made.
+    """
+    if pil_img.mode == "I;16" or pil_img.mode == "I":
+        scaled = pil_img.point(lambda v: v / 256, "L")
+    elif pil_img.mode.startswith("I;16"):
+        as_int = pil_img.convert("I")
+        scaled = as_int.point(lambda v: v / 256, "L")
+        as_int.close()
+    else:
+        return pil_img
+    pil_img.close()
+    if scaled.mode != "L":
+        as_l = scaled.convert("L")
+        scaled.close()
+        scaled = as_l
+    return scaled
+
+
+def _build_thumbnail(pil_img: PilImage.Image) -> io.BytesIO:
+    """600 px JPEG thumbnail (ICC profile kept, no comment).
+
+    Resized straight from the photo (reduce first, like Image.thumbnail), so no
+    full-size copy is made.
+    """
+    icc_profile = pil_img.info.get("icc_profile")
+    w, h = pil_img.size
+    if max(w, h) > THUMB_SIZE:
+        factor = THUMB_SIZE / max(w, h)
+        size = (max(1, round(w * factor)), max(1, round(h * factor)))
+        thumb_img = pil_img.resize(
+            size, PilImage.Resampling.BICUBIC, reducing_gap=2.0
+        )
+    else:
+        thumb_img = pil_img.copy()
+    try:
+        if thumb_img.mode not in ("RGB", "L", "CMYK"):
+            converted = thumb_img.convert("RGB")
+            thumb_img.close()
+            thumb_img = converted
+        thumb_buf = io.BytesIO()
+        thumb_save_kwargs: dict = {"format": "JPEG", "quality": 85, "comment": b""}
+        if icc_profile:
+            thumb_save_kwargs["icc_profile"] = icc_profile
+        thumb_img.save(thumb_buf, **thumb_save_kwargs)
+    finally:
+        thumb_img.close()
+    thumb_buf.seek(0)
+    return thumb_buf
+
+
+def process_photo(image_id: int, run_id: str | None = None) -> None:
+    """Build the thumbnail and the watermarked preview of one photo (worker body).
+
+    Idempotent: without ``run_id`` a ``ready`` image is left alone; within a
+    watermark run the preview is rewritten under the same key. A deleted or
+    missing image (or library) returns quietly. Errors propagate so the job is
+    retried. Needs an app context.
+    """
+    image = db.session.get(Image, image_id)
+    if image is None or image.deleted_at is not None:
+        return
+    library = db.session.get(Library, image.library_id)
+    if library is None or library.deleted_at is not None:
+        return
+    was_ready = image.processing_status == ImageProcessingStatus.ready
+    if run_id is None and was_ready:
+        return
+
+    user_id = library.user_id
+    original_data = storage.get_object_bytes(image.storage_path("originals", user_id=user_id))
+    pil_img = None
+    logo = None
+    try:
+        pil_img = PilImage.open(io.BytesIO(original_data))
+        # In place: an upright photo is not copied, a rotated one only briefly
+        ImageOps.exif_transpose(pil_img, in_place=True)
+        pil_img = _to_8bit(pil_img)
+        # A watermark run only changes the preview; the thumbnail of a ready
+        # photo stays as it is.
+        thumb_buf = None if (run_id is not None and was_ready) else _build_thumbnail(pil_img)
+        logo = _load_library_logo(library)
+        preview_buf = _create_watermarked_preview(
+            pil_img,
+            original_file_size=len(original_data),
+            logo=logo,
+            logo_scale=library.watermark_scale or 0.2,
+            logo_position=library.watermark_position or "bottom_right",
+            consume=True,  # the decoded photo is not needed after the preview
+        )
+    finally:
+        if logo is not None:
+            logo.close()
+        if pil_img is not None:
+            pil_img.close()
+    del original_data
+
+    if thumb_buf is not None:
+        storage.upload_fileobj(thumb_buf, image.storage_path("thumbs", user_id=user_id), "image/jpeg")
+    storage.upload_fileobj(preview_buf, image.storage_path("previews", user_id=user_id), "image/jpeg")
+
+    image.processing_status = ImageProcessingStatus.ready
+    db.session.commit()
+    invalidate_public_library_cache(library.uuid)
+    invalidate_watermark_previews(library.id)
+    enqueue_library_cover(library.id)
+
+
+def mark_photo_failed(
+    image_id: int, run_id: str | None = None, library_id: int | None = None
+) -> None:
+    """Final outcome of a preview job that used up its runs (app context required).
+
+    Outside a watermark run the image becomes ``failed``, but only while it is
+    still ``processing``: the job may have committed ``ready`` before its worker
+    died or a later step raised, and such a photo keeps its derivatives. Within
+    a run its old preview still exists, so the image keeps its status and only
+    the run counts the failure. ``library_id`` (set on run jobs) counts it even
+    when the image row is gone; jobs queued without it look the library up from
+    the image.
+    """
+    if run_id is None:
+        db.session.execute(
+            update(Image)
+            .where(
+                Image.id == image_id,
+                Image.processing_status == ImageProcessingStatus.processing,
+            )
+            .values(processing_status=ImageProcessingStatus.failed)
+        )
+        db.session.commit()
+        return
+    image = db.session.get(Image, image_id)
+    if library_id is None:
+        if image is None:
+            return
+        library_id = image.library_id
+    record_watermark_run_result(library_id, run_id, ok=False)
+
+
+def record_watermark_run_result(library_id: int, run_id: str, ok: bool) -> None:
+    """Count one finished image of a watermark run; results of an older run are ignored."""
+    column = Library.watermark_run_done if ok else Library.watermark_run_failed
+    db.session.execute(
+        update(Library)
+        .where(Library.id == library_id, Library.watermark_run_id == run_id)
+        .values({column: column + 1})
+    )
+    db.session.commit()
+
+
+def uncount_watermark_run_failure(library_id: int, run_id: str) -> bool:
+    """Take back one counted failure of a run whose failed job is retried.
+
+    The retried job counts again at its new final outcome, so a photo that
+    failed and then succeeds moves from ``failed`` to ``done`` instead of
+    counting twice, and the run stays active until the job ends. Returns False
+    when nothing was taken back (another run, or no failure counted).
+    """
+    result = db.session.execute(
+        update(Library)
+        .where(
+            Library.id == library_id,
+            Library.watermark_run_id == run_id,
+            Library.watermark_run_failed > 0,
+        )
+        .values(watermark_run_failed=Library.watermark_run_failed - 1)
+    )
+    db.session.commit()
+    return result.rowcount > 0
+
+
+def _image_count(library_id: int) -> int:
+    return db.session.scalar(
+        select(func.count(Image.id)).where(
+            Image.library_id == library_id, Image.deleted_at.is_(None)
+        )
+    ) or 0
+
+
+def start_library_watermark_run(library: "Library") -> dict | None:
+    """Start a new watermark run for a library and return its state.
+
+    Returns None (and changes nothing) while another run is active. A run that
+    started more than WATERMARK_RUN_STALE_AFTER ago is not active
+    (Library.watermark_run_state): a lost job must never block re-applying the
+    watermark for good.
+    """
+    locked = db.session.execute(
+        select(Library)
+        .where(Library.id == library.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one()
+    state = locked.watermark_run_state()
+    now = datetime.now(timezone.utc)
+    if state is not None and state["active"]:
+        db.session.commit()  # release the row lock
+        return None
+
+    locked.watermark_run_id = str(uuid_module.uuid4())
+    locked.watermark_run_total = _image_count(locked.id)
+    locked.watermark_run_done = 0
+    locked.watermark_run_failed = 0
+    locked.watermark_run_started_at = now
+    db.session.commit()
+    return locked.watermark_run_state()
+
+
+def abort_watermark_run(library_id: int, run_id: str) -> None:
+    """End a run whose fan-out failed for good: what is not done counts as failed."""
+    db.session.execute(
+        update(Library)
+        .where(Library.id == library_id, Library.watermark_run_id == run_id)
+        .values(
+            watermark_run_failed=func.greatest(
+                Library.watermark_run_total - Library.watermark_run_done, 0
+            )
+        )
+    )
+    db.session.commit()
+
+
+def enqueue_apply_library_watermark(library_id: int, run_id: str) -> bool:
+    """Queue the fan-out job of a watermark run; never raises.
+
+    Returns False when it was not queued, also when a fan-out job of an earlier
+    run still waits (that one would ignore the new run id).
+    """
+    from worker import apply_library_watermark_task, open_for_defer
+
+    lock = f"library-watermark-{library_id}"
+    try:
+        open_for_defer()
+        apply_library_watermark_task.configure(lock=lock, queueing_lock=lock).defer(
+            library_id=library_id, run_id=run_id
+        )
+    except AlreadyEnqueued:
+        logger.warning("A watermark fan-out job of library %s is still waiting", library_id)
+        return False
+    except Exception:
+        logger.exception("Could not queue the watermark run of library %s", library_id)
+        return False
+    return True
+
+
+def apply_library_watermark(library_id: int, run_id: str) -> int:
+    """Fan a watermark run out to one ``process_photo`` job per photo (worker body).
+
+    Returns the number of photos in the run. A superseded run (another run id on
+    the library) or a deleted library does nothing.
+    """
+    library = db.session.get(Library, library_id)
+    if library is None or library.deleted_at is not None:
+        return 0
+    if library.watermark_run_id != run_id:
+        return 0
+
+    image_ids = list(
+        db.session.execute(
+            select(Image.id)
+            .where(Image.library_id == library_id, Image.deleted_at.is_(None))
+            .order_by(Image.id)
+        ).scalars()
+    )
+    # Photos may have been added or deleted since the run started. The counters
+    # start again too: a retried fan-out queues every photo again, also those an
+    # earlier attempt already counted (the photo worker runs one job at a time,
+    # so no job of this run is running while the fan-out runs).
+    db.session.execute(
+        update(Library)
+        .where(Library.id == library_id, Library.watermark_run_id == run_id)
+        .values(
+            watermark_run_total=len(image_ids),
+            watermark_run_done=0,
+            watermark_run_failed=0,
+        )
+    )
+    db.session.commit()
+
+    for image_id in image_ids:
+        if not enqueue_process_photo(image_id, run_id=run_id, library_id=library_id):
+            record_watermark_run_result(library_id, run_id, ok=False)
+    invalidate_watermark_previews(library_id)
+    return len(image_ids)

@@ -17,6 +17,7 @@ import {
   login,
   bearer,
   TINY_JPEG,
+  waitForPhotoReady,
 } from "./helpers";
 
 // Shared state populated in beforeAll
@@ -55,6 +56,8 @@ test.beforeAll(async ({ request }) => {
   expect(uploadResp.status()).toBe(201);
   const img = await uploadResp.json();
   imageUuid = img.uuid;
+  // Customers only see photos the worker has processed.
+  await waitForPhotoReady(request, token, libraryId, img.id);
 });
 
 test.afterAll(async ({ request }) => {
@@ -232,6 +235,7 @@ test.describe("customer gallery header", () => {
       data: { download_enabled: true },
     });
     expect(patch.status()).toBe(200);
+    const imageIds: number[] = [];
     const imageUuids: string[] = [];
     for (let i = 0; i < imageCount; i++) {
       const upload = await request.post(`${API}/libraries/${lib.id}/images`, {
@@ -241,7 +245,13 @@ test.describe("customer gallery header", () => {
         },
       });
       expect(upload.status()).toBe(201);
-      imageUuids.push((await upload.json()).uuid as string);
+      const img = await upload.json();
+      imageIds.push(img.id as number);
+      imageUuids.push(img.uuid as string);
+    }
+    // Customers only see photos the worker has processed.
+    for (const imageId of imageIds) {
+      await waitForPhotoReady(request, token, lib.id, imageId);
     }
     return { id: lib.id as number, uuid: lib.uuid as string, imageUuid: imageUuids[0], imageUuids };
   }
@@ -281,6 +291,10 @@ test.describe("customer gallery header", () => {
     await page.setViewportSize({ width, height: 800 });
     await page.goto(`${FRONTEND_URL}/library/${uuid}`);
     await expect(page.locator("header .app-bar__title")).toHaveText(LONG_NAME);
+    // Measure only after the web fonts are in: until Material Icons loads, a
+    // ligature like "done_all" is drawn as plain text and the header is a few
+    // pixels wider (603px at 600px with two-digit counts).
+    await page.evaluate(() => document.fonts.ready);
   }
 
   async function expectNoSidewaysScroll(page: Page) {

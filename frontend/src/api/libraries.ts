@@ -17,6 +17,15 @@ export interface Library {
   watermark_scale: number | null;
   watermark_position: string | null;
   cover_url: string | null;
+  watermark_run: WatermarkRun | null;
+}
+
+/** Progress of the last "apply watermark" run (null before the first one). */
+export interface WatermarkRun {
+  total: number;
+  done: number;
+  failed: number;
+  active: boolean;
 }
 
 interface LibraryPage {
@@ -46,6 +55,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       (data as { error?: string } | null)?.error ?? `Request failed (${res.status})`
     );
     (err as any).status = res.status;
+    (err as any).data = data;
     throw err;
   }
   return data as T;
@@ -109,8 +119,10 @@ export const librariesApi = {
   deleteWatermark: (id: number) =>
     apiFetch<Library>(`/api/v1/libraries/${id}/watermark`, { method: "DELETE" }),
 
+  /** Starts a background run; a run that is already active comes back as a 409 error
+   *  whose `data.watermark_run` holds its progress. */
   applyWatermark: (id: number) =>
-    apiFetch<{ updated: number; failed: number; total: number }>(
+    apiFetch<{ watermark_run: WatermarkRun }>(
       `/api/v1/libraries/${id}/watermark/apply`,
       { method: "POST" }
     ),

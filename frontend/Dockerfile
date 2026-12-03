@@ -20,7 +20,10 @@ ENV BUILD_TIMESTAMP=${BUILD_TIMESTAMP}
 
 USER root
 
-ENV NGINX_ENVSUBST_FILTER=^(BACKEND_URL|BACKEND_HOST|S3_ENDPOINT_URL)$
+ENV NGINX_ENVSUBST_FILTER=^(BACKEND_URL|BACKEND_HOST|BACKEND_FORWARDED_FOR|S3_ENDPOINT_URL)$
+# X-Forwarded-For of the /api/ proxy (see nginx.conf.template): nginx appends
+# the peer address unless the chart sets $http_x_forwarded_for (pass through).
+ENV BACKEND_FORWARDED_FOR=\$proxy_add_x_forwarded_for
 
 COPY --from=builder /build/dist /usr/share/nginx/html
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template
