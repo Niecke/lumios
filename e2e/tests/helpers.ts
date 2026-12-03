@@ -35,6 +35,37 @@ export function bearer(token: string): Record<string, string> {
   return { Authorization: `Bearer ${token}` };
 }
 
+/**
+ * Wait until the photo worker has built the thumbnail and preview of an
+ * uploaded photo. Customers only see `ready` photos, so a test that uses the
+ * public routes right after an upload has to wait for this first.
+ */
+export async function waitForPhotoReady(
+  request: APIRequestContext,
+  token: string,
+  libraryId: number,
+  imageId: number,
+  timeoutMs = 20_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let status = "unknown";
+  while (Date.now() < deadline) {
+    const resp = await request.get(
+      `${API}/libraries/${libraryId}/images/${imageId}`,
+      { headers: bearer(token) },
+    );
+    if (resp.ok()) {
+      status = (await resp.json()).processing_status as string;
+      if (status === "ready") return;
+      if (status === "failed") break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(
+    `Photo ${imageId} in library ${libraryId} is not ready (status: ${status})`,
+  );
+}
+
 // A valid 10×10 grey JPEG (629 bytes) generated with Pillow.
 // Used to satisfy the file-upload endpoint without needing a fixture file.
 // Generated with: Image.new("RGB", (10, 10), color=(128, 128, 128))

@@ -7,7 +7,8 @@ round trip of finalize/process is covered end to end in test_worker.py.
 import io
 import logging
 import os
-from datetime import datetime, timezone
+import uuid as uuid_module
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -31,11 +32,13 @@ from services.videos import (
     STEP_SAVING,
     STEP_UPLOADING,
     clear_video_step,
+    expire_unfinalized_uploads,
     finalize_video_upload,
     get_video_step,
     init_video_upload,
     process_video,
     set_video_step,
+    stale_upload_cutoff,
     validate_video_init,
     _extract_video_info,
 )
@@ -82,7 +85,7 @@ def video(library):
 @pytest.fixture
 def storage():
     with patch("services.videos.storage") as st:
-        st.object_exists.return_value = True
+        st.get_object_size.return_value = 1000  # the declared size of _make_video
         st.create_presigned_put_url.return_value = "http://example.com/put"
         st.iter_object_chunks.side_effect = lambda key: iter([b"fake ", b"video"])
         yield st
@@ -150,10 +153,11 @@ class TestInitVideoUpload:
     def test_storage_key_and_ttl(self, owner, library, storage):
         video, _ = init_video_upload(library, owner, "c.mp4", "video/mp4", 10)
 
-        storage.ensure_bucket.assert_called_once()
+        storage.check_bucket.assert_not_called()
         storage.create_presigned_put_url.assert_called_once_with(
             f"photos/{owner.id}/{library.id}/originals/{video.uuid}.mp4",
             "video/mp4",
+            10,
             expires_in=3600,
         )
 
@@ -202,13 +206,83 @@ class TestInitVideoUpload:
 
 class TestFinalizeVideoUpload:
     def test_missing_object_raises_and_keeps_status(self, video, storage):
-        storage.object_exists.return_value = False
+        storage.get_object_size.return_value = None
 
         with pytest.raises(ValueError, match="not found in storage"):
             finalize_video_upload(video)
 
-        storage.object_exists.assert_called_once_with(video.storage_path("originals"))
+        storage.get_object_size.assert_called_once_with(video.storage_path("originals"))
+        storage.delete_object.assert_not_called()
         assert video.processing_status == VideoProcessingStatus.uploading
+        assert video.deleted_at is None
+
+    def test_object_larger_than_declared_is_deleted_and_rejected(self, video, storage):
+        import worker
+
+        storage.get_object_size.return_value = 1001
+        task = MagicMock()
+        with patch.object(worker, "open_for_defer"), patch.object(
+            worker, "process_video_task", task
+        ):
+            with pytest.raises(ValueError, match="does not match the declared size"):
+                finalize_video_upload(video)
+
+        storage.delete_object.assert_called_once_with(video.storage_path("originals"))
+        task.configure.assert_not_called()
+        reloaded = _reload()
+        assert reloaded.deleted_at is not None
+        assert reloaded.processing_status == VideoProcessingStatus.uploading
+        assert reloaded.size == 1000
+
+    def test_object_over_the_maximum_is_deleted_and_rejected(self, library, storage):
+        import worker
+
+        video = _make_video(library)
+        # Declared size is larger still, so only the maximum can reject the object.
+        video.size = 10 * 1024 * 1024
+        db.session.commit()
+        storage.get_object_size.return_value = 5 * 1024 * 1024 + 1
+        task = MagicMock()
+        with patch("services.videos.MAX_VIDEO_FILE_SIZE", 5 * 1024 * 1024), patch.object(
+            worker, "open_for_defer"
+        ), patch.object(worker, "process_video_task", task):
+            with pytest.raises(ValueError, match=r"File too large \(max 5 MB\)"):
+                finalize_video_upload(video)
+
+        storage.delete_object.assert_called_once_with(video.storage_path("originals"))
+        task.configure.assert_not_called()
+        assert _reload().deleted_at is not None
+
+    def test_failed_delete_still_rejects_and_soft_deletes(self, video, storage):
+        storage.get_object_size.return_value = 2000
+        storage.delete_object.side_effect = RuntimeError("s3 down")
+
+        with pytest.raises(ValueError, match="does not match the declared size"):
+            finalize_video_upload(video)
+
+        assert _reload().deleted_at is not None
+
+    def test_rejection_invalidates_storage_cache(self, video, storage):
+        storage.get_object_size.return_value = 2000
+        with patch("services.videos.cache_delete") as deleted:
+            with pytest.raises(ValueError):
+                finalize_video_upload(video)
+
+        deleted.assert_called_once_with(f"user:storage:{video.library.user_id}")
+
+    def test_smaller_real_size_is_stored(self, video, storage):
+        import worker
+
+        storage.get_object_size.return_value = 400
+        with patch.object(worker, "open_for_defer"), patch.object(
+            worker, "process_video_task", MagicMock()
+        ):
+            finalize_video_upload(video)
+
+        reloaded = _reload()
+        assert reloaded.size == 400
+        assert reloaded.processing_status == VideoProcessingStatus.processing
+        assert reloaded.deleted_at is None
 
     def test_success_sets_processing_and_defers_with_locks(self, video, storage):
         import worker
@@ -345,6 +419,39 @@ class TestProcessVideo:
         assert seen["suffix"] == ".mp4"
         assert not os.path.exists(seen["path"])
 
+    def test_download_stops_past_the_recorded_size(self, video, storage):
+        # The object was replaced after finalize (the PUT URL is still valid).
+        storage.iter_object_chunks.side_effect = lambda key: iter([b"x" * 600, b"x" * 600])
+        created = []
+        real_mkstemp = videos_service.tempfile.mkstemp
+
+        def mkstemp(*args, **kwargs):
+            fd, path = real_mkstemp(*args, **kwargs)
+            created.append(path)
+            return fd, path
+
+        with patch("services.videos.tempfile.mkstemp", side_effect=mkstemp), patch(
+            "services.videos._extract_video_info"
+        ) as probe:
+            with pytest.raises(ValueError, match="larger than its recorded size"):
+                process_video(VIDEO_UUID)
+
+        probe.assert_not_called()
+        storage.upload_fileobj.assert_not_called()
+        assert len(created) == 1
+        assert not os.path.exists(created[0])
+        assert _reload().processing_status == VideoProcessingStatus.uploading
+
+    def test_download_is_capped_by_the_maximum(self, video, storage):
+        storage.iter_object_chunks.side_effect = lambda key: iter([b"x" * 600])
+        with patch("services.videos.MAX_VIDEO_FILE_SIZE", 500), patch(
+            "services.videos._extract_video_info"
+        ) as probe:
+            with pytest.raises(ValueError, match="larger than its recorded size"):
+                process_video(VIDEO_UUID)
+
+        probe.assert_not_called()
+
     def test_thumbnail_is_scaled_rgb_jpeg_at_thumb_key(self, video, storage):
         uploads = []
 
@@ -380,11 +487,11 @@ class TestProcessVideo:
 
     def test_evicts_public_and_storage_caches(self, video, library, owner, storage):
         with patch("services.videos._extract_video_info", return_value=_frame_info()), patch(
-            "services.videos.cache_delete_pattern"
+            "services.videos.invalidate_public_library_cache"
         ) as pattern, patch("services.videos.cache_delete") as single:
             process_video(VIDEO_UUID)
 
-        pattern.assert_called_once_with(f"public:library:{library.uuid}:*")
+        pattern.assert_called_once_with(library.uuid)
         single.assert_any_call(f"user:storage:{owner.id}")
 
     def test_steps_are_reported_in_order_and_cleared(self, video, storage):
@@ -605,3 +712,164 @@ class TestVideoSteps:
 
         cdel.assert_called_once_with(f"worker:video-step:{VIDEO_UUID}")
         assert VIDEO_UUID not in videos_service._steps_in_memory
+
+
+# ---------------------------------------------------------------------------
+# expire_unfinalized_uploads: cleanup of `uploading` rows whose URL expired
+# ---------------------------------------------------------------------------
+
+
+def _aged_video(library, age, status=VideoProcessingStatus.uploading, deleted=False):
+    video_uuid = str(uuid_module.uuid4())
+    video = Video(
+        uuid=video_uuid,
+        library_id=library.id,
+        s3_key=f"{video_uuid}.mp4",
+        original_filename="clip.mp4",
+        content_type="video/mp4",
+        size=1000,
+        processing_status=status,
+        created_at=datetime.now(timezone.utc) - age,
+        deleted_at=datetime.now(timezone.utc) if deleted else None,
+    )
+    db.session.add(video)
+    db.session.commit()
+    return video
+
+
+def _uuids():
+    db.session.expire_all()
+    return {v.uuid for v in db.session.execute(select(Video)).scalars()}
+
+
+class TestStaleUploadCutoff:
+    def test_is_naive_utc_one_hour_before_now(self):
+        now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        assert stale_upload_cutoff(now) == datetime(2026, 1, 1, 11, 0)
+
+    def test_converts_other_timezones_to_utc(self):
+        now = datetime(2026, 1, 1, 13, 0, tzinfo=timezone(timedelta(hours=1)))
+        assert stale_upload_cutoff(now) == datetime(2026, 1, 1, 11, 0)
+
+    def test_init_uses_the_same_ttl(self, owner, library, storage):
+        init_video_upload(library, owner, "clip.mp4", "video/mp4", 1000)
+
+        storage.create_presigned_put_url.assert_called_once()
+        assert (
+            storage.create_presigned_put_url.call_args.kwargs["expires_in"]
+            == videos_service.VIDEO_UPLOAD_URL_TTL_SECONDS
+        )
+
+
+class TestExpireUnfinalizedUploads:
+    def test_deletes_stale_uploading_rows_and_their_objects(self, owner, library, storage):
+        stale = _aged_video(library, timedelta(hours=2))
+        stale_deleted = _aged_video(library, timedelta(hours=3), deleted=True)
+        expected = {
+            f"photos/{owner.id}/{library.id}/originals/{stale.uuid}.mp4",
+            f"photos/{owner.id}/{library.id}/originals/{stale_deleted.uuid}.mp4",
+        }
+
+        assert expire_unfinalized_uploads() == 2
+
+        assert _uuids() == set()
+        assert {c.args[0] for c in storage.delete_object.call_args_list} == expected
+
+    def test_keeps_fresh_grace_window_and_finalized_rows(self, library, storage):
+        fresh = _aged_video(library, timedelta(minutes=5))
+        in_grace = _aged_video(library, timedelta(minutes=65))
+        ready = _aged_video(library, timedelta(hours=5), status=VideoProcessingStatus.ready)
+        failed = _aged_video(library, timedelta(hours=5), status=VideoProcessingStatus.failed)
+
+        assert expire_unfinalized_uploads() == 0
+
+        assert _uuids() == {fresh.uuid, in_grace.uuid, ready.uuid, failed.uuid}
+        storage.delete_object.assert_not_called()
+
+    def test_storage_error_keeps_that_row_and_goes_on(
+        self, owner, library, storage, caplog, monkeypatch
+    ):
+        broken = _aged_video(library, timedelta(hours=2))
+        _aged_video(library, timedelta(hours=2))
+        broken_key = f"photos/{owner.id}/{library.id}/originals/{broken.uuid}.mp4"
+
+        def delete(key):
+            if key == broken_key:
+                raise RuntimeError("s3 down")
+
+        storage.delete_object.side_effect = delete
+        # Alembic's fileConfig disables existing loggers, see the test above.
+        monkeypatch.setattr(videos_service.logger, "disabled", False)
+
+        with caplog.at_level(logging.WARNING, logger="services.videos"):
+            assert expire_unfinalized_uploads() == 1
+
+        assert _uuids() == {broken.uuid}
+        assert any(broken.uuid in r.getMessage() for r in caplog.records)
+
+        storage.delete_object.side_effect = None
+        assert expire_unfinalized_uploads() == 1
+        assert _uuids() == set()
+
+    def test_evicts_public_and_storage_caches(self, owner, library, storage):
+        _aged_video(library, timedelta(hours=2))
+        with patch("services.videos.invalidate_public_library_cache") as cdp, patch(
+            "services.videos.cache_delete"
+        ) as cdel:
+            expire_unfinalized_uploads()
+
+        cdp.assert_called_once_with(library.uuid)
+        cdel.assert_called_once_with(f"user:storage:{owner.id}")
+
+    def test_nothing_to_do_touches_no_cache(self, library, storage):
+        with patch("services.videos.invalidate_public_library_cache") as cdp:
+            assert expire_unfinalized_uploads() == 0
+        cdp.assert_not_called()
+
+    def test_explicit_now(self, library, storage):
+        video = _aged_video(library, timedelta(minutes=5))
+        later = datetime.now(timezone.utc) + timedelta(hours=2)
+        assert expire_unfinalized_uploads(now=later) == 1
+        assert video.uuid not in _uuids()
+
+    def test_works_in_batches(self, library, storage, monkeypatch):
+        monkeypatch.setattr(videos_service, "EXPIRE_BATCH_SIZE", 2)
+        for _ in range(5):
+            _aged_video(library, timedelta(hours=2))
+
+        assert expire_unfinalized_uploads() == 5
+        assert _uuids() == set()
+
+    def test_failed_object_delete_does_not_stop_later_batches(
+        self, owner, library, storage, monkeypatch
+    ):
+        monkeypatch.setattr(videos_service, "EXPIRE_BATCH_SIZE", 1)
+        broken = _aged_video(library, timedelta(hours=2))
+        _aged_video(library, timedelta(hours=2))
+        broken_key = f"photos/{owner.id}/{library.id}/originals/{broken.uuid}.mp4"
+
+        def delete(key):
+            if key == broken_key:
+                raise RuntimeError("s3 down")
+
+        storage.delete_object.side_effect = delete
+
+        assert expire_unfinalized_uploads() == 1
+        assert _uuids() == {broken.uuid}
+
+    def test_skips_a_row_locked_by_a_finalize(self, library, storage):
+        """A finalize holds the row lock: the job leaves the row and its object alone."""
+        locked = _aged_video(library, timedelta(hours=2))
+        other = _aged_video(library, timedelta(hours=2))
+
+        with db.engine.connect() as conn:
+            with conn.begin():
+                conn.execute(
+                    select(Video.id).where(Video.id == locked.id).with_for_update()
+                )
+                assert expire_unfinalized_uploads() == 1
+
+        assert _uuids() == {locked.uuid}
+        keys = {c.args[0] for c in storage.delete_object.call_args_list}
+        assert all(locked.uuid not in key for key in keys)
+        assert any(other.uuid in key for key in keys)

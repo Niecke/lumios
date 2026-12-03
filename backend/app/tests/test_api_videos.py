@@ -9,7 +9,7 @@ Coverage targets:
   - quota boundaries of the init route
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import PropertyMock, patch
 
 import pytest
@@ -355,7 +355,7 @@ class TestVideoInit:
 def finalize_storage():
     """Object storage as seen by finalize_video_upload."""
     with patch("services.videos.storage") as st:
-        st.object_exists.return_value = True
+        st.get_object_size.return_value = 1000
         yield st
 
 
@@ -395,7 +395,7 @@ class TestVideoFinalize:
         self, client, photographer, library, finalize_storage
     ):
         _make_video(library)
-        finalize_storage.object_exists.return_value = False
+        finalize_storage.get_object_size.return_value = None
 
         res = _finalize(client, photographer, library.id)
 
@@ -403,11 +403,28 @@ class TestVideoFinalize:
         video = db.session.execute(select(Video)).scalar_one()
         assert video.processing_status == VideoProcessingStatus.uploading
 
+    def test_object_larger_than_declared_returns_422_and_drops_video(
+        self, client, photographer, library, finalize_storage
+    ):
+        _make_video(library)
+        finalize_storage.get_object_size.return_value = 5000
+
+        res = _finalize(client, photographer, library.id)
+
+        assert res.status_code == 422
+        assert res.get_json() == {"error": "Uploaded file does not match the declared size"}
+        video = db.session.execute(select(Video)).scalar_one()
+        finalize_storage.delete_object.assert_called_once_with(
+            video.storage_path("originals")
+        )
+        assert video.deleted_at is not None
+        assert _get(client, photographer, library.id).status_code == 404
+
     def test_storage_error_returns_502(
         self, client, photographer, library, finalize_storage
     ):
         _make_video(library)
-        finalize_storage.object_exists.side_effect = RuntimeError("s3 down")
+        finalize_storage.get_object_size.side_effect = RuntimeError("s3 down")
         assert _finalize(client, photographer, library.id).status_code == 502
 
     def test_defer_error_returns_502_and_allows_retry(
@@ -449,6 +466,69 @@ class TestVideoFinalize:
         assert jobs[0]["queue_name"] == "video"
         assert jobs[0]["task_name"] == "process_video"
         assert jobs[0]["args"] == {"video_uuid": VIDEO_UUID}
+
+
+class TestVideoFinalizeAfterUrlExpiry:
+    """Past the URL TTL the row holds no quota, so finalize checks it again;
+    past TTL + grace the row is as good as deleted."""
+
+    def _age(self, video, age):
+        video.created_at = datetime.now(timezone.utc) - age
+        db.session.commit()
+
+    def test_stale_upload_that_fits_is_accepted(
+        self, client, photographer, library, finalize_storage
+    ):
+        self._age(_make_video(library), timedelta(minutes=65))
+        with _patch_limits(storage=10_000):
+            res = _finalize(client, photographer, library.id)
+        assert res.status_code == 200
+
+    def test_stale_upload_over_storage_quota_is_rejected(
+        self, client, photographer, library, finalize_storage
+    ):
+        self._age(_make_video(library), timedelta(minutes=65))
+        # The space the stale row held was taken by another upload meanwhile.
+        _add_media(library, 1, size=9_500)
+        with _patch_limits(storage=10_000):
+            res = _finalize(client, photographer, library.id)
+
+        assert res.status_code == 422
+        assert "Storage limit reached" in res.get_json()["error"]
+        video = db.session.execute(select(Video)).scalar_one()
+        assert video.processing_status == VideoProcessingStatus.uploading
+        finalize_storage.get_object_size.assert_not_called()
+
+    def test_stale_upload_over_media_limit_is_rejected(
+        self, client, photographer, library, finalize_storage
+    ):
+        self._age(_make_video(library), timedelta(minutes=65))
+        _add_media(library, 2)
+        with _patch_limits(media=2):
+            res = _finalize(client, photographer, library.id)
+        assert res.status_code == 422
+
+    def test_fresh_upload_is_not_checked_against_the_quota(
+        self, client, photographer, library, finalize_storage
+    ):
+        """A fresh row already counts, so a full account may still finalize it."""
+        _make_video(library)
+        _add_media(library, 1, size=9_000)
+        with _patch_limits(storage=10_000):
+            res = _finalize(client, photographer, library.id)
+        assert res.status_code == 200
+
+    def test_after_ttl_and_grace_returns_404(
+        self, client, photographer, library, finalize_storage
+    ):
+        self._age(_make_video(library), timedelta(minutes=76))
+
+        res = _finalize(client, photographer, library.id)
+
+        assert res.status_code == 404
+        video = db.session.execute(select(Video)).scalar_one()
+        assert video.processing_status == VideoProcessingStatus.uploading
+        finalize_storage.get_object_size.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +637,7 @@ class TestVideoDelete:
         video = _make_video(library)
 
         with patch("blueprints.api.videos.cache_delete") as cd, patch(
-            "blueprints.api.videos.cache_delete_pattern"
+            "blueprints.api.videos.invalidate_public_library_cache"
         ) as cdp:
             res = _delete(client, photographer, library.id, video.id)
 
@@ -568,7 +648,7 @@ class TestVideoDelete:
         assert log.audit_type == AuditLogType.video_deleted
         assert log.creator_id == photographer.id
         assert log.related_object_id == VIDEO_UUID
-        cdp.assert_called_once_with(f"public:library:{library.uuid}:*")
+        cdp.assert_called_once_with(library.uuid)
         cd.assert_called_once_with(f"user:storage:{photographer.id}")
 
     def test_deleted_video_is_gone_for_get(self, client, photographer, library):

@@ -2,6 +2,7 @@
 Tests for database models (User, Role) and the password handler module.
 """
 import pytest
+from datetime import datetime, timezone
 from config import SUBSCRIPTION_LIMITS
 from models import db, User, Role, SubscriptionType
 from password_handler import hash_password, verify_password
@@ -110,6 +111,48 @@ class TestUserModel:
         db.session.commit()
 
         assert user.verify_password("WrongPass1!") is False
+
+    def test_set_password_sets_password_changed_at(self):
+        user = User(email="changed@example.com", active=True)
+        assert user.password_changed_at is None
+        before = datetime.now(timezone.utc)
+        user.set_password("ChangedPass1!")
+        assert user.password_changed_at is not None
+        assert user.password_changed_at >= before
+        assert user.password_changed_at_epoch == int(
+            user.password_changed_at.timestamp()
+        )
+
+    def test_failed_set_password_keeps_password_changed_at(self):
+        user = User(email="short@example.com", active=True)
+        with pytest.raises(ValueError):
+            user.set_password("short")
+        assert user.password_changed_at is None
+
+    def test_rehash_in_verify_password_keeps_password_changed_at(self):
+        from argon2 import PasswordHasher
+
+        user = User(email="rehash@example.com", active=True)
+        # A hash made with other parameters than the configured ones needs a rehash
+        user.auth_string = PasswordHasher(time_cost=3, memory_cost=64, parallelism=1).hash(
+            "RehashPass1!"
+        )
+        changed = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        user.password_changed_at = changed
+        db.session.add(user)
+        db.session.commit()
+        old_hash = user.auth_string
+
+        assert user.verify_password("RehashPass1!") is True
+        db.session.commit()
+
+        assert user.auth_string != old_hash  # rehashed
+        assert user.password_changed_at == changed
+
+    def test_password_changed_at_epoch_treats_naive_as_utc(self):
+        user = User(email="naive@example.com", active=True)
+        user.password_changed_at = datetime(2020, 1, 1, 0, 0, 0)
+        assert user.password_changed_at_epoch == 1577836800
 
     def test_is_authenticated_active_user(self):
         user = User(email="active@example.com", active=True)
@@ -231,3 +274,85 @@ class TestVideoStoragePath:
                 == f"photos/{user.id}/{lib.id}/thumbs/abc.jpg"
             )
             db.session.rollback()
+
+
+class TestImageProcessingStatus:
+    def _library(self):
+        from models import Library
+
+        user = User(email="img-model@test.com", active=True)
+        db.session.add(user)
+        db.session.commit()
+        lib = Library(user_id=user.id, name="Lib")
+        db.session.add(lib)
+        db.session.commit()
+        return lib
+
+    def test_new_rows_default_to_ready_and_to_dict_reports_the_status(self):
+        from models import Image, ImageProcessingStatus
+
+        lib = self._library()
+        img = Image(
+            library_id=lib.id, s3_key="a.jpg", original_filename="a.jpg",
+            content_type="image/jpeg", size=1,
+        )
+        db.session.add(img)
+        db.session.commit()
+        assert img.processing_status == ImageProcessingStatus.ready
+        assert img.to_dict()["processing_status"] == "ready"
+
+        img.processing_status = ImageProcessingStatus.processing
+        db.session.commit()
+        assert img.to_dict()["processing_status"] == "processing"
+
+
+class TestLibraryWatermarkRunState:
+    def _library(self, **kw):
+        from models import Library
+
+        user = User(email="run-model@test.com", active=True)
+        db.session.add(user)
+        db.session.commit()
+        lib = Library(user_id=user.id, name="Lib", **kw)
+        db.session.add(lib)
+        db.session.commit()
+        return lib
+
+    def test_none_before_the_first_run(self):
+        lib = self._library()
+        assert lib.watermark_run_state() is None
+        assert lib.to_dict()["watermark_run"] is None
+
+    @pytest.mark.parametrize(
+        "total, done, failed, expected",
+        [
+            (3, 1, 0, {"total": 3, "done": 1, "failed": 0, "active": True}),
+            (3, 2, 1, {"total": 3, "done": 2, "failed": 1, "active": False}),
+            (0, 0, 0, {"total": 0, "done": 0, "failed": 0, "active": False}),
+            # a recounted job never pushes the run past its total
+            (2, 3, 1, {"total": 2, "done": 2, "failed": 0, "active": False}),
+        ],
+    )
+    def test_state(self, total, done, failed, expected):
+        lib = self._library(
+            watermark_run_id="run",
+            watermark_run_total=total,
+            watermark_run_done=done,
+            watermark_run_failed=failed,
+        )
+        assert lib.watermark_run_state() == expected
+        assert lib.to_dict()["watermark_run"] == expected
+
+    @pytest.mark.parametrize("hours, active", [(5, True), (7, False)])
+    def test_unfinished_run_older_than_stale_limit_is_not_active(self, hours, active):
+        """A lost job must not keep the run (button disabled, SPA polling) active."""
+        from datetime import datetime, timedelta, timezone
+
+        lib = self._library(
+            watermark_run_id="run",
+            watermark_run_total=3,
+            watermark_run_done=1,
+            watermark_run_failed=0,
+            watermark_run_started_at=datetime.now(timezone.utc) - timedelta(hours=hours),
+        )
+        assert lib.watermark_run_state()["active"] is active

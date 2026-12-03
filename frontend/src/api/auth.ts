@@ -168,10 +168,13 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     // An expired or invalid token must not survive: otherwise /login sees it
     // and redirects straight back to a protected route (redirect loop).
     // A wrong current password on change_password is also a 401 but the
-    // session itself is still valid.
+    // session itself is still valid. A late 401 for a token that has been
+    // replaced meanwhile (fresh token from change_password, a new login) must
+    // not erase the newer one.
     if (
       res.status === 401 &&
       token &&
+      tokenStore.get() === token &&
       (data as { error?: string } | null)?.error !== "Current password is incorrect"
     ) {
       clearAuthSession();
@@ -279,12 +282,16 @@ export const authApi = {
     return authApi.meAfterLogin();
   },
 
-  // Change password for the authenticated local account.
-  changePassword: (currentPassword: string, newPassword: string) =>
-    apiFetch<{ ok: boolean }>("/api/v1/auth/change_password", {
+  // Change password for the authenticated local account. The change revokes
+  // every earlier token, so the fresh one from the response replaces ours.
+  changePassword: async (currentPassword: string, newPassword: string) => {
+    const data = await apiFetch<{ ok: boolean; token?: string }>("/api/v1/auth/change_password", {
       method: "POST",
       body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
-    }),
+    });
+    if (data.token) tokenStore.set(data.token);
+    return data;
+  },
 
   // Deactivate the authenticated account. Sets deleted_at; data is purged after 30 days.
   deactivateAccount: () =>
