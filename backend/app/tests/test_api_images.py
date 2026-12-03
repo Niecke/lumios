@@ -9,6 +9,7 @@ Coverage targets:
   - accepts valid JPEG
   - accepts valid PNG
   - strips private EXIF (GPS, serial numbers, MakerNote) from JPEG originals
+  - rejects images above MAX_IMAGE_PIXELS from the header (413)
 """
 
 import io
@@ -152,6 +153,13 @@ def make_png_bytes() -> bytes:
     buf = io.BytesIO()
     img = PilImage.new("RGB", (2, 2), color="blue")
     img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def make_png_bytes_sized(width: int, height: int) -> bytes:
+    """A flat-colour PNG of the given size."""
+    buf = io.BytesIO()
+    PilImage.new("RGB", (width, height), color="blue").save(buf, format="PNG")
     return buf.getvalue()
 
 
@@ -496,6 +504,134 @@ class TestUploadValidImages:
         assert calls[0][0][1].endswith(".webp")
         assert calls[1][0][1].endswith(".webp")
         assert calls[2][0][1].endswith(".webp")
+
+
+def make_png_header_only(width: int, height: int) -> bytes:
+    """A PNG whose IHDR claims width x height, with a tiny IDAT.
+
+    Image.open only reads the header, so a test can claim any size without
+    ever decoding (or allocating) the pixels.
+    """
+    ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _raw_png_chunk(b"IHDR", ihdr)
+        + _raw_png_chunk(b"IDAT", zlib.compress(b"\x00" * 16))
+        + _raw_png_chunk(b"IEND", b"")
+    )
+
+
+def make_sized_jpeg(size, orientation: int | None = None, icc_profile: bytes | None = None) -> bytes:
+    buf = io.BytesIO()
+    kwargs: dict = {"format": "JPEG"}
+    if orientation is not None:
+        kwargs["exif"] = piexif.dump({"0th": {piexif.ImageIFD.Orientation: orientation}})
+    if icc_profile is not None:
+        kwargs["icc_profile"] = icc_profile
+    PilImage.new("RGB", size, color="red").save(buf, **kwargs)
+    return buf.getvalue()
+
+
+class TestUploadPixelLimit:
+    """Images above MAX_IMAGE_PIXELS are rejected from the header, before decoding."""
+
+    def _image_count(self) -> int:
+        return len(db.session.execute(select(Image)).scalars().all())
+
+    def test_pillow_global_limit_is_set(self):
+        import services.images as images_service
+
+        assert images_service.MAX_IMAGE_PIXELS == 64_000_000
+        assert PilImage.MAX_IMAGE_PIXELS == images_service.MAX_IMAGE_PIXELS
+
+    @patch("services.images.MAX_IMAGE_PIXELS", 10_000)
+    @patch("services.images.storage")
+    def test_over_limit_png_rejected_413(self, mock_storage, client, photographer, library):
+        png = make_png_bytes_sized(200, 200)
+        res = upload(client, library.id, make_token(photographer), png, "big.png", "image/png")
+        assert res.status_code == 413
+        assert "dimensions too large" in res.get_json()["error"]
+        mock_storage.upload_fileobj.assert_not_called()
+        assert self._image_count() == 0
+
+    @patch("services.images.storage")
+    def test_real_header_above_64_megapixels_rejected(
+        self, mock_storage, client, photographer, library
+    ):
+        # 8001 x 8001 = 64.016 MP: only the header claims it, no pixel is decoded
+        png = make_png_header_only(8001, 8001)
+        with patch.object(PilImage.Image, "load", autospec=True) as mock_load:
+            res = upload(client, library.id, make_token(photographer), png, "big.png", "image/png")
+        assert res.status_code == 413
+        assert res.get_json()["error"] == "Image dimensions too large (max 64 megapixels)"
+        mock_load.assert_not_called()
+        mock_storage.upload_fileobj.assert_not_called()
+        assert self._image_count() == 0
+
+    @patch("services.images.storage")
+    def test_header_above_pillow_bomb_limit_rejected_413(
+        self, mock_storage, client, photographer, library
+    ):
+        # 20000 x 20000 = 400 MP: Image.open itself raises DecompressionBombError
+        png = make_png_header_only(20_000, 20_000)
+        res = upload(client, library.id, make_token(photographer), png, "bomb.png", "image/png")
+        assert res.status_code == 413
+        assert "dimensions too large" in res.get_json()["error"]
+        mock_storage.upload_fileobj.assert_not_called()
+
+    @patch("services.images.storage")
+    def test_decompression_bomb_error_on_open_maps_to_413(
+        self, mock_storage, client, photographer, library
+    ):
+        with patch(
+            "services.images.PilImage.open",
+            side_effect=PilImage.DecompressionBombError("bomb"),
+        ):
+            res = upload(
+                client, library.id, make_token(photographer),
+                make_png_bytes(), "bomb.png", "image/png",
+            )
+        assert res.status_code == 413
+        assert "dimensions too large" in res.get_json()["error"]
+        mock_storage.upload_fileobj.assert_not_called()
+
+    @patch("services.images.MAX_IMAGE_PIXELS", 100 * 100)
+    @patch("services.images.storage")
+    def test_image_exactly_at_limit_accepted(self, mock_storage, client, photographer, library):
+        res = upload(
+            client, library.id, make_token(photographer),
+            make_png_bytes_sized(100, 100), "edge.png", "image/png",
+        )
+        assert res.status_code == 201
+        assert self._image_count() == 1
+
+    def test_large_legitimate_header_passes_check(self):
+        """8000 x 6000 (48 MP) is under the default limit; checked without decoding."""
+        from services.images import open_checked
+
+        with open_checked(make_png_header_only(8000, 6000)) as img:
+            assert img.size == (8000, 6000)
+
+    @patch("services.images.storage")
+    def test_thumbnail_reduced_without_full_copy(self, mock_storage, client, photographer, library):
+        from PIL import ImageCms
+
+        icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        jpeg = make_sized_jpeg((1600, 1200), orientation=6, icc_profile=icc)
+        with patch.object(
+            PilImage.Image, "copy", autospec=True, side_effect=PilImage.Image.copy
+        ) as mock_copy:
+            res = upload(client, library.id, make_token(photographer), jpeg, "big.jpg", "image/jpeg")
+        assert res.status_code == 201
+        mock_copy.assert_not_called()
+
+        data = res.get_json()
+        assert (data["width"], data["height"]) == (1200, 1600)
+        thumb_bytes = mock_storage.upload_fileobj.call_args_list[2][0][0].read()
+        with PilImage.open(io.BytesIO(thumb_bytes)) as thumb:
+            # Longest side 600 px, orientation applied (portrait), ICC kept
+            assert thumb.size == (450, 600)
+            assert thumb.info.get("icc_profile") == icc
 
 
 class TestCoverJobTrigger:

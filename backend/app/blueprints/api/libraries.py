@@ -19,7 +19,10 @@ from services.images import (
     _build_placeholder_image,
     _create_watermarked_preview,
     _load_library_logo,
+    ImageTooLargeError,
     invalidate_watermark_previews,
+    open_checked,
+    pixel_limit_message,
     WATERMARK_LOGO_MAX_BYTES,
     WATERMARK_LOGO_MAGIC,
 )
@@ -265,8 +268,11 @@ def upload_watermark(library_id: int):
         return jsonify({"error": "File content does not match its declared type"}), 415
 
     try:
-        logo = PilImage.open(io.BytesIO(file_data))
+        # Rejects a logo above the pixel limit from its header, before any decode
+        logo = open_checked(file_data)
         logo.verify()
+    except ImageTooLargeError:
+        return jsonify({"error": pixel_limit_message("Watermark")}), 413
     except Exception:
         return jsonify({"error": "File is not a valid PNG image"}), 415
 
