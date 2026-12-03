@@ -16,7 +16,7 @@ from PIL import Image as PilImage, ImageOps, UnidentifiedImageError
 from procrastinate.exceptions import AlreadyEnqueued
 from sqlalchemy import select
 
-from models import Image, Library, db
+from models import Image, ImageProcessingStatus, Library, db
 from services import storage
 from services.redis_client import cache_delete_pattern
 
@@ -135,7 +135,11 @@ def generate_library_cover(library_id: int) -> None:
     candidates = (
         db.session.execute(
             select(Image)
-            .where(Image.library_id == library.id, Image.deleted_at.is_(None))
+            .where(
+                Image.library_id == library.id,
+                Image.deleted_at.is_(None),
+                Image.processing_status == ImageProcessingStatus.ready,
+            )
             .order_by(Image.created_at.desc(), Image.id.desc())
             .limit(COVER_CANDIDATES)
         )

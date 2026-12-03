@@ -35,10 +35,12 @@ const EXACT: Record<string, string> = {
   "No file selected": "errors.noFile",
   "No file provided": "errors.noFile",
   "File content does not match its declared type": "errors.fileTypeMismatch",
+  "Uploaded file does not match the declared size": "errors.fileSizeMismatch",
   "File is not a valid PNG image": "errors.watermarkMustBePng",
   "Unable to submit ticket. Please try again later.": "errors.ticketSubmitFailed",
   "Unable to submit feedback. Please try again later.": "errors.feedbackSubmitFailed",
   "Missing credential": "errors.missingCredential",
+  "Invalid sign-in request": "errors.invalidSignInRequest",
   "Could not verify Google token": "errors.googleVerifyFailed",
   "Email and password are required": "errors.emailPasswordRequired",
   "Email is required": "errors.emailRequired",
@@ -50,6 +52,9 @@ const EXACT: Record<string, string> = {
   "rating is required": "errors.ratingRequired",
   "Account deactivated": "errors.accountDeactivated",
   "Token expired": "errors.sessionExpired",
+  "Image dimensions too large": "errors.imageDimensionsTooLarge",
+  "A watermark run is already in progress": "errors.watermarkRunActive",
+  "Could not start the watermark run. Please try again.": "errors.watermarkRunNotStarted",
 };
 
 const CODES: Record<string, string> = {
@@ -80,6 +85,9 @@ export function getApiErrorMessage(error: unknown, t: TFunction): string {
 
   const failed = message.match(/^(Request|Upload) failed \((\d+)\)$/);
   if (failed) return t("errors.requestFailed", { status: failed[2] });
+
+  const tooLarge = message.match(/^File too large \(max (\d+) MB\)$/);
+  if (tooLarge) return t("errors.fileTooLarge", { max: Number(tooLarge[1]) });
 
   const maxLength = message.match(/(?:name|body|subject) must be (\d+) characters or fewer/i);
   if (maxLength) return t("errors.maxLength", { max: Number(maxLength[1]) });

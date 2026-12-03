@@ -30,29 +30,21 @@ from current_user import current_user
 from flask_talisman import Talisman
 from flask_wtf.csrf import CSRFProtect
 from flask_session import Session
-from flask import request as _request
 from flask_limiter import Limiter
-
-
-def _get_real_ip() -> str:
-    """Extract client IP from X-Forwarded-For (trusted behind Traefik / Nginx / Cloudflare)."""
-    forwarded = _request.headers.get("X-Forwarded-For", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return _request.remote_addr
+from services.login_protection import get_client_ip
 
 
 csrf = CSRFProtect()
 server_session = Session()
 if REDIS_URL:
     limiter = Limiter(
-        key_func=_get_real_ip,
+        key_func=get_client_ip,
         default_limits=["10 per second"],
         storage_uri=REDIS_URL,
     )
 else:
     limiter = Limiter(
-        key_func=_get_real_ip,
+        key_func=get_client_ip,
         default_limits=["10 per second"],
         storage_uri="memory://",
     )
@@ -250,6 +242,7 @@ def create_app(test_config=None):
         seed_test_data,
         create_admin_user,
         set_admin_password,
+        check_storage,
     )
 
     app.cli.add_command(purge_deleted_accounts)
@@ -259,6 +252,7 @@ def create_app(test_config=None):
     app.cli.add_command(seed_test_data)
     app.cli.add_command(create_admin_user)
     app.cli.add_command(set_admin_password)
+    app.cli.add_command(check_storage)
 
     from blueprints.api import api
     from blueprints.api.auth import auth_api

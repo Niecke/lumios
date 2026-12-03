@@ -4,7 +4,7 @@ import asyncio
 import io
 import threading
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from PIL import Image as PilImage
@@ -51,7 +51,7 @@ def video():
 @pytest.fixture
 def storage():
     with patch("services.videos.storage") as st:
-        st.object_exists.return_value = True
+        st.get_object_size.return_value = 1000
         st.iter_object_chunks.return_value = iter([b"fake video bytes"])
         yield st
 
@@ -140,7 +140,7 @@ class TestEnqueue:
         assert len(_jobs()) == 1
 
     def test_finalize_missing_object_enqueues_nothing(self, video, storage):
-        storage.object_exists.return_value = False
+        storage.get_object_size.return_value = None
         with pytest.raises(ValueError):
             finalize_video_upload(video)
 
@@ -266,7 +266,7 @@ class TestPipelineIsolation:
         assert _jobs()[0]["status"] == "succeeded"
 
     def test_known_queues(self):
-        assert worker.QUEUES == ("default", "video", "photo")
+        assert worker.QUEUES == ("default", "video", "photo", "export")
 
 
 class TestWaitForSchema:
@@ -578,6 +578,20 @@ class TestWorkerDashboardSupport:
         db.session.expire_all()
         assert db.session.get(WorkerJobError, 7) is None
 
+    def test_failed_run_counts_a_job_failure(self, video, storage, probe):
+        from prometheus_client import REGISTRY
+
+        labels = {"queue": "video", "task": "process_video"}
+        before = REGISTRY.get_sample_value("lumios_job_failures_total", labels) or 0
+        job = type("J", (), {"id": 8, "attempts": 0})()
+        context = type("C", (), {"job": job})()
+        storage.iter_object_chunks.side_effect = OSError("down")
+
+        with pytest.raises(OSError):
+            worker.process_video_task.func(context, VIDEO_UUID)
+
+        assert REGISTRY.get_sample_value("lumios_job_failures_total", labels) == before + 1
+
     def test_process_video_reports_steps_and_clears_them(self, video, storage, probe):
         from services import videos as video_service
 
@@ -632,7 +646,12 @@ class TestWorkerDashboardSupport:
         assert hosts == {"new-pod"}
 
 
-_PERIODIC_TASKS = ("recover_stalled_jobs", "clean_old_jobs", "apply_agb_acceptance")
+_PERIODIC_TASKS = (
+    "recover_stalled_jobs",
+    "clean_old_jobs",
+    "apply_agb_acceptance",
+    "expire_unfinalized_videos",
+)
 
 
 def _mail_jobs():
@@ -1023,6 +1042,121 @@ class TestCloseWorkerApp:
 
 
 # ---------------------------------------------------------------------------
+# GDPR export job
+# ---------------------------------------------------------------------------
+
+
+def _gdpr_jobs():
+    return [j for j in _jobs() if j["task_name"] == "gdpr_export"]
+
+
+@pytest.fixture
+def export_user(app):
+    user = User(email="export@test.com", active=True)
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+class TestGdprExportJob:
+    def test_enqueue_defers_one_job_on_export_queue(self, export_user):
+        from services.gdpr_export import enqueue_gdpr_export
+
+        status, key = enqueue_gdpr_export(export_user.id, 42)
+        assert status == "queued"
+        assert enqueue_gdpr_export(export_user.id, 42) == ("already_queued", None)
+
+        (job,) = _gdpr_jobs()
+        assert job["queue_name"] == "export"
+        assert job["status"] == "todo"
+        assert job["lock"] == job["queueing_lock"] == f"gdpr-export-{export_user.id}"
+        assert job["args"] == {"user_id": export_user.id, "admin_id": 42, "key_prefix": key}
+
+    def test_photo_worker_leaves_the_export_alone(self, export_user):
+        from services.gdpr_export import enqueue_gdpr_export
+
+        enqueue_gdpr_export(export_user.id, 42)
+        with patch("services.gdpr_export.run_gdpr_export") as run:
+            _run_worker("photo")
+
+        run.assert_not_called()
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "todo"
+
+    def test_job_runs_and_succeeds_without_error_row(self, export_user):
+        from models import WorkerJobError
+        from services.gdpr_export import enqueue_gdpr_export
+
+        _, key = enqueue_gdpr_export(export_user.id, 42)
+        with patch("services.gdpr_export.run_gdpr_export") as run:
+            _run_worker("export")
+
+        run.assert_called_once_with(export_user.id, 42, key)
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "succeeded"
+        assert db.session.execute(select(WorkerJobError)).first() is None
+
+    def test_failure_records_error_and_is_retried_then_failed(self, export_user):
+        from models import WorkerJobError
+        from services.gdpr_export import enqueue_gdpr_export
+
+        enqueue_gdpr_export(export_user.id, 42)
+        with patch(
+            "services.gdpr_export.run_gdpr_export", side_effect=OSError("upload broke")
+        ) as run:
+            _run_worker("export")
+            (job,) = _gdpr_jobs()
+            assert job["status"] == "todo"
+            assert job["attempts"] == 1
+            row = db.session.get(WorkerJobError, job["id"])
+            assert row.queue_name == "export" and row.task_name == "gdpr_export"
+            assert row.error_message == "OSError: upload broke"
+
+            for _ in range(worker.GDPR_EXPORT_MAX_RUNS - 1):
+                _make_due()
+                _run_worker("export")
+
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "failed"
+        assert job["attempts"] == worker.GDPR_EXPORT_MAX_RUNS
+        assert run.call_count == worker.GDPR_EXPORT_MAX_RUNS
+        db.session.expire_all()
+        assert db.session.get(WorkerJobError, job["id"]) is not None
+
+    def test_missing_user_fails_at_once_with_error_row(self, export_user):
+        from models import WorkerJobError
+        from services.gdpr_export import enqueue_gdpr_export
+
+        enqueue_gdpr_export(export_user.id, 42)
+        db.session.delete(export_user)
+        db.session.commit()
+        with patch("services.gdpr_export.storage") as st:
+            _run_worker("export")
+
+        st.upload_stream.assert_not_called()
+        (job,) = _gdpr_jobs()
+        assert job["status"] == "failed"
+        assert job["attempts"] == 1
+        row = db.session.get(WorkerJobError, job["id"])
+        assert row.error_message.startswith("GdprExportUserMissing")
+
+    def test_failed_job_shows_user_id_as_target(self):
+        from services.workers import _target
+
+        assert _target({"user_id": 5, "admin_id": 1, "key_prefix": "gdpr-exports/5/x"}) == "5"
+
+    def test_stalled_runs_have_a_higher_limit_than_errors(self):
+        strategy = worker.GDPR_EXPORT_RETRY
+        last_error_try = MagicMock(attempts=worker.GDPR_EXPORT_MAX_RUNS - 1)
+        last_stall_try = MagicMock(attempts=worker.GDPR_EXPORT_MAX_STALLED_RUNS - 1)
+        stalled = worker.WorkerStalled("worker died")
+
+        assert strategy.get_retry_decision(exception=OSError("x"), job=last_error_try) is None
+        assert strategy.get_retry_decision(exception=stalled, job=last_error_try) is not None
+        assert strategy.get_retry_decision(exception=stalled, job=last_stall_try) is None
+
+
+# ---------------------------------------------------------------------------
 # apply_agb_acceptance: daily periodic task on the default queue
 # ---------------------------------------------------------------------------
 
@@ -1078,3 +1212,486 @@ class TestApplyAgbAcceptanceTask:
         self._run()
         assert user.agb_version == "manual"
         assert row.applied_at == applied_at
+
+
+# ── Photo pipeline: process_photo and apply_library_watermark ────────────────
+
+
+@pytest.fixture
+def photo_library():
+    user = User(email="photos@test.com", active=True)
+    db.session.add(user)
+    db.session.commit()
+    lib = Library(user_id=user.id, name="Photo Lib")
+    db.session.add(lib)
+    db.session.commit()
+    return lib
+
+
+def _add_photo(library, name="a", status=None):
+    from models import ImageProcessingStatus
+
+    img = Image(
+        library_id=library.id,
+        s3_key=f"{name}.jpg",
+        original_filename=f"{name}.jpg",
+        content_type="image/jpeg",
+        size=10,
+        processing_status=status or ImageProcessingStatus.processing,
+    )
+    db.session.add(img)
+    db.session.commit()
+    return img.id
+
+
+def _photo_jobs():
+    return [j for j in _jobs() if j["task_name"] == "process_photo"]
+
+
+def _image_status(image_id):
+    return db.session.get(Image, image_id).processing_status
+
+
+@pytest.fixture
+def photo_storage():
+    """Storage for the photo jobs: every original is a small JPEG."""
+    with patch("services.images.storage") as st, patch("services.covers.storage"):
+        st.get_object_bytes.side_effect = lambda key: _preview_jpeg()
+        yield st
+
+
+class TestPhotoJob:
+    def test_task_is_registered_on_photo_with_retry_policy(self):
+        for name in ("process_photo", "apply_library_watermark"):
+            task = worker.worker_app.tasks[name]
+            assert task.queue == "photo"
+            assert task.retry_strategy.max_attempts == worker.PHOTO_MAX_RUNS - 1
+
+    def test_upload_job_runs_to_ready_and_queues_the_cover(self, photo_library, photo_storage):
+        from models import ImageProcessingStatus
+        from services.images import enqueue_process_photo
+
+        image_id = _add_photo(photo_library)
+        assert enqueue_process_photo(image_id) is True
+        assert enqueue_process_photo(image_id) is True  # waiting job: no second one
+        (job,) = _photo_jobs()
+        assert job["queue_name"] == "photo"
+        assert job["lock"] == job["queueing_lock"] == f"photo-{image_id}"
+
+        _run_worker("photo")
+
+        assert _photo_jobs()[0]["status"] == "succeeded"
+        assert _image_status(image_id) == ImageProcessingStatus.ready
+        assert photo_storage.upload_fileobj.call_count == 2
+        (cover,) = _cover_jobs()
+        assert cover["status"] == "todo"  # debounced, runs after the previews
+
+    def test_default_worker_ignores_photo_jobs(self, photo_library, photo_storage):
+        from services.images import enqueue_process_photo
+
+        enqueue_process_photo(_add_photo(photo_library))
+        _run_worker("default")
+        assert _photo_jobs()[0]["status"] == "todo"
+
+    def test_failure_retries_then_fails_job_and_image(self, photo_library, photo_storage):
+        from models import ImageProcessingStatus, WorkerJobError
+        from services.images import enqueue_process_photo
+
+        image_id = _add_photo(photo_library)
+        enqueue_process_photo(image_id)
+        photo_storage.get_object_bytes.side_effect = OSError("storage down")
+
+        _run_worker("photo")
+        (job,) = _photo_jobs()
+        assert job["status"] == "todo" and job["attempts"] == 1
+        assert (job["scheduled_at"] - datetime.now(timezone.utc)).total_seconds() > 3
+        assert _image_status(image_id) == ImageProcessingStatus.processing
+
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _make_due()
+            _run_worker("photo")
+
+        (job,) = _photo_jobs()
+        assert job["status"] == "failed"
+        assert job["attempts"] == worker.PHOTO_MAX_RUNS
+        assert _image_status(image_id) == ImageProcessingStatus.failed
+        row = db.session.get(WorkerJobError, job["id"])
+        assert row.task_name == "process_photo" and row.queue_name == "photo"
+        assert row.error_message == "OSError: storage down"
+
+    def test_failed_run_counts_a_job_failure(self, photo_library, photo_storage):
+        from prometheus_client import REGISTRY
+
+        labels = {"queue": "photo", "task": "process_photo"}
+        before = REGISTRY.get_sample_value("lumios_job_failures_total", labels) or 0
+        image_id = _add_photo(photo_library)
+        job = type("J", (), {"id": 9, "attempts": 0})()
+        context = type("C", (), {"job": job})()
+        photo_storage.get_object_bytes.side_effect = OSError("down")
+
+        with pytest.raises(OSError):
+            worker.process_photo_task.func(context, image_id)
+
+        assert REGISTRY.get_sample_value("lumios_job_failures_total", labels) == before + 1
+
+    def test_admin_retry_puts_the_image_back_to_processing(self, photo_library, photo_storage):
+        from models import ImageProcessingStatus, WorkerJobError
+        from services import workers
+        from services.images import enqueue_process_photo
+
+        image_id = _add_photo(photo_library)
+        enqueue_process_photo(image_id)
+        photo_storage.get_object_bytes.side_effect = OSError("storage down")
+        _run_worker("photo")
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _make_due()
+            _run_worker("photo")
+        (job,) = _photo_jobs()
+        assert workers._target(job["args"]) == str(image_id)
+
+        admin = User(email="admin-photo@test.com", active=True)
+        db.session.add(admin)
+        db.session.commit()
+        assert workers.retry_failed_job(job["id"], admin.id) is True
+
+        assert _image_status(image_id) == ImageProcessingStatus.processing
+        assert db.session.get(WorkerJobError, job["id"]) is None
+        photo_storage.get_object_bytes.side_effect = lambda key: _preview_jpeg()
+        _make_due()
+        _run_worker("photo")
+        assert _image_status(image_id) == ImageProcessingStatus.ready
+
+    def test_admin_retry_never_overwrites_a_photo_the_worker_finished(
+        self, photo_library, photo_storage
+    ):
+        """The worker may finish the retried job before the admin request ends."""
+        from models import ImageProcessingStatus
+        from services import workers
+        from services.images import enqueue_process_photo
+
+        image_id = _add_photo(photo_library)
+        enqueue_process_photo(image_id)
+        photo_storage.get_object_bytes.side_effect = OSError("storage down")
+        _run_worker("photo")
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _make_due()
+            _run_worker("photo")
+        (job,) = _photo_jobs()
+        admin = User(email="admin-photo-race@test.com", active=True)
+        db.session.add(admin)
+        db.session.commit()
+
+        seen = {}
+
+        def worker_finishes_at_once(job_id, retry_at):
+            # Another connection, like the worker: processing must already be
+            # committed, and the worker's ready must survive the request.
+            with db.engine.begin() as conn:
+                seen["status"] = conn.execute(
+                    text("SELECT processing_status FROM image WHERE id = :id"),
+                    {"id": image_id},
+                ).scalar_one()
+                conn.execute(
+                    text("UPDATE image SET processing_status = 'ready' WHERE id = :id"),
+                    {"id": image_id},
+                )
+
+        with patch.object(
+            worker.worker_app.job_manager, "retry_job_by_id", side_effect=worker_finishes_at_once
+        ):
+            assert workers.retry_failed_job(job["id"], admin.id) is True
+
+        assert seen["status"] == "processing"
+        db.session.expire_all()
+        assert _image_status(image_id) == ImageProcessingStatus.ready
+
+    def test_admin_retry_restores_failed_when_queueing_fails(self, photo_library, photo_storage):
+        from models import ImageProcessingStatus
+        from services import workers
+        from services.images import enqueue_process_photo
+
+        image_id = _add_photo(photo_library)
+        enqueue_process_photo(image_id)
+        photo_storage.get_object_bytes.side_effect = OSError("storage down")
+        _run_worker("photo")
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _make_due()
+            _run_worker("photo")
+        (job,) = _photo_jobs()
+        admin = User(email="admin-photo-fail@test.com", active=True)
+        db.session.add(admin)
+        db.session.commit()
+
+        with patch.object(
+            worker.worker_app.job_manager, "retry_job_by_id", side_effect=RuntimeError("boom")
+        ):
+            with pytest.raises(RuntimeError):
+                workers.retry_failed_job(job["id"], admin.id)
+
+        db.session.expire_all()
+        assert _image_status(image_id) == ImageProcessingStatus.failed
+
+    def test_final_failure_in_a_run_keeps_image_ready_and_counts_failed(
+        self, photo_library, photo_storage
+    ):
+        from models import ImageProcessingStatus
+        from services.images import enqueue_process_photo, start_library_watermark_run
+
+        image_id = _add_photo(photo_library, status=ImageProcessingStatus.ready)
+        start_library_watermark_run(photo_library)
+        run_id = db.session.get(Library, photo_library.id).watermark_run_id
+        enqueue_process_photo(image_id, run_id=run_id)
+        photo_storage.get_object_bytes.side_effect = OSError("storage down")
+
+        _run_worker("photo")
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _make_due()
+            _run_worker("photo")
+
+        assert _photo_jobs()[0]["status"] == "failed"
+        assert _image_status(image_id) == ImageProcessingStatus.ready
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 1, "done": 0, "failed": 1, "active": False}
+
+    def _failed_run_job(self, photo_library, photo_storage, email):
+        from models import ImageProcessingStatus
+        from services.images import enqueue_process_photo, start_library_watermark_run
+
+        image_id = _add_photo(photo_library, status=ImageProcessingStatus.ready)
+        start_library_watermark_run(photo_library)
+        run_id = db.session.get(Library, photo_library.id).watermark_run_id
+        enqueue_process_photo(image_id, run_id=run_id, library_id=photo_library.id)
+        photo_storage.get_object_bytes.side_effect = OSError("storage down")
+        _run_worker("photo")
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _make_due()
+            _run_worker("photo")
+        (job,) = _photo_jobs()
+        assert job["status"] == "failed"
+        admin = User(email=email, active=True)
+        db.session.add(admin)
+        db.session.commit()
+        return image_id, job, admin
+
+    def test_admin_retry_of_a_run_job_moves_the_photo_from_failed_to_done(
+        self, photo_library, photo_storage
+    ):
+        from models import ImageProcessingStatus
+        from services import workers
+
+        image_id, job, admin = self._failed_run_job(
+            photo_library, photo_storage, "admin-run-retry@test.com"
+        )
+        assert workers.retry_failed_job(job["id"], admin.id) is True
+
+        db.session.expire_all()
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 1, "done": 0, "failed": 0, "active": True}
+        # A run job never touches the image status
+        assert _image_status(image_id) == ImageProcessingStatus.ready
+
+        photo_storage.get_object_bytes.side_effect = lambda key: _preview_jpeg()
+        _make_due()
+        _run_worker("photo")
+        db.session.expire_all()
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 1, "done": 1, "failed": 0, "active": False}
+
+    def test_admin_retry_of_a_run_job_that_fails_again_counts_one_failure(
+        self, photo_library, photo_storage
+    ):
+        from services import workers
+
+        _image_id, job, admin = self._failed_run_job(
+            photo_library, photo_storage, "admin-run-refail@test.com"
+        )
+        assert workers.retry_failed_job(job["id"], admin.id) is True
+        _make_due()
+        _run_worker("photo")
+        db.session.expire_all()
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 1, "done": 0, "failed": 1, "active": False}
+
+    def test_admin_retry_of_a_run_job_restores_the_count_when_queueing_fails(
+        self, photo_library, photo_storage
+    ):
+        from services import workers
+
+        _image_id, job, admin = self._failed_run_job(
+            photo_library, photo_storage, "admin-run-boom@test.com"
+        )
+        with patch.object(
+            worker.worker_app.job_manager, "retry_job_by_id", side_effect=RuntimeError("boom")
+        ):
+            with pytest.raises(RuntimeError):
+                workers.retry_failed_job(job["id"], admin.id)
+
+        db.session.expire_all()
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 1, "done": 0, "failed": 1, "active": False}
+
+    def test_fan_out_defers_one_photo_job_per_image_and_finishes_the_run(
+        self, photo_library, photo_storage
+    ):
+        from models import ImageProcessingStatus
+        from services.images import enqueue_apply_library_watermark, start_library_watermark_run
+
+        ids = [
+            _add_photo(photo_library, name, ImageProcessingStatus.ready) for name in "abc"
+        ]
+        start_library_watermark_run(photo_library)
+        run_id = db.session.get(Library, photo_library.id).watermark_run_id
+        assert enqueue_apply_library_watermark(photo_library.id, run_id) is True
+
+        _run_worker("photo")
+
+        fan_out = [j for j in _jobs() if j["task_name"] == "apply_library_watermark"]
+        assert fan_out[0]["status"] == "succeeded"
+        jobs = _photo_jobs()
+        assert sorted(j["args"]["image_id"] for j in jobs) == sorted(ids)
+        assert all(j["args"]["run_id"] == run_id for j in jobs)
+        assert all(j["status"] == "succeeded" for j in jobs)
+        # a run only rewrites previews
+        assert photo_storage.upload_fileobj.call_count == 3
+        assert all(
+            "/previews/" in call.args[1] for call in photo_storage.upload_fileobj.call_args_list
+        )
+        state = db.session.get(Library, photo_library.id).watermark_run_state()
+        assert state == {"total": 3, "done": 3, "failed": 0, "active": False}
+
+    def test_duplicate_fan_out_defer_hits_the_queueing_lock(self, photo_library):
+        from procrastinate.exceptions import AlreadyEnqueued
+
+        lock = f"library-watermark-{photo_library.id}"
+        worker.open_for_defer()
+        worker.apply_library_watermark_task.configure(queueing_lock=lock).defer(
+            library_id=photo_library.id, run_id="r1"
+        )
+        with pytest.raises(AlreadyEnqueued):
+            worker.apply_library_watermark_task.configure(queueing_lock=lock).defer(
+                library_id=photo_library.id, run_id="r2"
+            )
+
+    def test_stalled_photo_job_given_up_marks_image_failed(self, photo_library, photo_storage):
+        from models import ImageProcessingStatus
+        from services.images import enqueue_process_photo
+
+        image_id = _add_photo(photo_library)
+        enqueue_process_photo(image_id)
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _kill_worker_mid_job()
+            _recover()
+            _make_due()
+        _kill_worker_mid_job()
+
+        assert _recover() == 1
+
+        assert _photo_jobs()[0]["status"] == "failed"
+        assert _image_status(image_id) == ImageProcessingStatus.failed
+
+    def test_stalled_fan_out_given_up_ends_the_run(self, photo_library):
+        from models import ImageProcessingStatus
+        from services.images import enqueue_apply_library_watermark, start_library_watermark_run
+
+        _add_photo(photo_library, status=ImageProcessingStatus.ready)
+        start_library_watermark_run(photo_library)
+        run_id = db.session.get(Library, photo_library.id).watermark_run_id
+        enqueue_apply_library_watermark(photo_library.id, run_id)
+        for _ in range(worker.PHOTO_MAX_RUNS - 1):
+            _kill_worker_mid_job()
+            _recover()
+            _make_due()
+        _kill_worker_mid_job()
+
+        assert _recover() == 1
+
+        db.session.remove()
+        lib = db.session.execute(select(Library)).scalar_one()
+        state = lib.watermark_run_state()
+        assert state["active"] is False and state["failed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# expire_unfinalized_videos: periodic cleanup of never-finalized video uploads
+# ---------------------------------------------------------------------------
+
+
+class TestExpireUnfinalizedVideosTask:
+    def test_registered_every_15_minutes_on_default_queue(self):
+        task = worker.worker_app.tasks["expire_unfinalized_videos"]
+        assert task.queue == worker.QUEUE_DEFAULT
+        assert task.queueing_lock == "expire_unfinalized_videos"
+        periodic = [p for p in worker.worker_app.periodic_registry.periodic_tasks.values()]
+        crons = [p.cron for p in periodic if p.task.name == "expire_unfinalized_videos"]
+        assert crons == ["*/15 * * * *"]
+
+    def test_run_deletes_stale_uploading_row(self, app):
+        user = User(email="expire@test.com", active=True)
+        db.session.add(user)
+        db.session.commit()
+        lib = Library(user_id=user.id, name="Expire")
+        db.session.add(lib)
+        db.session.commit()
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        stale = Video(
+            uuid="22222222-2222-2222-2222-222222222222",
+            library_id=lib.id,
+            s3_key="22222222-2222-2222-2222-222222222222.mp4",
+            original_filename="a.mp4",
+            content_type="video/mp4",
+            size=10,
+            processing_status=VideoProcessingStatus.uploading,
+            created_at=old,
+        )
+        kept = Video(
+            uuid="33333333-3333-3333-3333-333333333333",
+            library_id=lib.id,
+            s3_key="33333333-3333-3333-3333-333333333333.mp4",
+            original_filename="b.mp4",
+            content_type="video/mp4",
+            size=10,
+            processing_status=VideoProcessingStatus.ready,
+            created_at=old,
+        )
+        db.session.add_all([stale, kept])
+        db.session.commit()
+
+        with patch("services.videos.storage") as st:
+            asyncio.run(worker.expire_unfinalized_videos_task(0))
+
+        st.delete_object.assert_called_once_with(
+            f"photos/{user.id}/{lib.id}/originals/22222222-2222-2222-2222-222222222222.mp4"
+        )
+        db.session.expire_all()
+        uuids = {v.uuid for v in db.session.execute(select(Video)).scalars()}
+        assert uuids == {"33333333-3333-3333-3333-333333333333"}
+
+
+def test_get_flask_app_is_built_once_across_threads(monkeypatch):
+    """The metrics server thread and the main thread must not both build the app."""
+    monkeypatch.setattr(worker, "_flask_app", None)
+    calls = []
+    started = threading.Barrier(2)
+
+    def slow_create_app():
+        calls.append(1)
+        threading.Event().wait(0.1)
+        return object()
+
+    import main
+
+    monkeypatch.setattr(main, "create_app", slow_create_app)
+    results = []
+
+    def run():
+        started.wait()
+        results.append(worker.get_flask_app())
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(calls) == 1
+    assert results[0] is results[1]
