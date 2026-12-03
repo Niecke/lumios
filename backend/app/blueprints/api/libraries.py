@@ -404,6 +404,11 @@ def watermark_preview(library_id: int):
     # threads per process, so render one uncached preview at a time per process
     # to keep parallel slider requests from pushing the pod past its memory limit.
     with _PREVIEW_RENDER_SLOT:
+        # A request that waited for the slot may find the same preview rendered meanwhile.
+        preview_bytes = cache_get_bytes(cache_key)
+        if preview_bytes is not None:
+            return _preview_response(preview_bytes)
+
         if sample_image is not None:
             try:
                 original_data = storage.get_object_bytes(sample_image.storage_path("originals", user_id=user_id))
@@ -438,14 +443,15 @@ def watermark_preview(library_id: int):
         pil_img.close()
 
         preview_bytes = preview_buf.getvalue()
-    if len(preview_bytes) <= WATERMARK_PREVIEW_CACHE_MAX_BYTES:
-        cache_set_bytes_capped(
-            cache_key,
-            preview_bytes,
-            index_key=f"watermark_preview:{library_id}:index",
-            max_entries=WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
-            ttl=WATERMARK_PREVIEW_CACHE_TTL,
-        )
+        # Cache before releasing the slot so the next waiting request finds it.
+        if len(preview_bytes) <= WATERMARK_PREVIEW_CACHE_MAX_BYTES:
+            cache_set_bytes_capped(
+                cache_key,
+                preview_bytes,
+                index_key=f"watermark_preview:{library_id}:index",
+                max_entries=WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
+                ttl=WATERMARK_PREVIEW_CACHE_TTL,
+            )
     return _preview_response(preview_bytes)
 
 
