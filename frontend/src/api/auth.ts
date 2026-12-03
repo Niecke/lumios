@@ -168,10 +168,13 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     // An expired or invalid token must not survive: otherwise /login sees it
     // and redirects straight back to a protected route (redirect loop).
     // A wrong current password on change_password is also a 401 but the
-    // session itself is still valid.
+    // session itself is still valid. A late 401 for a token that has been
+    // replaced meanwhile (fresh token from change_password, a new login) must
+    // not erase the newer one.
     if (
       res.status === 401 &&
       token &&
+      tokenStore.get() === token &&
       (data as { error?: string } | null)?.error !== "Current password is incorrect"
     ) {
       clearAuthSession();
