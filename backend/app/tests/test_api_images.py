@@ -421,6 +421,26 @@ class TestUploadValidImages:
     """Valid images with correct content types must be accepted (storage mocked)."""
 
     @patch("services.images.storage")
+    def test_preview_scaled_to_preview_max_px(self, mock_storage, client, photographer, library):
+        mock_storage.get_presigned_url.side_effect = lambda key: f"http://example.com/{key}"
+        stored = {}
+        mock_storage.upload_fileobj.side_effect = (
+            lambda buf, key, content_type: stored.__setitem__(key, buf.getvalue())
+        )
+        buf = io.BytesIO()
+        PilImage.new("RGB", (3000, 2000), color="red").save(buf, format="JPEG")
+        token = make_token(photographer)
+        res = upload(client, library.id, token, buf.getvalue(), "big.jpg", "image/jpeg")
+        assert res.status_code == 201
+        data = res.get_json()
+        # The image keeps its original dimensions; only the preview is scaled
+        assert (data["width"], data["height"]) == (3000, 2000)
+        previews = [v for k, v in stored.items() if "/previews/" in k]
+        assert len(previews) == 1
+        with PilImage.open(io.BytesIO(previews[0])) as preview:
+            assert preview.size == (2048, 1365)
+
+    @patch("services.images.storage")
     def test_accepts_valid_jpeg(self, mock_storage, client, photographer, library):
         mock_storage.get_presigned_url.side_effect = lambda key: f"http://example.com/{key}"
         token = make_token(photographer)

@@ -11,6 +11,7 @@ Also covers:
 """
 
 import io
+import os
 from datetime import datetime
 from unittest.mock import patch
 
@@ -550,7 +551,7 @@ class TestCreateWatermarkedPreview:
         from services.images import _create_watermarked_preview
 
         pil_img = PilImage.new("RGB", (100, 80), color=(50, 100, 150))
-        buf = _create_watermarked_preview(pil_img, original_file_size=100)
+        buf = _create_watermarked_preview(pil_img)
         assert buf.read(3) == b"\xff\xd8\xff"  # JPEG magic bytes
 
     def test_logo_watermark_produces_valid_jpeg(self):
@@ -559,19 +560,102 @@ class TestCreateWatermarkedPreview:
         pil_img = PilImage.new("RGB", (200, 150), color=(50, 100, 150))
         logo = PilImage.new("RGBA", (20, 20), color=(255, 0, 0, 200))
         buf = _create_watermarked_preview(
-            pil_img, original_file_size=100, logo=logo, logo_scale=0.2, logo_position="bottom_right"
+            pil_img, logo=logo, logo_scale=0.2, logo_position="bottom_right"
         )
         assert buf.read(3) == b"\xff\xd8\xff"
 
-    def test_large_file_stays_under_5mb(self):
-        from services.images import _create_watermarked_preview, PREVIEW_MAX_BYTES
+    def test_large_file_stays_under_preview_max_bytes(self):
+        from services.images import _create_watermarked_preview
 
-        # Create a large image (500x400) and report a large file size to trigger resize
-        pil_img = PilImage.new("RGB", (500, 400), color=(120, 80, 60))
-        large_size = 6 * 1024 * 1024  # 6 MB — triggers downscale branch
-        buf = _create_watermarked_preview(pil_img, original_file_size=large_size)
-        buf.seek(0, 2)
-        assert buf.tell() <= PREVIEW_MAX_BYTES
+        # Noise at 2048 px is ~2.5 MB at quality 85, ~1.9 MB at 70: the cap forces a fallback
+        noise = PilImage.frombytes("RGB", (2500, 2000), os.urandom(2500 * 2000 * 3))
+        with patch("services.images.PREVIEW_MAX_BYTES", 2 * 1024 * 1024):
+            buf = _create_watermarked_preview(noise)
+        assert buf.getbuffer().nbytes <= 2 * 1024 * 1024
+
+    def test_falls_back_to_lower_quality_when_too_large(self):
+        from services.images import _create_watermarked_preview
+
+        pil_img = PilImage.new("RGB", (100, 80), color=(50, 100, 150))
+        qualities = []
+        real_save = PilImage.Image.save
+
+        def recording_save(img, fp, *args, **kwargs):
+            qualities.append(kwargs.get("quality"))
+            return real_save(img, fp, *args, **kwargs)
+
+        # Nothing fits into 1 byte: every quality is tried, the last result is kept
+        with patch("services.images.PREVIEW_MAX_BYTES", 1), patch.object(
+            PilImage.Image, "save", recording_save
+        ):
+            buf = _create_watermarked_preview(pil_img)
+        assert qualities == [85, 80, 70, 60]
+        assert buf.tell() == 0
+        assert buf.read(3) == b"\xff\xd8\xff"
+
+    def test_preview_quality_85(self):
+        from services.images import _create_watermarked_preview, PREVIEW_QUALITY
+
+        assert PREVIEW_QUALITY == 85
+        pil_img = PilImage.new("RGB", (100, 80), color=(50, 100, 150))
+        qualities = []
+        real_save = PilImage.Image.save
+
+        def recording_save(img, fp, *args, **kwargs):
+            qualities.append(kwargs.get("quality"))
+            return real_save(img, fp, *args, **kwargs)
+
+        with patch.object(PilImage.Image, "save", recording_save):
+            _create_watermarked_preview(pil_img)
+        assert qualities == [85]
+
+    @pytest.mark.parametrize(
+        "size, expected",
+        [((4000, 3000), (2048, 1536)), ((3000, 4000), (1536, 2048))],
+    )
+    def test_large_image_scaled_to_preview_max_px(self, size, expected):
+        from services.images import _create_watermarked_preview
+
+        pil_img = PilImage.new("RGB", size, color=(50, 100, 150))
+        buf = _create_watermarked_preview(pil_img)
+        with PilImage.open(buf) as preview:
+            assert preview.size == expected
+
+    def test_logo_scaled_image_keeps_preview_max_px(self):
+        from services.images import _create_watermarked_preview
+
+        pil_img = PilImage.new("RGB", (4000, 3000), color=(50, 100, 150))
+        logo = PilImage.new("RGBA", (20, 20), color=(255, 0, 0, 255))
+        buf = _create_watermarked_preview(pil_img, logo=logo, logo_scale=0.25, logo_position="top_left")
+        with PilImage.open(buf) as preview:
+            assert preview.size == (2048, 1536)
+            # The logo is applied after scaling: 25 % of the preview width (512 px)
+            assert preview.convert("RGB").getpixel((40, 40))[0] > 200
+            assert preview.convert("RGB").getpixel((560, 40))[0] < 100
+
+    def test_small_image_not_upscaled(self):
+        from services.images import _create_watermarked_preview
+
+        pil_img = PilImage.new("RGB", (800, 600), color=(50, 100, 150))
+        buf = _create_watermarked_preview(pil_img)
+        with PilImage.open(buf) as preview:
+            assert preview.size == (800, 600)
+
+    def test_preview_clearly_smaller_than_original(self):
+        from services.images import _create_watermarked_preview
+
+        noise = PilImage.frombytes("RGB", (4000, 3000), os.urandom(4000 * 3000 * 3))
+        original = io.BytesIO()
+        noise.save(original, format="JPEG", quality=95)
+        original_bytes = original.getbuffer().nbytes
+
+        original.seek(0)
+        with PilImage.open(original) as pil_img:
+            buf = _create_watermarked_preview(pil_img)
+        preview_bytes = buf.getbuffer().nbytes
+        with PilImage.open(buf) as preview:
+            assert max(preview.size) == 2048
+        assert preview_bytes < original_bytes * 0.5
 
     def test_logo_composited_at_all_positions(self):
         from services.images import _create_watermarked_preview
@@ -580,7 +664,7 @@ class TestCreateWatermarkedPreview:
         logo = PilImage.new("RGBA", (10, 10), color=(0, 255, 0, 255))
         for position in ("bottom_right", "bottom_left", "top_right", "top_left", "center"):
             buf = _create_watermarked_preview(
-                pil_img, original_file_size=100, logo=logo, logo_scale=0.1, logo_position=position
+                pil_img, logo=logo, logo_scale=0.1, logo_position=position
             )
             assert buf.read(3) == b"\xff\xd8\xff", f"Failed for position={position}"
 
