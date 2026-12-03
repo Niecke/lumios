@@ -47,7 +47,8 @@ MAGIC_BYTES = {
 # File extension per allowed content type
 EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
-PREVIEW_MAX_PX = 2048  # max longest side for preview before watermarking
+PREVIEW_MAX_PX = 2048  # max longest side of the preview, scaled before watermarking
+PREVIEW_QUALITY = 85  # JPEG quality of the first preview encode
 
 def invalidate_watermark_previews(library_id: int) -> None:
     """Drop all cached watermark previews (and their index) of a library."""
@@ -410,13 +411,17 @@ def _apply_logo_watermark(
 
 def _create_watermarked_preview(
     pil_img: PilImage.Image,
-    original_file_size: int,
     logo: PilImage.Image | None = None,
     logo_scale: float = 0.2,
     logo_position: str = "bottom_right",
 ) -> io.BytesIO:
-    """Create a preview with watermark that fits under PREVIEW_MAX_BYTES."""
-    w, h = pil_img.size
+    """Create the watermarked JPEG preview shown to customers.
+
+    The image is scaled to at most PREVIEW_MAX_PX on the long edge (aspect ratio
+    kept, never upscaled), then watermarked, so the watermark keeps its size
+    relative to the preview. It is saved at PREVIEW_QUALITY; should that exceed
+    PREVIEW_MAX_BYTES, lower qualities are tried and the last result is kept.
+    """
     icc_profile = pil_img.info.get("icc_profile")
 
     def _save_jpeg(img: PilImage.Image, quality: int) -> io.BytesIO:
@@ -428,60 +433,32 @@ def _create_watermarked_preview(
         img.save(buf, **save_kwargs)
         return buf
 
-    if original_file_size < PREVIEW_MAX_BYTES:
-        preview = pil_img.convert("RGBA")
-        if logo is not None:
-            preview = _apply_logo_watermark(preview, logo, logo_scale, logo_position)
-        else:
-            tw, th = _WATERMARK_TILE.size
-            for ty in range(-th, h, th):
-                for tx in range(-tw, w, tw):
-                    preview.alpha_composite(_WATERMARK_TILE, dest=(tx, ty))
-        preview = preview.convert("RGB")
-        start_quality = 99
-    else:
-        best_buf: io.BytesIO | None = None
-        for scale_pct in range(90, 30, -10):
-            scale = scale_pct / 100.0
-            new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
-            candidate = pil_img.resize(
-                (new_w, new_h), PilImage.Resampling.LANCZOS
-            ).convert("RGBA")
-            if logo is not None:
-                candidate = _apply_logo_watermark(
-                    candidate, logo, logo_scale, logo_position
-                )
-            else:
-                tw, th = _WATERMARK_TILE.size
-                for ty in range(-th, new_h, th):
-                    for tx in range(-tw, new_w, tw):
-                        candidate.alpha_composite(_WATERMARK_TILE, dest=(tx, ty))
-            candidate_rgb = candidate.convert("RGB")
-            candidate.close()
-            buf = _save_jpeg(candidate_rgb, quality=90)
-            candidate_rgb.close()
-            if buf.tell() <= PREVIEW_MAX_BYTES:
-                buf.seek(0)
-                return buf
-            best_buf = buf
-        if best_buf is not None:
-            best_buf.seek(0)
-            return best_buf
-        preview = pil_img.convert("RGBA")
-        if logo is not None:
-            preview = _apply_logo_watermark(preview, logo, logo_scale, logo_position)
-        preview = preview.convert("RGB")
-        start_quality = 60
+    scaled = pil_img.copy()
+    scaled.thumbnail((PREVIEW_MAX_PX, PREVIEW_MAX_PX), PilImage.Resampling.LANCZOS)
+    preview = scaled.convert("RGBA")
+    scaled.close()
 
-    for quality in (start_quality, 80, 70, 60):
-        buf = _save_jpeg(preview, quality=quality)
-        if buf.tell() <= PREVIEW_MAX_BYTES:
-            buf.seek(0)
-            preview.close()
-            return buf
+    if logo is not None:
+        preview = _apply_logo_watermark(preview, logo, logo_scale, logo_position)
+    else:
+        w, h = preview.size
+        tw, th = _WATERMARK_TILE.size
+        for ty in range(-th, h, th):
+            for tx in range(-tw, w, tw):
+                preview.alpha_composite(_WATERMARK_TILE, dest=(tx, ty))
+
+    preview_rgb = preview.convert("RGB")
+    preview.close()
+
+    try:
+        for quality in (PREVIEW_QUALITY, 80, 70, 60):
+            buf = _save_jpeg(preview_rgb, quality=quality)
+            if buf.tell() <= PREVIEW_MAX_BYTES:
+                break
+    finally:
+        preview_rgb.close()
 
     buf.seek(0)
-    preview.close()
     return buf
 
 
@@ -539,7 +516,6 @@ def process_and_store_image(
     logo = _load_library_logo(library)
     preview_buf = _create_watermarked_preview(
         pil_img,
-        original_file_size=len(file_data),
         logo=logo,
         logo_scale=library.watermark_scale or 0.2,
         logo_position=library.watermark_position or "bottom_right",
