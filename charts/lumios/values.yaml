@@ -109,6 +109,9 @@ backend:
   # entrypoint.py defaults to 2 * cpus + 1, which is far more than a shared
   # 2-vCPU node has memory for.
   gunicornWorkers: 2
+  # Threads per Gunicorn worker (gthread). Keep it at or below the SQLAlchemy
+  # pool per process (pool_size 3 + max_overflow 3 = 6).
+  gunicornThreads: 4
   maxUsers: 100
   agbVersion: "1.1"
   # Feature gate for the video upload routes (VIDEO_UPLOADS_ENABLED). While

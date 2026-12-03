@@ -128,6 +128,36 @@ def test_start_skips_migrations_but_waits_for_database(
     assert len(calls["execv"]) == 1
 
 
+def _gunicorn_option(args, name):
+    return args[args.index(name) + 1]
+
+
+def test_start_uses_threaded_gunicorn_workers(entrypoint, calls, monkeypatch):
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py"])
+    monkeypatch.setenv("RUN_MIGRATIONS", "false")
+    monkeypatch.delenv("GUNICORN_THREADS", raising=False)
+
+    entrypoint.main()
+
+    (_path, args), = calls["execv"]
+    assert _gunicorn_option(args, "--worker-class") == "gthread"
+    assert _gunicorn_option(args, "--threads") == "4"
+    # With gthread the timeout is a heartbeat timeout, not a per-request limit.
+    assert _gunicorn_option(args, "--timeout") == "60"
+    assert args[-1] == "main:create_app()"
+
+
+def test_start_reads_gunicorn_threads_from_env(entrypoint, calls, monkeypatch):
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint.py"])
+    monkeypatch.setenv("RUN_MIGRATIONS", "false")
+    monkeypatch.setenv("GUNICORN_THREADS", "8")
+
+    entrypoint.main()
+
+    (_path, args), = calls["execv"]
+    assert _gunicorn_option(args, "--threads") == "8"
+
+
 def test_start_fails_when_upgrade_fails(entrypoint, monkeypatch):
     def fake_run(cmd, **kwargs):
         if cmd[3:5] == ["db", "upgrade"]:

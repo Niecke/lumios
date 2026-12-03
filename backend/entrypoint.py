@@ -148,6 +148,10 @@ def main() -> None:
     workers = os.environ.get(
         "GUNICORN_WORKERS", str(2 * multiprocessing.cpu_count() + 1)
     )
+    # Threaded workers: a long request (ZIP download) holds one thread, not the
+    # whole process, so the other threads keep answering. 4 threads stay below
+    # the per-process SQLAlchemy pool (pool_size 3 + max_overflow 3).
+    threads = os.environ.get("GUNICORN_THREADS", "4")
     args = [
         PYTHON,
         "-m",
@@ -156,6 +160,10 @@ def main() -> None:
         "0.0.0.0:8080",
         "--workers",
         workers,
+        "--worker-class",
+        "gthread",
+        "--threads",
+        threads,
         "--worker-tmp-dir",
         "/dev/shm",
         "--control-socket",
@@ -164,6 +172,9 @@ def main() -> None:
         "info",
         "--log-config",
         "/app/gunicorn_logging.conf",
+        # With gthread this is only the worker heartbeat timeout, not a limit
+        # per request, so a download longer than 60 s is not killed
+        # (https://docs.gunicorn.org/en/stable/settings.html#timeout).
         "--timeout",
         "60",
         "--graceful-timeout",

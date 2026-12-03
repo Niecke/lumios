@@ -124,6 +124,8 @@ they are not repeated here.
   value: {{ .Values.backend.notificationRetentionDays | quote }}
 - name: GUNICORN_WORKERS
   value: {{ .Values.backend.gunicornWorkers | quote }}
+- name: GUNICORN_THREADS
+  value: {{ .Values.backend.gunicornThreads | quote }}
 - name: VIDEO_UPLOADS_ENABLED
   value: {{ .Values.backend.videoUploadsEnabled | quote }}
 - name: MAX_VIDEO_FILE_SIZE
