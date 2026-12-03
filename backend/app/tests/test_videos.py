@@ -487,11 +487,11 @@ class TestProcessVideo:
 
     def test_evicts_public_and_storage_caches(self, video, library, owner, storage):
         with patch("services.videos._extract_video_info", return_value=_frame_info()), patch(
-            "services.videos.cache_delete_pattern"
+            "services.videos.invalidate_public_library_cache"
         ) as pattern, patch("services.videos.cache_delete") as single:
             process_video(VIDEO_UUID)
 
-        pattern.assert_called_once_with(f"public:library:{library.uuid}:*")
+        pattern.assert_called_once_with(library.uuid)
         single.assert_any_call(f"user:storage:{owner.id}")
 
     def test_steps_are_reported_in_order_and_cleared(self, video, storage):
@@ -813,16 +813,16 @@ class TestExpireUnfinalizedUploads:
 
     def test_evicts_public_and_storage_caches(self, owner, library, storage):
         _aged_video(library, timedelta(hours=2))
-        with patch("services.videos.cache_delete_pattern") as cdp, patch(
+        with patch("services.videos.invalidate_public_library_cache") as cdp, patch(
             "services.videos.cache_delete"
         ) as cdel:
             expire_unfinalized_uploads()
 
-        cdp.assert_called_once_with(f"public:library:{library.uuid}:*")
+        cdp.assert_called_once_with(library.uuid)
         cdel.assert_called_once_with(f"user:storage:{owner.id}")
 
     def test_nothing_to_do_touches_no_cache(self, library, storage):
-        with patch("services.videos.cache_delete_pattern") as cdp:
+        with patch("services.videos.invalidate_public_library_cache") as cdp:
             assert expire_unfinalized_uploads() == 0
         cdp.assert_not_called()
 

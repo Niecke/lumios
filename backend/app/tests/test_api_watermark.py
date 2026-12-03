@@ -8,6 +8,7 @@ Tests for watermark endpoints:
 
 Also covers:
   _create_watermarked_preview() with and without logo
+  the pixel limit on logo upload and _load_library_logo()
 """
 
 import io
@@ -203,6 +204,44 @@ class TestUploadWatermark:
 # ---------------------------------------------------------------------------
 # DELETE /watermark — remove logo
 # ---------------------------------------------------------------------------
+
+
+class TestWatermarkPixelLimit:
+
+    @patch("services.images.MAX_IMAGE_PIXELS", 10)
+    @patch("blueprints.api.libraries.storage")
+    def test_rejects_logo_over_pixel_limit(self, mock_storage, client, photographer, library):
+        library.watermark_gcs_key = "watermarks/old.png"
+        db.session.commit()
+        token = make_token(photographer)
+        res = upload_logo(client, library.id, token, make_png_bytes(4, 4))
+        assert res.status_code == 413
+        assert res.get_json()["error"].startswith("Watermark dimensions too large")
+        mock_storage.upload_fileobj.assert_not_called()
+        db.session.refresh(library)
+        assert library.watermark_gcs_key == "watermarks/old.png"
+
+    @patch("services.images.MAX_IMAGE_PIXELS", 10)
+    @patch("services.images.storage")
+    def test_load_library_logo_over_limit_returns_none(self, mock_storage, app, library):
+        from services.images import _load_library_logo
+
+        library.watermark_gcs_key = "watermarks/big.png"
+        mock_storage.get_object_bytes.return_value = make_png_bytes(4, 4)
+        with app.app_context(), \
+                patch.object(PilImage.Image, "load", autospec=True) as mock_load:
+            assert _load_library_logo(library) is None
+        mock_load.assert_not_called()
+
+    @patch("services.images.storage")
+    def test_load_library_logo_under_limit_returns_rgba(self, mock_storage, app, library):
+        from services.images import _load_library_logo
+
+        library.watermark_gcs_key = "watermarks/ok.png"
+        mock_storage.get_object_bytes.return_value = make_png_bytes(4, 4)
+        with app.app_context():
+            logo = _load_library_logo(library)
+        assert logo is not None and logo.mode == "RGBA" and logo.size == (4, 4)
 
 
 class TestDeleteWatermark:
@@ -497,12 +536,12 @@ class TestWatermarkPreviewCaching:
         assert res.status_code == 200
         mock_inv.assert_called_once_with(prepared.id)
 
-    @patch("services.images.cache_delete_pattern")
-    def test_invalidate_deletes_library_pattern(self, mock_del):
+    @patch("services.images.cache_delete_indexed")
+    def test_invalidate_deletes_library_index(self, mock_del):
         from services.images import invalidate_watermark_previews
 
         invalidate_watermark_previews(7)
-        mock_del.assert_called_once_with("watermark_preview:7:*")
+        mock_del.assert_called_once_with("watermark_preview:7:index")
 
 
 # ---------------------------------------------------------------------------

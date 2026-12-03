@@ -14,14 +14,17 @@ from config import (
     WATERMARK_PREVIEW_CACHE_MAX_BYTES,
     WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
 )
-from services.redis_client import cache_delete_pattern, cache_get_bytes, cache_set_bytes_capped
+from services.redis_client import cache_get_bytes, cache_set_bytes_capped, invalidate_public_library_cache
 from services.images import (
     _build_placeholder_image,
     _create_watermarked_preview,
     _load_library_logo,
     abort_watermark_run,
     enqueue_apply_library_watermark,
+    ImageTooLargeError,
     invalidate_watermark_previews,
+    open_checked,
+    pixel_limit_message,
     start_library_watermark_run,
     WATERMARK_LOGO_MAX_BYTES,
     WATERMARK_LOGO_MAGIC,
@@ -223,7 +226,7 @@ def update_library(library_id: int):
         related_object_id=library.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     return jsonify(library.to_dict())
 
 
@@ -268,8 +271,11 @@ def upload_watermark(library_id: int):
         return jsonify({"error": "File content does not match its declared type"}), 415
 
     try:
-        logo = PilImage.open(io.BytesIO(file_data))
+        # Rejects a logo above the pixel limit from its header, before any decode
+        logo = open_checked(file_data)
         logo.verify()
+    except ImageTooLargeError:
+        return jsonify({"error": pixel_limit_message("Watermark")}), 413
     except Exception:
         return jsonify({"error": "File is not a valid PNG image"}), 415
 
@@ -495,5 +501,5 @@ def delete_library(library_id: int):
         related_object_id=library.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     return "", 204

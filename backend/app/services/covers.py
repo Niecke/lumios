@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from models import Image, ImageProcessingStatus, Library, db
 from services import storage
-from services.redis_client import cache_delete_pattern
+from services.redis_client import invalidate_public_library_cache
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +171,7 @@ def generate_library_cover(library_id: int) -> None:
                 library.cover_key = None
                 db.session.commit()
                 _delete_old_cover(old_key, None)
-                cache_delete_pattern(f"public:library:{library.uuid}:*")
+                invalidate_public_library_cache(library.uuid)
             return
 
         buf = _compose(usable)
@@ -191,4 +191,4 @@ def generate_library_cover(library_id: int) -> None:
         _delete_old_cover(new_key, None)
         raise
     _delete_old_cover(old_key, new_key)
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)

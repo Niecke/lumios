@@ -267,6 +267,8 @@
     "publicUploadsNotEnabled": "Public uploads are not enabled for this library",
     "watermarkMustBePng": "Watermark must be a PNG image",
     "watermarkTooLarge": "Watermark file too large (max 5 MB)",
+    "watermarkDimensionsTooLarge": "Watermark dimensions too large (max 64 megapixels)",
+    "imageDimensionsTooLarge": "Image dimensions too large (max 64 megapixels)",
     "storageError": "Storage error. Please try again.",
     "invalidLanguage": "Invalid or missing language",
     "imageNotFound": "Image not found",
@@ -299,7 +301,6 @@
     "ratingRequired": "Please choose a rating",
     "accountDeactivated": "Account deactivated",
     "sessionExpired": "Your session has expired. Please sign in again.",
-    "imageDimensionsTooLarge": "The image dimensions are too large",
     "watermarkRunActive": "The watermarks are already being updated",
     "watermarkRunNotStarted": "Could not start updating the watermarks. Please try again."
   },
