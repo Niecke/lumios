@@ -500,18 +500,14 @@ class TestApiPasswordLogin:
         )
         assert "token" not in res.get_json()
 
-    @pytest.mark.parametrize(
-        "email", ["pending-login@test.com", "inactive@test.com"]
-    )
+    @pytest.mark.parametrize("email", ["pending-login@test.com", "inactive@test.com"])
     def test_wrong_password_on_pending_or_inactive_counts_as_failure(
         self, client, pending_user, inactive_user, email
     ):
         from config import FAILED_LOGIN_MAX_ATTEMPTS
 
         for _ in range(FAILED_LOGIN_MAX_ATTEMPTS):
-            res = client.post(
-                self.ENDPOINT, json={"email": email, "password": "wrong"}
-            )
+            res = client.post(self.ENDPOINT, json={"email": email, "password": "wrong"})
             assert res.status_code == 401
         res = client.post(self.ENDPOINT, json={"email": email, "password": "wrong"})
         assert res.status_code == 429
