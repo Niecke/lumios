@@ -41,16 +41,29 @@ PAGE_SIZE_DEFAULT = 20
 PAGE_SIZE_MAX = 50
 
 
-def _photo_dict(image: Image, user_id: int) -> dict:
-    """Photo as the photographer sees it: preview and thumbnail only once they exist."""
-    preview_url = thumb_url = None
+def _photo_variants(image: Image) -> tuple[str, ...]:
+    """Variants whose URLs the photographer gets: previews and thumbs only once they exist."""
     if image.processing_status == ImageProcessingStatus.ready:
-        preview_url = storage.get_presigned_url(image.storage_path("previews", user_id=user_id))
-        thumb_url = storage.get_presigned_url(image.storage_path("thumbs", user_id=user_id))
+        return ("originals", "previews", "thumbs")
+    return ("originals",)
+
+
+def _photo_dict(image: Image, user_id: int, urls: dict | None = None) -> dict:
+    """Photo as the photographer sees it: preview and thumbnail only once they exist.
+
+    *urls* is a ``storage.presign_many`` result that holds this photo's URLs; without it
+    each URL is presigned on its own.
+    """
+
+    def url(variant: str) -> str:
+        path = image.storage_path(variant, user_id=user_id)
+        return urls[(path, None)] if urls is not None else storage.get_presigned_url(path)
+
+    variants = _photo_variants(image)
     return image.to_dict(
-        original_url=storage.get_presigned_url(image.storage_path("originals", user_id=user_id)),
-        preview_url=preview_url,
-        thumb_url=thumb_url,
+        original_url=url("originals"),
+        preview_url=url("previews") if "previews" in variants else None,
+        thumb_url=url("thumbs") if "thumbs" in variants else None,
     )
 
 
@@ -133,15 +146,30 @@ def list_images(library_id: int):
     total = _media_count(library_id)
     items = _media_page(library_id, (page - 1) * page_size, page_size)
 
+    # Collect every URL of the page first: one cache MGET + one pipelined write.
+    requests = []
+    for media_type, obj in items:
+        if media_type == "photo":
+            variants = _photo_variants(obj)
+        elif obj.processing_status == VideoProcessingStatus.ready:
+            variants = ("originals", "thumbs")
+        else:
+            continue
+        requests.extend((obj.storage_path(v, user_id=user_id), None) for v in variants)
+    urls = storage.presign_many(requests)
+
+    def url(obj, variant):
+        return urls[(obj.storage_path(variant, user_id=user_id), None)]
+
     media_dicts = []
     for media_type, obj in items:
         if media_type == "photo":
-            media_dicts.append(_photo_dict(obj, user_id))
+            media_dicts.append(_photo_dict(obj, user_id, urls))
         else:
             orig_url = thumb_url = None
             if obj.processing_status == VideoProcessingStatus.ready:
-                orig_url = storage.get_presigned_url(obj.storage_path("originals", user_id=user_id))
-                thumb_url = storage.get_presigned_url(obj.storage_path("thumbs", user_id=user_id))
+                orig_url = url(obj, "originals")
+                thumb_url = url(obj, "thumbs")
             media_dicts.append(obj.to_dict(original_url=orig_url, thumb_url=thumb_url))
 
     return jsonify(
