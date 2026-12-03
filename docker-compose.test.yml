@@ -5,6 +5,26 @@
 #   - Backend: removes dev volume mounts (uses built image), enables test seeding
 #   - All services: overrides credentials with known test values (no .env dependency)
 #   - Backend: adds healthcheck so the CI wait-loop has a stable signal
+#   - worker-photo: same settings as the backend, builds thumbnails + previews
+#     (an uploaded photo stays `processing` until it ran)
+
+x-backend-env: &backend-env
+  POSTGRES_USER: lumios
+  POSTGRES_PASSWORD: your_secure_password
+  POSTGRES_HOST: postgres
+  POSTGRES_DB: lumios
+  SECRET_KEY: test-secret-key-at-least-32-chars-long!
+  JWT_SECRET: test-jwt-secret-key-at-least-32-chars!!
+  DEBUG: "true"
+  S3_ENDPOINT_URL: http://s3:7070
+  S3_PUBLIC_ENDPOINT_URL: http://localhost:7070
+  S3_ACCESS_KEY: lumios
+  S3_SECRET_KEY: test-s3-secret-key-at-least-32-chars!
+  S3_BUCKET: lumios
+  RATELIMIT_ENABLED: "false"
+  PASSWORD_HASHER_TIME_COST: "1"
+  PASSWORD_HASHER_MEMORY_COST: "8"
+  PASSWORD_HASHER_PARALLELISM: "1"
 
 services:
   postgres:
@@ -36,23 +56,8 @@ services:
     volumes: []
     env_file: []
     environment:
-      POSTGRES_USER: lumios
-      POSTGRES_PASSWORD: your_secure_password
-      POSTGRES_HOST: postgres
-      POSTGRES_DB: lumios
-      SECRET_KEY: test-secret-key-at-least-32-chars-long!
-      JWT_SECRET: test-jwt-secret-key-at-least-32-chars!!
-      DEBUG: "true"
-      S3_ENDPOINT_URL: http://s3:7070
-      S3_PUBLIC_ENDPOINT_URL: http://localhost:7070
-      S3_ACCESS_KEY: lumios
-      S3_SECRET_KEY: test-s3-secret-key-at-least-32-chars!
-      S3_BUCKET: lumios
+      <<: *backend-env
       SEED_TEST_DATA: "true"
-      RATELIMIT_ENABLED: "false"
-      PASSWORD_HASHER_TIME_COST: "1"
-      PASSWORD_HASHER_MEMORY_COST: "8"
-      PASSWORD_HASHER_PARALLELISM: "1"
     healthcheck:
       test:
         [
@@ -65,6 +70,13 @@ services:
       timeout: 5s
       retries: 12
       start_period: 30s
+
+  worker-photo:
+    volumes: []
+    env_file: []
+    environment:
+      <<: *backend-env
+      RUN_MIGRATIONS: "false"
 
   # Disable services not needed for backend integration tests
   frontend:
