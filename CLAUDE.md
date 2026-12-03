@@ -421,11 +421,12 @@ f"photos/{photographer_id}/{library_id}/covers/cover-{8 hex}.jpg"  # library cov
 2. Library must have fewer than `max_images_per_library` images (respects subscription tier)
 3. Photographer must own the library
 4. Originals are stored with private metadata stripped, all three formats fail closed. JPEG (`_strip_jpeg_metadata`) is rewritten with an allowlist of segments (structure, JFIF, ICC profile, Adobe APP14); its EXIF block keeps only the Orientation tag, and the embedded thumbnail, XMP, IPTC, comments and other APPn segments are dropped. Data after the first EOI of the final scan (second image of an MPO / gain-map JPEG, motion-photo trailer, padding) is truncated, not rejected; a JPEG without EOI is rejected. PNG (`_strip_png_metadata`) and WebP (`_strip_webp_metadata`) keep only the EXIF Orientation; a PNG or WebP with an unparseable EXIF chunk is rejected with 415 too. PNG keeps an allowlist of rendering chunks and a PNG with a malformed chunk structure (bad length or CRC, data after IEND) is rejected with 415; a JPEG whose segments or EXIF cannot be parsed and a WebP that cannot be parsed are rejected with 415 as well, in `validate_upload`, nothing is stored
+5. Pixel limit: an image with more than `MAX_IMAGE_PIXELS` (64 MP, `services/images.py`) pixels is rejected with 413 `Image dimensions too large (max 64 megapixels)`, checked from the header (`open_checked`) before any pixel is decoded; a `DecompressionBombError` from Pillow gives the same answer. Watermark logos get the same check (413 `Watermark dimensions too large (max 64 megapixels)`; a stored logo above the limit is skipped like an unreadable one). `PIL.Image.MAX_IMAGE_PIXELS` is set to the same value at import, so every other `Image.open` in the process warns above 64 MP and raises above 128 MP
 
 ### Thumbnail generation for images (inline, no queue)
 1. Validate MIME type and library capacity
 2. Generate watermarked preview with Pillow (custom watermark image per library, or centred text overlay)
-3. Generate thumbnail (600px longest side) with Pillow
+3. Generate thumbnail (600px longest side) with Pillow from a second, reduced decode of the upload (`draft()` for JPEG, EXIF orientation applied in place), never from a full-size copy
 4. Upload all three variants to S3
 5. Insert image metadata to DB
 6. Return image metadata in response
