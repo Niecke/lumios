@@ -266,6 +266,8 @@
     "publicUploadsNotEnabled": "Uploads durch Besucher sind für diese Galerie nicht aktiviert",
     "watermarkMustBePng": "Das Wasserzeichen muss ein PNG-Bild sein",
     "watermarkTooLarge": "Die Wasserzeichen-Datei ist zu groß (max. 5 MB)",
+    "watermarkDimensionsTooLarge": "Das Wasserzeichen ist zu groß (max. 64 Megapixel)",
+    "imageDimensionsTooLarge": "Das Foto ist zu groß (max. 64 Megapixel)",
     "storageError": "Speicherfehler. Bitte versuchen Sie es erneut.",
     "invalidLanguage": "Sprache fehlt oder ist ungültig",
     "imageNotFound": "Foto nicht gefunden",
