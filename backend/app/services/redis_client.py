@@ -76,6 +76,39 @@ def cache_set(key: str, value, ttl: int = 300) -> None:
         pass
 
 
+def cache_get_many(keys: list[str]) -> list:
+    """Return the cached JSON values for *keys* with one ``MGET``.
+
+    The result has one entry per key, ``None`` for a miss.  Without Redis or
+    when Redis fails every entry is ``None``.
+    """
+    if not keys:
+        return []
+    r = get_redis()
+    if r is None:
+        return [None] * len(keys)
+    try:
+        return [json.loads(raw) if raw else None for raw in r.mget(keys)]
+    except Exception:
+        return [None] * len(keys)
+
+
+def cache_set_many(items: dict, ttl: int = 300) -> None:
+    """Store JSON-serialisable values with one TTL in a single pipeline."""
+    if not items:
+        return
+    r = get_redis()
+    if r is None:
+        return
+    try:
+        pipe = r.pipeline(transaction=False)
+        for key, value in items.items():
+            pipe.setex(key, ttl, json.dumps(value))
+        pipe.execute()
+    except Exception:
+        pass
+
+
 def cache_delete(key: str) -> None:
     """Delete a single cache key."""
     r = get_redis()
