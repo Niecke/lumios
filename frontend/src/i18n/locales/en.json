@@ -232,7 +232,8 @@
     "save": "Save position & size",
     "updateExisting": "Update existing images",
     "updating": "Updating watermarks…",
-    "updated": "Updated {{updated}} of {{total}} images.",
+    "runActive": "Updating watermarks in the background…",
+    "runProgress": "{{done}} of {{total}} photos updated, {{failed}} failed.",
     "previewAlt": "Watermark preview",
     "previewFailed": "Failed to load preview",
     "uploadFailed": "Upload failed"
@@ -266,6 +267,8 @@
     "publicUploadsNotEnabled": "Public uploads are not enabled for this library",
     "watermarkMustBePng": "Watermark must be a PNG image",
     "watermarkTooLarge": "Watermark file too large (max 5 MB)",
+    "watermarkDimensionsTooLarge": "Watermark dimensions too large (max 64 megapixels)",
+    "imageDimensionsTooLarge": "Image dimensions too large (max 64 megapixels)",
     "storageError": "Storage error. Please try again.",
     "invalidLanguage": "Invalid or missing language",
     "imageNotFound": "Image not found",
@@ -276,6 +279,8 @@
     "invalidActivationToken": "Invalid activation token",
     "noFile": "No file selected",
     "fileTypeMismatch": "File content does not match its declared type",
+    "fileTooLarge": "File too large (max {{max}} MB)",
+    "fileSizeMismatch": "The uploaded file does not match the declared size",
     "ticketSubmitFailed": "Unable to submit ticket. Please try again later.",
     "feedbackSubmitFailed": "Unable to submit feedback. Please try again later.",
     "videoTimeout": "Video processing timed out",
@@ -284,6 +289,7 @@
     "requestFailed": "Request failed ({{status}})",
     "maxLength": "Must be {{max}} characters or fewer",
     "missingCredential": "Google sign-in failed: no credential received",
+    "invalidSignInRequest": "Google sign-in failed: invalid request, please try again",
     "googleVerifyFailed": "Could not verify Google token. Please try again later.",
     "emailPasswordRequired": "Email and password are required",
     "emailRequired": "Email is required",
@@ -294,7 +300,9 @@
     "bodyRequired": "Message is required",
     "ratingRequired": "Please choose a rating",
     "accountDeactivated": "Account deactivated",
-    "sessionExpired": "Your session has expired. Please sign in again."
+    "sessionExpired": "Your session has expired. Please sign in again.",
+    "watermarkRunActive": "The watermarks are already being updated",
+    "watermarkRunNotStarted": "Could not start updating the watermarks. Please try again."
   },
   "uploads": {
     "widgetLabel": "Uploads",

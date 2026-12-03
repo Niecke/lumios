@@ -45,8 +45,20 @@ VIDEO_JOB_TIMEOUT_SECONDS = int(os.getenv("VIDEO_JOB_TIMEOUT_SECONDS", "600"))
 # Finished jobs (and their events) older than this are deleted by the daily clean_old_jobs task
 WORKER_JOB_RETENTION_DAYS = int(os.getenv("WORKER_JOB_RETENTION_DAYS", "30"))
 
+# GDPR exports are split into ZIP files of at most about this size (the
+# split happens between two files, so one archive can exceed it by one
+# photo or video). Each ZIP is one multipart upload of 8 MiB parts, which S3
+# limits to 10,000 parts (78 GiB), hence the upper bound.
+GDPR_EXPORT_ARCHIVE_MAX_GIB = int(os.getenv("GDPR_EXPORT_ARCHIVE_MAX_GIB", "50"))
+if not 1 <= GDPR_EXPORT_ARCHIVE_MAX_GIB <= 70:
+    raise ValueError("GDPR_EXPORT_ARCHIVE_MAX_GIB must be between 1 and 70")
+GDPR_EXPORT_ARCHIVE_MAX_BYTES = GDPR_EXPORT_ARCHIVE_MAX_GIB * 1024**3
+
 # Seen notifications older than this (by seen_at) are deleted by `flask purge-notifications`
 NOTIFICATION_RETENTION_DAYS = int(os.getenv("NOTIFICATION_RETENTION_DAYS", "90"))
+
+# Soft-deleted accounts are hard-deleted by `flask purge-deleted-accounts` after this many days
+ACCOUNT_RETENTION_DAYS = 30
 
 # Database
 POSTGRES_USER = str(os.getenv("POSTGRES_USER", "lumios"))
@@ -90,6 +102,10 @@ FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 SECRET_KEY = os.getenv("SECRET_KEY")
 JWT_SECRET = os.getenv("JWT_SECRET")
 JWT_EXPIRY_SECONDS = int(os.getenv("JWT_EXPIRY_SECONDS", 3600))
+# Absolute lifetime of an admin UI session, counted from login (8 h)
+ADMIN_SESSION_LIFETIME_SECONDS = int(os.getenv("ADMIN_SESSION_LIFETIME_SECONDS", "28800"))
+if ADMIN_SESSION_LIFETIME_SECONDS <= 0:
+    raise ValueError("ADMIN_SESSION_LIFETIME_SECONDS must be greater than 0")
 RATELIMIT_ENABLED = os.getenv("RATELIMIT_ENABLED", "true").lower() not in (
     "false",
     "0",
@@ -114,6 +130,7 @@ S3_PUBLIC_ENDPOINT_URL = os.getenv("S3_PUBLIC_ENDPOINT_URL", S3_ENDPOINT_URL)
 S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "").strip()
 S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "").strip()
 S3_BUCKET = os.getenv("S3_BUCKET", "lumios")
+S3_REGION = os.getenv("S3_REGION", "auto")
 
 # Off-site backups (GCS over its S3-compatible XML API), listed read-only for the
 # admin System page. Use read-only HMAC keys; empty bucket or keys = not configured.

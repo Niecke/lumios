@@ -66,6 +66,9 @@ export const imagesApi = {
     });
   },
 
+  get: (libraryId: number, imageId: number, signal?: AbortSignal) =>
+    apiFetch<Image>(`/api/v1/libraries/${libraryId}/images/${imageId}`, { signal }),
+
   delete: (libraryId: number, imageId: number) =>
     apiFetch<void>(`/api/v1/libraries/${libraryId}/images/${imageId}`, {
       method: "DELETE",

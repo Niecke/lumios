@@ -4,7 +4,16 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select, text
 
-from models import AuditLogType, Video, VideoProcessingStatus, WorkerHeartbeat, WorkerJobError, db
+from models import (
+    AuditLogType,
+    Image,
+    ImageProcessingStatus,
+    Video,
+    VideoProcessingStatus,
+    WorkerHeartbeat,
+    WorkerJobError,
+    db,
+)
 from services.audit import write_audit_log
 from services.videos import get_video_step
 
@@ -13,7 +22,7 @@ HEARTBEAT_ALIVE_SECONDS = 30
 QUEUE_STALE_SECONDS = 600
 
 # Pipelines whose workers must run even when nothing is queued
-REQUIRED_QUEUES = ("default", "video", "photo")
+REQUIRED_QUEUES = ("default", "video", "photo", "export")
 
 # Finished jobs carry recipient addresses in their arguments: the list and the pruning job
 # must agree on the retention
@@ -34,19 +43,17 @@ def _known_tasks() -> list[str]:
 
 
 def _target(args: dict | None) -> str | None:
-    """What a job works on (video, library, user, ticket or recipient), never the rest of its payload."""
+    """What a job works on (video, image, library, user, ticket or recipient), never the rest of its payload."""
     args = args or {}
-    for key in ("video_uuid", "library_id", "user_id", "ticket_id", "user_email", "photographer_email", "email"):
+    for key in ("video_uuid", "image_id", "library_id", "user_id", "ticket_id", "user_email", "photographer_email", "email"):
         if args.get(key):
             return str(args[key])
     return None
 
 
-def _pipeline_counts(now: datetime) -> dict[str, dict]:
-    pipelines = {
-        q: {"queued": 0, "running": 0, "failed": 0, "finished_24h": 0, "oldest_queued_age": None}
-        for q in _queues()
-    }
+def _status_counts() -> dict[str, dict[str, int]]:
+    """Jobs per queue by raw Procrastinate status (todo, doing, failed, succeeded, ...)."""
+    counts: dict[str, dict[str, int]] = {}
     rows = db.session.execute(
         text(
             "SELECT queue_name, status::text AS status, count(*) AS n "
@@ -54,24 +61,13 @@ def _pipeline_counts(now: datetime) -> dict[str, dict]:
         )
     )
     for queue, status, n in rows:
-        if queue not in pipelines:
-            continue
-        key = {"todo": "queued", "doing": "running", "failed": "failed"}.get(status)
-        if key:
-            pipelines[queue][key] = n
+        counts.setdefault(queue, {})[status] = n
+    return counts
 
-    rows = db.session.execute(
-        text(
-            "SELECT j.queue_name, count(*) AS n FROM procrastinate_events e "
-            "JOIN procrastinate_jobs j ON j.id = e.job_id "
-            "WHERE e.type = 'succeeded' AND e.at >= :since GROUP BY j.queue_name"
-        ),
-        {"since": now - timedelta(hours=24)},
-    )
-    for queue, n in rows:
-        if queue in pipelines:
-            pipelines[queue]["finished_24h"] = n
 
+def _oldest_queued_ages(now: datetime) -> dict[str, int]:
+    """Seconds the oldest waiting job of each queue has been waiting; queues without one are absent."""
+    ages: dict[str, int] = {}
     # A job scheduled for later (retry backoff) is not waiting yet
     rows = db.session.execute(
         text(
@@ -85,11 +81,58 @@ def _pipeline_counts(now: datetime) -> dict[str, dict]:
         {"now": now},
     )
     for queue, since in rows:
-        if queue in pipelines and since is not None:
-            pipelines[queue]["oldest_queued_age"] = max(
-                0, int((now - since).total_seconds())
-            )
+        if since is not None:
+            ages[queue] = max(0, int((now - since).total_seconds()))
+    return ages
+
+
+def _pipeline_counts(now: datetime) -> dict[str, dict]:
+    pipelines = {
+        q: {"queued": 0, "running": 0, "failed": 0, "finished_24h": 0, "oldest_queued_age": None}
+        for q in _queues()
+    }
+    for queue, statuses in _status_counts().items():
+        if queue not in pipelines:
+            continue
+        for status, n in statuses.items():
+            key = {"todo": "queued", "doing": "running", "failed": "failed"}.get(status)
+            if key:
+                pipelines[queue][key] = n
+
+    rows = db.session.execute(
+        text(
+            "SELECT j.queue_name, count(*) AS n FROM procrastinate_events e "
+            "JOIN procrastinate_jobs j ON j.id = e.job_id "
+            "WHERE e.type = 'succeeded' AND e.at >= :since GROUP BY j.queue_name"
+        ),
+        {"since": now - timedelta(hours=24)},
+    )
+    for queue, n in rows:
+        if queue in pipelines:
+            pipelines[queue]["finished_24h"] = n
+
+    for queue, age in _oldest_queued_ages(now).items():
+        if queue in pipelines:
+            pipelines[queue]["oldest_queued_age"] = age
     return pipelines
+
+
+def queue_metrics(now: datetime) -> dict[str, dict]:
+    """Per queue: jobs by raw status, age of the oldest waiting job (None if none) and alive pods.
+
+    Read by the Prometheus queue collector (services/metrics.py); unknown queues are left out.
+    """
+    statuses = _status_counts()
+    ages = _oldest_queued_ages(now)
+    liveness = _liveness(now)
+    return {
+        q: {
+            "jobs": dict(statuses.get(q, {})),
+            "oldest_queued_age": ages.get(q),
+            "alive": liveness[q]["alive"],
+        }
+        for q in _queues()
+    }
 
 
 def _liveness(now: datetime) -> dict[str, dict]:
@@ -294,16 +337,55 @@ def retry_failed_job(job_id: int, admin_user_id: int) -> bool:
 
     from worker import open_for_defer, worker_app
 
-    open_for_defer()
-    worker_app.job_manager.retry_job_by_id(job_id, retry_at=datetime.now(timezone.utc))
-
+    # Switch the target back to processing and commit *before* the job is
+    # queued again: the worker may finish it (and commit ready) before this
+    # request ends, and a later commit of processing would overwrite that.
     target = _target(job["args"])
+    args = job["args"] or {}
+    reset = None  # (row, previous status) to restore if the retry fails
+    uncounted_run = None  # (library_id, run_id) whose failure count was taken back
     if job["task_name"] == "process_video" and target:
         video = db.session.execute(
             select(Video).where(Video.uuid == target)
         ).scalar_one_or_none()
         if video is not None:
+            reset = (video, video.processing_status)
             video.processing_status = VideoProcessingStatus.processing
+    elif job["task_name"] == "process_photo" and target and not args.get("run_id"):
+        image = db.session.get(Image, int(target))
+        if image is not None and image.processing_status == ImageProcessingStatus.failed:
+            reset = (image, image.processing_status)
+            image.processing_status = ImageProcessingStatus.processing
+    db.session.commit()
+    if job["task_name"] == "process_photo" and args.get("run_id"):
+        # The failure was counted when the job gave up; the retried job counts
+        # again at its new final outcome (also committed before the retry).
+        from services.images import uncount_watermark_run_failure
+
+        run_library_id = args.get("library_id")
+        if run_library_id is None and target:
+            image = db.session.get(Image, int(target))
+            run_library_id = image.library_id if image is not None else None
+        if run_library_id is not None and uncount_watermark_run_failure(
+            run_library_id, args["run_id"]
+        ):
+            uncounted_run = (run_library_id, args["run_id"])
+
+    try:
+        open_for_defer()
+        worker_app.job_manager.retry_job_by_id(job_id, retry_at=datetime.now(timezone.utc))
+    except Exception:
+        db.session.rollback()
+        if reset is not None:
+            row, previous = reset
+            row.processing_status = previous
+            db.session.commit()
+        if uncounted_run is not None:
+            from services.images import record_watermark_run_result
+
+            record_watermark_run_result(*uncounted_run, ok=False)
+        raise
+
     db.session.execute(delete(WorkerJobError).where(WorkerJobError.job_id == job_id))
     write_audit_log(
         AuditLogType.worker_job_retried,
