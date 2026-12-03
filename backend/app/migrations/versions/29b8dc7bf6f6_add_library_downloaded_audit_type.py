@@ -1,7 +1,7 @@
 """add library_downloaded audit type
 
 Revision ID: 29b8dc7bf6f6
-Revises: 5e0be0cfa106
+Revises: 77113fdf0156
 Create Date: 2026-12-03 09:24:52.974697
 
 """
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision = '29b8dc7bf6f6'
-down_revision = '5e0be0cfa106'
+down_revision = '77113fdf0156'
 branch_labels = None
 depends_on = None
 

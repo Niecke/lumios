@@ -62,6 +62,9 @@ MAGIC_BYTES = {
 # File extension per allowed content type
 EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
+PREVIEW_MAX_PX = 2048  # max longest side of the preview, scaled before watermarking
+PREVIEW_QUALITY = 85  # JPEG quality of the first preview encode
+
 # EXIF Orientation values that rotate by 90/270 degrees (width and height swap)
 _ORIENTATION_SWAPS_AXES = frozenset({5, 6, 7, 8})
 
@@ -500,20 +503,23 @@ def _apply_watermark(
 
 def _create_watermarked_preview(
     pil_img: PilImage.Image,
-    original_file_size: int,
     logo: PilImage.Image | None = None,
     logo_scale: float = 0.2,
     logo_position: str = "bottom_right",
     consume: bool = False,
 ) -> io.BytesIO:
-    """Create a preview with watermark that fits under PREVIEW_MAX_BYTES.
+    """Create the watermarked JPEG preview shown to customers.
+
+    The photo is scaled to at most PREVIEW_MAX_PX on the long edge (aspect ratio
+    kept, never upscaled) before the watermark is drawn, so the watermark keeps
+    its size relative to the preview. It is saved at PREVIEW_QUALITY; should that
+    exceed PREVIEW_MAX_BYTES, lower qualities are tried and the last one is kept.
 
     The watermark is drawn on an RGB image in place, so no RGBA copy of the
     photo is made. With ``consume`` the caller hands ``pil_img`` over: an RGB
-    image is watermarked as it is and any other one is closed once converted,
-    so only one full-size copy exists at a time (photo worker memory).
+    image that needs no scaling is watermarked as it is, any other one is closed
+    once converted or scaled (photo worker memory).
     """
-    w, h = pil_img.size
     icc_profile = pil_img.info.get("icc_profile")
 
     def _save_jpeg(img: PilImage.Image, quality: int) -> io.BytesIO:
@@ -525,49 +531,40 @@ def _create_watermarked_preview(
         img.save(buf, **save_kwargs)
         return buf
 
-    def _full_size_rgb() -> PilImage.Image:
-        if consume and pil_img.mode == "RGB":
-            return pil_img
-        rgb = pil_img.convert("RGB")
-        if consume:
-            pil_img.close()
-        return rgb
+    def _replace(old: PilImage.Image, new: PilImage.Image) -> PilImage.Image:
+        # Close the image being replaced, unless it is the caller's and not handed over
+        if old is not pil_img or consume:
+            old.close()
+        return new
 
-    if original_file_size < PREVIEW_MAX_BYTES:
-        preview = _full_size_rgb()
+    preview = pil_img
+    # Other modes (alpha, palette, CMYK, 16-bit) are converted at full size, as
+    # before, so resizing never sees a mode it cannot filter
+    if preview.mode not in ("RGB", "L"):
+        preview = _replace(preview, preview.convert("RGB"))
+    w, h = preview.size
+    if max(w, h) > PREVIEW_MAX_PX:
+        factor = PREVIEW_MAX_PX / max(w, h)
+        size = (max(1, round(w * factor)), max(1, round(h * factor)))
+        preview = _replace(
+            preview,
+            preview.resize(size, PilImage.Resampling.LANCZOS, reducing_gap=3.0),
+        )
+    if preview.mode != "RGB":
+        preview = _replace(preview, preview.convert("RGB"))
+    elif preview is pil_img and not consume:
+        preview = pil_img.copy()  # the caller keeps an unmarked image
+
+    try:
         _apply_watermark(preview, logo, logo_scale, logo_position)
-        start_quality = 99
-    else:
-        best_buf: io.BytesIO | None = None
-        for scale_pct in range(90, 30, -10):
-            scale = scale_pct / 100.0
-            new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
-            candidate = pil_img.resize((new_w, new_h), PilImage.Resampling.LANCZOS)
-            if candidate.mode != "RGB":
-                converted = candidate.convert("RGB")
-                candidate.close()
-                candidate = converted
-            _apply_watermark(candidate, logo, logo_scale, logo_position)
-            buf = _save_jpeg(candidate, quality=90)
-            candidate.close()
+        for quality in (PREVIEW_QUALITY, 80, 70, 60):
+            buf = _save_jpeg(preview, quality=quality)
             if buf.tell() <= PREVIEW_MAX_BYTES:
-                buf.seek(0)
-                return buf
-            best_buf = buf
-        if best_buf is not None:
-            best_buf.seek(0)
-            return best_buf
-        preview = _full_size_rgb()
-        _apply_watermark(preview, logo, logo_scale, logo_position)
-        start_quality = 60
-
-    for quality in (start_quality, 80, 70, 60):
-        buf = _save_jpeg(preview, quality=quality)
-        if buf.tell() <= PREVIEW_MAX_BYTES:
-            break
+                break
+    finally:
+        preview.close()  # a copy, or the caller's image handed over with consume
 
     buf.seek(0)
-    preview.close()  # a copy, or the caller's image handed over with consume
     return buf
 
 
@@ -811,7 +808,6 @@ def process_photo(image_id: int, run_id: str | None = None) -> None:
         logo = _load_library_logo(library)
         preview_buf = _create_watermarked_preview(
             pil_img,
-            original_file_size=len(original_data),
             logo=logo,
             logo_scale=library.watermark_scale or 0.2,
             logo_position=library.watermark_position or "bottom_right",

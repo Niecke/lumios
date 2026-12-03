@@ -422,11 +422,8 @@ def watermark_preview(library_id: int):
                 pil_img = PilImage.open(io.BytesIO(original_data))
             except Exception:
                 return jsonify({"error": "Could not open sample photo"}), 502
-
-            original_file_size = len(original_data)
         else:
             pil_img = _build_placeholder_image()
-            original_file_size = 0
 
         logo = _load_library_logo(library)
         if logo is None:
@@ -434,7 +431,6 @@ def watermark_preview(library_id: int):
 
         preview_buf = _create_watermarked_preview(
             pil_img,
-            original_file_size=original_file_size,
             logo=logo,
             logo_scale=scale,
             logo_position=position,

@@ -215,6 +215,17 @@ class TestProcessPhoto:
         assert PilImage.open(io.BytesIO(uploads["previews"])).size == (800, 1200)
         assert PilImage.open(io.BytesIO(uploads["thumbs"])).size == (400, 600)
 
+    def test_preview_scaled_to_preview_max_px(self, st, library):
+        st.get_object_bytes.side_effect = None
+        st.get_object_bytes.return_value = _jpeg(size=(3000, 2000))
+        img = _add_image(library)
+
+        process_photo(img.id)
+
+        uploads = _uploads(st)
+        assert PilImage.open(io.BytesIO(uploads["previews"])).size == (2048, 1365)
+        assert max(PilImage.open(io.BytesIO(uploads["thumbs"])).size) == THUMB_SIZE
+
     @pytest.mark.parametrize("large_file", [False, True])
     def test_16_bit_grayscale_png_is_scaled_not_clipped(self, st, library, large_file):
         # Pillow opens it as I;16, which JPEG cannot store and a plain
