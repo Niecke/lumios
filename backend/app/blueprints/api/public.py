@@ -28,7 +28,7 @@ from services.zip_stream import stream_zip
 from services.mail import notify_gallery_finished, add_to_brevo_waitlist
 from config import MAX_USERS, BREVO_WAITLIST_LIST_ID, VIDEO_UPLOADS_ENABLED
 from services.covers import cover_url
-from services.redis_client import get_redis, cache_get, cache_set, cache_delete_pattern
+from services.redis_client import get_redis, cache_get, cache_set, invalidate_public_library_cache, public_library_cache_key
 from services.images import validate_upload, process_and_store_image
 from services.videos import (
     validate_video_init,
@@ -230,7 +230,7 @@ def get_public_library(library_uuid: str):
     if page == 1:
         _record_library_view(library)
 
-    cache_key = f"public:library:{library_uuid}:p{page}:s{page_size}"
+    cache_key = public_library_cache_key(library_uuid, page, page_size)
     cached = cache_get(cache_key)
     if cached is not None:
         db.session.commit()
@@ -299,7 +299,7 @@ def update_customer_state(library_uuid: str, image_uuid: str):
 
     image.customer_state = state
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library_uuid}:*")
+    invalidate_public_library_cache(library_uuid)
     return jsonify({"uuid": image.uuid, "customer_state": state.value})
 
 
@@ -339,7 +339,7 @@ def update_video_customer_state(library_uuid: str, video_uuid: str):
 
     video.customer_state = state
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library_uuid}:*")
+    invalidate_public_library_cache(library_uuid)
     return jsonify({"uuid": video.uuid, "customer_state": state.value})
 
 
@@ -406,7 +406,7 @@ def finish_library(library_uuid: str):
         related_object_id=library.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library_uuid}:*")
+    invalidate_public_library_cache(library_uuid)
 
     notify_gallery_finished(
         photographer_email=library.photographer.email,

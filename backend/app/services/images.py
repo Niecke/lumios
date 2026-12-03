@@ -16,7 +16,7 @@ from models import db, Image, AuditLogType
 from services.audit import write_audit_log
 from services import storage
 from services.covers import enqueue_library_cover
-from services.redis_client import cache_delete, cache_delete_pattern
+from services.redis_client import cache_delete, cache_delete_indexed, invalidate_public_library_cache
 
 # Type-only imports to avoid circular dependency at runtime
 from typing import TYPE_CHECKING
@@ -51,7 +51,7 @@ PREVIEW_MAX_PX = 2048  # max longest side for preview before watermarking
 
 def invalidate_watermark_previews(library_id: int) -> None:
     """Drop all cached watermark previews (and their index) of a library."""
-    cache_delete_pattern(f"watermark_preview:{library_id}:*")
+    cache_delete_indexed(f"watermark_preview:{library_id}:index")
 
 
 def validate_upload(file_data: bytes, content_type: str) -> None:
@@ -585,7 +585,7 @@ def process_and_store_image(
         related_object_id=image.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     invalidate_watermark_previews(library.id)
     cache_delete(f"user:storage:{owner.id}")
     enqueue_library_cover(library.id)

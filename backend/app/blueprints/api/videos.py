@@ -8,7 +8,7 @@ from sqlalchemy import select
 from datetime import datetime, timezone
 from services import storage
 from services.quota import check_upload_allowed
-from services.redis_client import cache_delete, cache_delete_pattern
+from services.redis_client import cache_delete, invalidate_public_library_cache
 from services.videos import validate_video_init, init_video_upload, finalize_video_upload
 from config import VIDEO_UPLOADS_ENABLED
 
@@ -175,6 +175,6 @@ def delete_video(library_id: int, video_id: int):
         related_object_id=video.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     cache_delete(f"user:storage:{user_id}")
     return "", 204

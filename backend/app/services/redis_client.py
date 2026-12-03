@@ -87,21 +87,75 @@ def cache_delete(key: str) -> None:
         pass
 
 
-def cache_delete_pattern(pattern: str) -> None:
-    """Delete all keys matching *pattern* (uses ``SCAN``).  Use sparingly."""
+def cache_version(key: str) -> int:
+    """Return the integer version stored under *key*, or ``0`` on miss / no Redis / error."""
+    r = get_redis()
+    if r is None:
+        return 0
+    try:
+        raw = r.get(key)
+        return int(raw) if raw else 0
+    except Exception:
+        return 0
+
+
+def cache_bump_version(key: str, ttl: int = 86400) -> None:
+    """Increment the version under *key* and (re)set its TTL (seconds).
+
+    Readers put the version into their cache keys, so a bump makes every
+    entry written under the old version unreachable; those expire by TTL.
+    """
     r = get_redis()
     if r is None:
         return
     try:
-        cursor: int = 0
-        while True:
-            cursor, keys = r.scan(cursor, match=pattern, count=100)
-            if keys:
-                r.delete(*keys)
-            if cursor == 0:
-                break
+        pipe = r.pipeline()
+        pipe.incr(key)
+        pipe.expire(key, ttl)
+        pipe.execute()
     except Exception:
         pass
+
+
+def cache_delete_indexed(index_key: str) -> None:
+    """Delete every key tracked in the sorted set *index_key*, and the index.
+
+    Pairs with :func:`cache_set_bytes_capped`, which maintains the index.
+    """
+    r = get_redis()
+    if r is None:
+        return
+    try:
+        members = r.zrange(index_key, 0, -1)
+        if members:
+            r.delete(*members, index_key)
+    except Exception:
+        pass
+
+
+# -- public library page cache ----------------------------------------------
+
+# Page TTL of the public library cache is 300 s; the version key lives much
+# longer, so an idle library's counter restarts at 0 only after all its old
+# pages have long expired.
+PUBLIC_LIBRARY_CACHE_VERSION_TTL = 86400
+
+
+def _public_library_version_key(library_uuid) -> str:
+    return f"public:library:{library_uuid}:ver"
+
+
+def public_library_cache_key(library_uuid, page: int, page_size: int) -> str:
+    """Cache key of one page of the public library response (versioned)."""
+    version = cache_version(_public_library_version_key(library_uuid))
+    return f"public:library:{library_uuid}:v{version}:p{page}:s{page_size}"
+
+
+def invalidate_public_library_cache(library_uuid) -> None:
+    """Make all cached pages of a public library stale (one ``INCR``)."""
+    cache_bump_version(
+        _public_library_version_key(library_uuid), ttl=PUBLIC_LIBRARY_CACHE_VERSION_TTL
+    )
 
 
 # -- binary cache helpers ---------------------------------------------------

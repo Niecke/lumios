@@ -14,7 +14,7 @@ from config import (
     WATERMARK_PREVIEW_CACHE_MAX_BYTES,
     WATERMARK_PREVIEW_CACHE_MAX_PER_LIBRARY,
 )
-from services.redis_client import cache_delete_pattern, cache_get_bytes, cache_set_bytes_capped
+from services.redis_client import cache_get_bytes, cache_set_bytes_capped, invalidate_public_library_cache
 from services.images import (
     _build_placeholder_image,
     _create_watermarked_preview,
@@ -220,7 +220,7 @@ def update_library(library_id: int):
         related_object_id=library.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     return jsonify(library.to_dict())
 
 
@@ -492,7 +492,7 @@ def apply_watermark(library_id: int):
     if logo is not None:
         logo.close()
 
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     if updated > 0:
         enqueue_library_cover(library.id)
     return jsonify({"updated": updated, "failed": failed, "total": len(images)}), 200
@@ -521,5 +521,5 @@ def delete_library(library_id: int):
         related_object_id=library.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     return "", 204

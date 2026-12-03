@@ -22,7 +22,7 @@ from config import (
 from models import db, Video, VideoProcessingStatus, AuditLogType
 from services.audit import write_audit_log
 from services import storage
-from services.redis_client import cache_delete, cache_delete_pattern, cache_get, cache_set, get_redis
+from services.redis_client import cache_delete, invalidate_public_library_cache, cache_get, cache_set, get_redis
 
 if TYPE_CHECKING:
     from models import Library, User
@@ -221,7 +221,7 @@ def _process_video(video: "Video") -> None:
     video.processing_status = VideoProcessingStatus.ready
     db.session.commit()
 
-    cache_delete_pattern(f"public:library:{video.library.uuid}:*")
+    invalidate_public_library_cache(video.library.uuid)
     cache_delete(f"user:storage:{video.library.user_id}")
 
 
