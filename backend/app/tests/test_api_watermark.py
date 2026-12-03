@@ -342,6 +342,61 @@ class TestWatermarkPreview:
         assert res.status_code == 401
 
 
+class TestWatermarkPreviewRenderSlot:
+    """Uncached renders are serialised per process (memory bound with gthread)."""
+
+    @patch("services.images.storage")
+    @patch("blueprints.api.libraries.storage")
+    def test_render_holds_the_slot(self, mock_lib_storage, mock_img_storage, client, photographer, library_with_image):
+        import blueprints.api.libraries as libraries_module
+
+        library_with_image.watermark_gcs_key = f"watermarks/{photographer.id}/{library_with_image.id}/watermark.png"
+        db.session.commit()
+
+        def get_bytes(key: str) -> bytes:
+            return make_png_bytes() if "watermarks" in key else make_jpeg_bytes()
+
+        mock_lib_storage.get_object_bytes.side_effect = get_bytes
+        mock_img_storage.get_object_bytes.side_effect = get_bytes
+        slot_free_during_render = []
+        real_render = libraries_module._create_watermarked_preview
+
+        def render(*args, **kwargs):
+            free = libraries_module._PREVIEW_RENDER_SLOT.acquire(blocking=False)
+            if free:
+                libraries_module._PREVIEW_RENDER_SLOT.release()
+            slot_free_during_render.append(free)
+            return real_render(*args, **kwargs)
+
+        with patch.object(libraries_module, "_create_watermarked_preview", side_effect=render):
+            res = client.get(
+                f"/api/v1/libraries/{library_with_image.id}/watermark/preview",
+                headers=auth_header(make_token(photographer)),
+            )
+
+        assert res.status_code == 200
+        assert slot_free_during_render == [False]
+        assert libraries_module._PREVIEW_RENDER_SLOT.acquire(blocking=False)
+        libraries_module._PREVIEW_RENDER_SLOT.release()
+
+    @patch("blueprints.api.libraries.storage")
+    def test_failed_render_releases_the_slot(self, mock_lib_storage, client, photographer, library_with_image):
+        import blueprints.api.libraries as libraries_module
+
+        library_with_image.watermark_gcs_key = f"watermarks/{photographer.id}/{library_with_image.id}/watermark.png"
+        db.session.commit()
+        mock_lib_storage.get_object_bytes.side_effect = RuntimeError("storage down")
+
+        res = client.get(
+            f"/api/v1/libraries/{library_with_image.id}/watermark/preview",
+            headers=auth_header(make_token(photographer)),
+        )
+
+        assert res.status_code == 502
+        assert libraries_module._PREVIEW_RENDER_SLOT.acquire(blocking=False)
+        libraries_module._PREVIEW_RENDER_SLOT.release()
+
+
 class TestWatermarkPreviewCaching:
 
     @pytest.fixture

@@ -732,6 +732,24 @@ class TestDownloadLibraryZip:
         assert _audit_logs(AuditLogType.picture_downloaded) == []
         assert _audit_logs(AuditLogType.video_downloaded) == []
 
+    def test_stream_holds_no_database_transaction(self, client, public_library, image_in_library):
+        """The streamed body must not keep a connection idle in a transaction."""
+        public_library.download_enabled = True
+        db.session.commit()
+
+        in_transaction = []
+
+        def chunks(key):
+            in_transaction.append(db.session().in_transaction())
+            yield b"x"
+
+        with _patch("services.storage.iter_object_chunks", side_effect=chunks):
+            res = client.get(f"{BASE}/libraries/{public_library.uuid}/download")
+            b"".join(res.response)
+
+        assert res.status_code == 200
+        assert in_transaction == [False]
+
     def test_download_disabled_writes_no_audit_log(self, client, public_library, image_in_library):
         res = client.get(f"{BASE}/libraries/{public_library.uuid}/download")
 
