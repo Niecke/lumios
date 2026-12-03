@@ -125,6 +125,15 @@ jobs:
             --set redis.password=ci-redis-password
             --set backend.secretKey=ci-secret-key-ci-secret-key-ci-secret
             --set backend.jwtSecret=ci-jwt-secret-ci-jwt-secret-ci-jwt-secret
+            # Secrets the worker Secret must leave out (or carry), set so the
+            # checks below mean something.
+            --set backend.google.clientSecret=ci-google-secret
+            --set backend.mail.brevoApiKey=ci-brevo-key
+            --set sentry.backendDsn=https://ci-sentry.example.invalid/1
+            --set backup.readOnly.database.accessKey=ci-ro-db-key
+            --set backup.readOnly.database.secretKey=ci-ro-db-secret
+            --set backup.readOnly.photos.accessKey=ci-ro-photos-key
+            --set backup.readOnly.photos.secretKey=ci-ro-photos-secret
           )
           helm lint charts/lumios "${args[@]}"
           helm template lumios charts/lumios "${args[@]}" > "$RUNNER_TEMP/default.yaml"
@@ -309,6 +318,71 @@ jobs:
           [ "$(video_env staging-talos backend S3_BUCKET)" = lumios-staging ]
           [ "$(video_env staging-talos backend PUBLIC_BASE_URL)" = https://lumios-api-staging.niecke-it.de ]
           [ "$(grep -c 'kind: CronJob' "$RUNNER_TEMP/prod-talos.yaml")" -eq 5 ]
+
+          # Backend, workers and cleanup CronJobs: read-only root fs and a
+          # size-limited emptyDir at /tmp (issue #658). The workers and the
+          # cleanup CronJobs read the reduced lumios-worker Secret. $1 is the render.
+          assert_hardening() {
+            local f="$RUNNER_TEMP/$1.yaml" ok comp lim max bytes
+            # $1: path to the pod spec in the document.
+            pod_ok='(.containers[0].securityContext.readOnlyRootFilesystem == true
+              and (.containers[0].volumeMounts | any_c(.name == "tmp" and .mountPath == "/tmp"))
+              and (.volumes | any_c(.name == "tmp" and .emptyDir.sizeLimit != null)))'
+            for comp in backend worker-default worker-video worker-photo; do
+              ok=$(yq -e "select(.kind == \"Deployment\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"$comp\")
+                | (.spec.template.spec | $pod_ok)" "$f")
+              [ "$ok" = true ]
+            done
+            for comp in worker-default worker-video worker-photo; do
+              [ "$(yq -N "select(.kind == \"Deployment\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"$comp\") | .spec.template.spec.containers[0].envFrom[0].secretRef.name" "$f")" = lumios-worker ]
+            done
+            [ "$(yq -N 'select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/component"] == "backend") | .spec.template.spec.containers[0].envFrom[0].secretRef.name' "$f")" = lumios-backend ]
+            # The three cleanup CronJobs, each checked on its own.
+            [ "$(yq -N 'select(.kind == "CronJob" and .metadata.labels["app.kubernetes.io/component"] == "cleanup") | .metadata.name' "$f" | wc -l)" -eq 3 ]
+            [ "$(yq -N "select(.kind == \"CronJob\" and .metadata.labels[\"app.kubernetes.io/component\"] == \"cleanup\")
+              | (.spec.jobTemplate.spec.template.spec | ($pod_ok and .containers[0].envFrom[0].secretRef.name == \"lumios-worker\"))" "$f" | sort -u)" = true ]
+            # The video worker copies the whole upload to /tmp: its limit must
+            # exceed MAX_VIDEO_FILE_SIZE, or a large video evicts the pod.
+            lim=$(yq -N 'select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/component"] == "worker-video") | .spec.template.spec.volumes[] | select(.name == "tmp") | .emptyDir.sizeLimit' "$f")
+            max=$(video_env "$1" worker-video MAX_VIDEO_FILE_SIZE)
+            case "$lim" in
+              *Gi) bytes=$(( ${lim%Gi} * 1024 * 1024 * 1024 )) ;;
+              *Mi) bytes=$(( ${lim%Mi} * 1024 * 1024 )) ;;
+              *) echo "::error::unexpected worker-video tmpSizeLimit $lim" >&2; false ;;
+            esac
+            [ "$bytes" -gt "$max" ]
+          }
+          for env in default staging staging-talos prod-talos; do
+            assert_hardening "$env"
+          done
+
+          # The worker Secret holds only what the jobs use: no Google client
+          # secret, no backup keys, and placeholders instead of the backend's
+          # SECRET_KEY and JWT_SECRET.
+          worker_secret() {
+            yq -N "select(.kind == \"Secret\" and .metadata.name == \"lumios-worker\") | $2" "$RUNNER_TEMP/$1.yaml"
+          }
+          [ "$(worker_secret default '.stringData | keys | sort | join(" ")')" = "BREVO_API_KEY JWT_SECRET POSTGRES_PASSWORD REDIS_URL S3_ACCESS_KEY S3_SECRET_KEY SECRET_KEY SENTRY_DSN" ]
+          for key in SECRET_KEY JWT_SECRET; do
+            # 64 hex characters (sha256): passes the app's 32-character minimum.
+            [ "$(worker_secret default ".stringData.$key | test(\"^[0-9a-f]{64}\$\")")" = true ]
+          done
+          # None of the backend-only values appears in the rendered Secret.
+          for v in ci-secret-key ci-jwt-secret ci-google-secret ci-ro-; do
+            [ "$(worker_secret default . | grep -c -- "$v" || true)" -eq 0 ]
+          done
+          # The backend Secret still has them all.
+          [ "$(yq -N 'select(.kind == "Secret" and .metadata.name == "lumios-backend") | .stringData.GOOGLE_CLIENT_SECRET' "$RUNNER_TEMP/default.yaml")" = ci-google-secret ]
+          # The cleanup CronJobs need the Secret without any worker; nothing
+          # renders it when neither is enabled.
+          helm template lumios charts/lumios "${args[@]}" \
+            --set workers.default.enabled=false --set workers.video.enabled=false \
+            --set workers.photo.enabled=false > "$RUNNER_TEMP/no-workers.yaml"
+          [ "$(worker_secret no-workers .metadata.name)" = lumios-worker ]
+          helm template lumios charts/lumios "${args[@]}" \
+            --set workers.default.enabled=false --set workers.video.enabled=false \
+            --set workers.photo.enabled=false --set cleanup.enabled=false > "$RUNNER_TEMP/no-jobs.yaml"
+          [ "$(worker_secret no-jobs .metadata.name | wc -l)" -eq 0 ]
 
           # High availability: only Deployments with more than one replica get
           # topologySpreadConstraints and a PodDisruptionBudget. $1 is the
