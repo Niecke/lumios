@@ -183,9 +183,13 @@ def set_session(user: User) -> None:
 
 
 def restamp_session() -> None:
-    """Move the current session's login time to now, so it survives the
-    password change its own user just made (other sessions stay revoked)."""
-    session["auth_at"] = int(time.time())
+    """Keep the current session valid after the password change its own user
+    just made, while every other session (including copies of this cookie)
+    is revoked: the session gets a new id (the old one is deleted from the
+    store) and ``pw_auth_at`` is set to now. ``auth_at`` keeps the login time,
+    so the absolute lifetime still counts from login."""
+    current_app.session_interface.regenerate(session)
+    session["pw_auth_at"] = int(time.time())
 
 
 def logout() -> None:

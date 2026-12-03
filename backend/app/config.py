@@ -104,6 +104,8 @@ JWT_SECRET = os.getenv("JWT_SECRET")
 JWT_EXPIRY_SECONDS = int(os.getenv("JWT_EXPIRY_SECONDS", 3600))
 # Absolute lifetime of an admin UI session, counted from login (8 h)
 ADMIN_SESSION_LIFETIME_SECONDS = int(os.getenv("ADMIN_SESSION_LIFETIME_SECONDS", "28800"))
+if ADMIN_SESSION_LIFETIME_SECONDS <= 0:
+    raise ValueError("ADMIN_SESSION_LIFETIME_SECONDS must be greater than 0")
 RATELIMIT_ENABLED = os.getenv("RATELIMIT_ENABLED", "true").lower() not in (
     "false",
     "0",

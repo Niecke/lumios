@@ -215,15 +215,19 @@ def create_app(test_config=None):
     def _session_is_valid(user):
         """An admin session ends ADMIN_SESSION_LIFETIME_SECONDS after login (the
         sliding cookie refresh cannot extend it) and when the user's password
-        changed after login. Sessions without ``auth_at`` predate this check."""
+        changed after login (or after ``pw_auth_at``, set when this session's
+        own user changed it). Sessions without ``auth_at`` predate this check."""
         auth_at = session.get("auth_at")
         if not isinstance(auth_at, int):
             return False
         lifetime = int(app.config["PERMANENT_SESSION_LIFETIME"].total_seconds())
         if time.time() - auth_at > lifetime:
             return False
+        pw_auth_at = session.get("pw_auth_at", auth_at)
+        if not isinstance(pw_auth_at, int):
+            return False
         changed = user.password_changed_at_epoch
-        return changed is None or auth_at >= changed
+        return changed is None or pw_auth_at >= changed
 
     # add current_user to jinja templates
     @app.context_processor

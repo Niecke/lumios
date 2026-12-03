@@ -2006,6 +2006,60 @@ class TestPasswordChangeRevokesSessions:
         with other.session_transaction() as sess:
             assert "user_id" not in sess
 
+    def test_self_change_revokes_copied_session_cookie(self, app, admin_user):
+        """A copy of the admin's own session cookie (e.g. a stolen one) stops
+        working once the admin changes the password: the session id changes."""
+        self._backdate(admin_user)
+        own, thief = app.test_client(), app.test_client()
+        self._login_earlier(own, "admin@test.com", "AdminPass123!")
+        cookie = own.get_cookie(app.config["SESSION_COOKIE_NAME"])
+        thief.set_cookie(cookie.key, cookie.value)
+        assert self._logged_in(thief)
+
+        response = own.post(
+            "/change_password",
+            data={
+                "current_password": "AdminPass123!",
+                "new_password": "NewAdminPass1!",
+                "confirm_password": "NewAdminPass1!",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+
+        assert own.get_cookie(app.config["SESSION_COOKIE_NAME"]).value != cookie.value
+        assert self._logged_in(own)
+        response = thief.get("/change_password", follow_redirects=False)
+        assert response.status_code == 302
+        assert "/login" in response.location
+
+    def test_self_change_does_not_restart_lifetime(self, app, admin_user):
+        """The absolute lifetime still counts from login after a password change."""
+        admin_user.password_changed_at = datetime.now(timezone.utc) - timedelta(hours=10)
+        db.session.commit()
+        own = app.test_client()
+        do_login(own, "admin@test.com", "AdminPass123!")
+        lifetime = int(app.config["PERMANENT_SESSION_LIFETIME"].total_seconds())
+        with own.session_transaction() as sess:
+            sess["auth_at"] -= lifetime - 30
+            login_time = sess["auth_at"]
+
+        own.post(
+            "/change_password",
+            data={
+                "current_password": "AdminPass123!",
+                "new_password": "NewAdminPass1!",
+                "confirm_password": "NewAdminPass1!",
+            },
+        )
+        with own.session_transaction() as sess:
+            assert sess["auth_at"] == login_time
+            # Move past the lifetime counted from login
+            sess["auth_at"] -= 31
+        response = own.get("/change_password", follow_redirects=False)
+        assert response.status_code == 302
+        assert "/login" in response.location
+
     def test_self_change_failure_keeps_other_sessions(self, app, admin_user):
         self._backdate(admin_user)
         own, other = app.test_client(), app.test_client()

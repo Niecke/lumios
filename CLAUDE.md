@@ -305,7 +305,7 @@ User                --> AuditLog                # append-only
 - `'local'` — `auth_string` holds an Argon2id-hashed password. Used only for the seeded admin account.
 - `'google'` — `auth_string` holds the Google `sub` (subject identifier). Set on first successful OAuth callback.
 
-`password_changed_at` is set by `User.set_password()` (not by the transparent Argon2 rehash). `require_api_auth` rejects a JWT whose `iat` is before it with 401 `Session expired`, and `load_current_user` logs out an admin session whose login time (`session["auth_at"]`) is before it or older than `ADMIN_SESSION_LIFETIME_SECONDS`. The user's own request stays logged in: `POST /api/v1/auth/change_password` returns a fresh `token`, the admin routes re-stamp the current session.
+`password_changed_at` is set by `User.set_password()` (not by the transparent Argon2 rehash). `require_api_auth` rejects a JWT whose `iat` is before it with 401 `Session expired`, and `load_current_user` logs out an admin session whose login time (`session["auth_at"]`) is before it or older than `ADMIN_SESSION_LIFETIME_SECONDS` (must be > 0, checked at startup). The user's own request stays logged in: `POST /api/v1/auth/change_password` returns a fresh `token`, the admin routes re-stamp the current session (`restamp_session`: new session id, so copies of the old cookie are revoked, and `session["pw_auth_at"]` = now is compared with `password_changed_at` instead of `auth_at`; `auth_at` keeps the login time, so the 8 h limit is not restarted).
 
 Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `config.py`). See `User.effective_limits`.
 

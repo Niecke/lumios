@@ -2,6 +2,8 @@
 Tests for authentication routes: /login, /logout, and the protected index /.
 """
 
+import pytest
+
 from conftest import do_login, do_logout
 
 
@@ -222,6 +224,23 @@ class TestSessionLifetime:
         from datetime import timedelta
 
         assert app.config["PERMANENT_SESSION_LIFETIME"] == timedelta(hours=8)
+
+    @pytest.mark.parametrize("value", ["0", "-1"])
+    def test_non_positive_lifetime_refuses_to_start(self, value):
+        import os
+        import subprocess
+        import sys
+
+        env = dict(os.environ, ADMIN_SESSION_LIFETIME_SECONDS=value)
+        app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import config", app_dir],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert "ADMIN_SESSION_LIFETIME_SECONDS must be greater than 0" in result.stderr
 
     def test_login_stamps_auth_at(self, client, regular_user):
         import time
