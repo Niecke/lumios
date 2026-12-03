@@ -20,6 +20,8 @@ const EXACT: Record<string, string> = {
   "Public uploads are not enabled for this library": "errors.publicUploadsNotEnabled",
   "Watermark must be a PNG image": "errors.watermarkMustBePng",
   "Watermark file too large (max 5 MB)": "errors.watermarkTooLarge",
+  "Watermark dimensions too large (max 64 megapixels)": "errors.watermarkDimensionsTooLarge",
+  "Image dimensions too large (max 64 megapixels)": "errors.imageDimensionsTooLarge",
   "Storage error. Please try again.": "errors.storageError",
   "Invalid or missing language": "errors.invalidLanguage",
   "Video processing timed out": "errors.videoTimeout",
@@ -53,7 +55,6 @@ const EXACT: Record<string, string> = {
   "Account deactivated": "errors.accountDeactivated",
   "Token expired": "errors.sessionExpired",
   "Session expired": "errors.sessionExpired",
-  "Image dimensions too large": "errors.imageDimensionsTooLarge",
   "A watermark run is already in progress": "errors.watermarkRunActive",
   "Could not start the watermark run. Please try again.": "errors.watermarkRunNotStarted",
 };
