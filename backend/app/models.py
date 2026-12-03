@@ -87,6 +87,8 @@ class User(db.Model):
     deleted_at = db.Column(db.DateTime, nullable=True)
     agb_accepted_at = db.Column(db.DateTime, nullable=True)
     agb_version = db.Column(db.String(50), nullable=True)
+    # Last password change; sessions and JWTs issued before it are rejected
+    password_changed_at = db.Column(db.DateTime(timezone=True), nullable=True)
     # UI language chosen by the user; NULL means no preference yet
     language = db.Column(db.String(5), nullable=True)
     is_system = db.Column(
@@ -119,11 +121,26 @@ class User(db.Model):
             "max_storage_bytes": tier["max_storage_bytes"],
         }
 
-    def set_password(self, password):
+    def set_password(self, password, *, invalidate_sessions=True):
+        """Hash and store ``password``. Unless ``invalidate_sessions`` is False
+        (a rehash of the same password), every session and JWT issued before
+        now stops working."""
         if len(password) < MIN_PASSWORD_LENGTH:
             raise ValueError(f"Password needs to be longer than {MIN_PASSWORD_LENGTH}")
         self.account_type = "local"
         self.auth_string = hash_password(password)
+        if invalidate_sessions:
+            self.password_changed_at = datetime.now(timezone.utc)
+
+    @property
+    def password_changed_at_epoch(self) -> int | None:
+        """``password_changed_at`` in whole UTC seconds (JWT ``iat`` precision)."""
+        changed = self.password_changed_at
+        if changed is None:
+            return None
+        if changed.tzinfo is None:
+            changed = changed.replace(tzinfo=timezone.utc)
+        return int(changed.timestamp())
 
     @traced()
     def verify_password(self, password):
@@ -134,7 +151,7 @@ class User(db.Model):
         except VerifyMismatchError:
             return False
         if password_hasher.check_needs_rehash(self.auth_string):
-            self.set_password(password)
+            self.set_password(password, invalidate_sessions=False)
             db.session.flush()
         return True
 

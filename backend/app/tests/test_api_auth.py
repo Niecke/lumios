@@ -637,6 +637,97 @@ class TestApiChangePassword:
         assert res.status_code == 200
 
 
+    def _old_token(self, user):
+        """A token issued well before any password change in this test."""
+        payload = {
+            "sub": str(user.id),
+            "email": user.email,
+            "roles": [r.name for r in user.roles],
+            "iat": datetime.now(timezone.utc) - timedelta(minutes=5),
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=55),
+        }
+        from config import JWT_SECRET
+
+        return pyjwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+    def _password_changed_logs(self, user):
+        from models import AuditLog, AuditLogType
+
+        return (
+            db.session.execute(
+                select(AuditLog).where(
+                    AuditLog.audit_type == AuditLogType.password_changed
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    def test_successful_change_writes_audit_log(self, client, photographer_user):
+        token = make_token(photographer_user)
+        res = client.post(
+            self.ENDPOINT,
+            json={"current_password": "PhotoPass123!", "new_password": "NewPass123!"},
+            headers=auth_header(token),
+        )
+        assert res.status_code == 200
+        logs = self._password_changed_logs(photographer_user)
+        assert len(logs) == 1
+        assert logs[0].creator_id == photographer_user.id
+        assert logs[0].related_object_type == "user"
+        assert logs[0].related_object_id == str(photographer_user.id)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"current_password": "WrongPass!", "new_password": "NewPass123!"},
+            {"current_password": "PhotoPass123!", "new_password": "short"},
+        ],
+    )
+    def test_failed_change_writes_no_audit_log_and_keeps_tokens(
+        self, client, photographer_user, body
+    ):
+        changed_before = photographer_user.password_changed_at
+        res = client.post(
+            self.ENDPOINT, json=body, headers=auth_header(make_token(photographer_user))
+        )
+        assert res.status_code in (400, 401)
+        assert self._password_changed_logs(photographer_user) == []
+        db.session.refresh(photographer_user)
+        assert photographer_user.password_changed_at == changed_before
+
+    def test_successful_change_returns_working_token(self, client, photographer_user):
+        res = client.post(
+            self.ENDPOINT,
+            json={"current_password": "PhotoPass123!", "new_password": "NewPass123!"},
+            headers=auth_header(make_token(photographer_user)),
+        )
+        new_token = res.get_json()["token"]
+        assert decode_token(new_token)["sub"] == str(photographer_user.id)
+        me = client.get(f"{BASE}/me", headers=auth_header(new_token))
+        assert me.status_code == 200
+        assert me.get_json()["email"] == "photo@test.com"
+
+    def test_token_issued_before_change_is_revoked(self, client, photographer_user):
+        photographer_user.password_changed_at = datetime.now(timezone.utc) - timedelta(
+            hours=1
+        )
+        db.session.commit()
+        old_token = self._old_token(photographer_user)
+        assert client.get(f"{BASE}/me", headers=auth_header(old_token)).status_code == 200
+
+        res = client.post(
+            self.ENDPOINT,
+            json={"current_password": "PhotoPass123!", "new_password": "NewPass123!"},
+            headers=auth_header(make_token(photographer_user)),
+        )
+        assert res.status_code == 200
+
+        me = client.get(f"{BASE}/me", headers=auth_header(old_token))
+        assert me.status_code == 401
+        assert me.get_json() == {"error": "Session expired"}
+
+
 # ---------------------------------------------------------------------------
 # POST /api/v1/auth/activate  — token expiry
 # ---------------------------------------------------------------------------

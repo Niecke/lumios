@@ -54,6 +54,7 @@ const EXACT: Record<string, string> = {
   "rating is required": "errors.ratingRequired",
   "Account deactivated": "errors.accountDeactivated",
   "Token expired": "errors.sessionExpired",
+  "Session expired": "errors.sessionExpired",
   "A watermark run is already in progress": "errors.watermarkRunActive",
   "Could not start the watermark run. Please try again.": "errors.watermarkRunNotStarted",
 };

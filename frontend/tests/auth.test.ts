@@ -89,6 +89,24 @@ test("authApi.changePassword() does not clear token on wrong current password (4
   assert.equal(tokenStore.get(), "stale-token");
 });
 
+test("a late 401 for a replaced token does not erase the fresh one", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  globalThis.fetch = (async (path: string) => {
+    if (path.endsWith("/change_password")) return json({ ok: true, token: "fresh-token" });
+    await gate;
+    return new Response(JSON.stringify({ error: "Session expired" }), {
+      status: 401,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const stale = authApi.me(); // sent with "stale-token"
+  await authApi.changePassword("old", "new");
+  release();
+  await assert.rejects(stale, { status: 401 });
+  assert.equal(tokenStore.get(), "fresh-token");
+});
+
 test("authApi.logout() clears tokenStore and resets GSI state", async () => {
   await authApi.logout();
   assert.equal(tokenStore.get(), null);

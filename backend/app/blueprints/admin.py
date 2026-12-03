@@ -35,7 +35,7 @@ from config import ACCOUNT_RETENTION_DAYS, MAX_USERS, CURRENT_AGB_VERSION
 from security import login_required, require_role
 from services.audit import write_audit_log
 from services import gdpr_export
-from services.auth import occupies_registration_slot
+from services.auth import occupies_registration_slot, restamp_session
 from services.backups import get_backup_summary
 from services.system import get_dashboard_status, get_system_status
 from services.workers import (
@@ -368,6 +368,8 @@ def user_edit(id):
                 related_object_id=str(user.id),
             )
         db.session.commit()
+        if "password" in changes and user.id == current_user.id:
+            restamp_session()
 
         current_app.logger.info(
             "User updated: %s (changed: %s)",
@@ -420,6 +422,7 @@ def change_password():
             related_object_id=str(user.id),
         )
         db.session.commit()
+        restamp_session()
         current_app.logger.info(
             "Password changed: %s (self)", user.email, extra={"log_type": "audit"}
         )
@@ -467,6 +470,8 @@ def set_password(id):
             related_object_id=str(user.id),
         )
         db.session.commit()
+        if user.id == current_user.id:
+            restamp_session()
         current_app.logger.info(
             "Password set by admin for: %s", user.email, extra={"log_type": "audit"}
         )
