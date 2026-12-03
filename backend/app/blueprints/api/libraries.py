@@ -400,7 +400,7 @@ def watermark_preview(library_id: int):
     if preview_bytes is not None:
         return _preview_response(preview_bytes)
 
-    # Decoding a full original takes up to ~1 GiB (89.5 MP). Gunicorn runs several
+    # Decoding a full original takes several hundred MiB (64 MP limit). Gunicorn runs several
     # threads per process, so render one uncached preview at a time per process
     # to keep parallel slider requests from pushing the pod past its memory limit.
     with _PREVIEW_RENDER_SLOT:
