@@ -150,6 +150,12 @@ kubectl -n lumios create secret generic lumios-values \
 shred -u /tmp/values.yaml
 ```
 
+The chart splits these values into two Secrets: `lumios-backend` for the
+backend and the install migration Job, and the reduced `lumios-worker` for the
+workers and the cleanup CronJobs. The latter carries no Google client secret
+and no backup keys, and placeholder `SECRET_KEY`/`JWT_SECRET` values instead of
+the real ones (see `charts/lumios/templates/worker-secret.yaml`).
+
 Put every value in a password manager before deleting the file.
 `postgres.password` cannot be rotated by re-running this: Postgres sets it when
 it first initialises the volume, and changing it afterwards leaves the backend
