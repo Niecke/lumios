@@ -26,6 +26,7 @@ from services.login_protection import get_client_ip
 from services.auth import occupies_registration_slot
 from sqlalchemy import select, func, literal, union_all
 from services import storage
+from services.storage import sanitize_filename
 from services.quota import check_finalize_allowed, check_upload_allowed
 from services.zip_stream import stream_zip
 from services.mail import notify_gallery_finished, add_to_brevo_waitlist
@@ -48,6 +49,10 @@ import hashlib
 public_api = Blueprint("public_api", __name__, url_prefix="/public")
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# ZIP member names are capped below 255 so the " (n)" de-duplication suffix
+# still fits the usual file name limit when the archive is extracted.
+ZIP_MEMBER_NAME_MAX = 240
 
 
 def _get_public_library(library_uuid: str) -> Library | None:
@@ -568,11 +573,11 @@ def download_library_zip(library_uuid: str):
     snapshots = []
     for img in images:
         snapshots.append(
-            (img.original_filename, img.storage_path(variant, user_id=library.user_id), img.created_at)
+            (sanitize_filename(img.original_filename, max_length=ZIP_MEMBER_NAME_MAX), img.storage_path(variant, user_id=library.user_id), img.created_at)
         )
     for vid in videos:
         snapshots.append(
-            (vid.original_filename, vid.storage_path("originals", user_id=library.user_id), vid.created_at)
+            (sanitize_filename(vid.original_filename, max_length=ZIP_MEMBER_NAME_MAX), vid.storage_path("originals", user_id=library.user_id), vid.created_at)
         )
     # Read everything the response needs before the commit: the commit expires
     # the instance, and a later attribute read would open a new transaction

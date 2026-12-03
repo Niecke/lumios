@@ -1641,6 +1641,46 @@ class TestListImagesLazyLoading:
         assert len(res.get_json()["images"]) == 5
 
 
+class TestUploadFilenameSanitising:
+    # The multipart parser unescapes backslashes in the quoted filename: the
+    # escaped form below arrives as ..\a.jpg (one backslash) in request.files.
+    @pytest.mark.parametrize("filename", ["../../a.jpg", "..\\\\a.jpg", "a\x00.jpg"])
+    @patch("services.images.storage")
+    def test_path_and_control_chars_are_stripped(
+        self, _s, client, photographer, library, filename
+    ):
+        res = upload(
+            client, library.id, make_token(photographer), make_jpeg_bytes(), filename, "image/jpeg"
+        )
+        assert res.status_code == 201
+        image = db.session.execute(select(Image)).scalar_one()
+        assert image.original_filename == "a.jpg"
+
+    @patch("services.images.storage")
+    def test_empty_after_sanitising_uses_fallback(self, _s, client, photographer, library):
+        res = upload(
+            client, library.id, make_token(photographer), make_jpeg_bytes(), "../", "image/jpeg"
+        )
+        assert res.status_code == 201
+        image = db.session.execute(select(Image)).scalar_one()
+        assert image.original_filename == "upload.jpg"
+
+    @patch("services.images.storage")
+    def test_long_name_is_capped(self, _s, client, photographer, library):
+        res = upload(
+            client,
+            library.id,
+            make_token(photographer),
+            make_jpeg_bytes(),
+            "x" * 400 + ".jpg",
+            "image/jpeg",
+        )
+        assert res.status_code == 201
+        image = db.session.execute(select(Image)).scalar_one()
+        assert len(image.original_filename) == 255
+        assert image.original_filename.endswith(".jpg")
+
+
 class TestListMediaPresignBatching:
     """A page of URLs costs one MGET and at most one pipelined write (#666)."""
 

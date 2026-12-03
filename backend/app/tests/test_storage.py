@@ -484,6 +484,49 @@ def test_list_keys_returns_all_pages(fake_client):
 
 
 # ---------------------------------------------------------------------------
+# sanitize_filename
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["../../a.jpg", "..\\a.jpg", "a\x00.jpg", "C:\\x\\a.jpg", "sub/dir/a.jpg", "  a.jpg  ", "a\n.jpg"],
+)
+def test_sanitize_filename_reduces_to_plain_name(name):
+    assert storage.sanitize_filename(name) == "a.jpg"
+
+
+@pytest.mark.parametrize("name", ["", None, "..", "../", "...", "\x00", "a/..", " . "])
+def test_sanitize_filename_falls_back_when_empty(name):
+    assert storage.sanitize_filename(name, fallback="upload.jpg") == "upload.jpg"
+    assert storage.sanitize_filename(name) == "file"
+
+
+def test_sanitize_filename_falls_back_when_truncated_to_dots():
+    assert storage.sanitize_filename("." * 300 + "a", fallback="upload.jpg") == "upload.jpg"
+
+
+def test_sanitize_filename_truncation_leaves_no_trailing_space():
+    result = storage.sanitize_filename("a" * 250 + " " * 10 + ".jpg")
+    assert result == "a" * 250 + ".jpg"
+
+
+def test_sanitize_filename_truncates_keeping_extension():
+    result = storage.sanitize_filename("a" * 300 + ".jpg")
+    assert len(result) == 255
+    assert result.endswith(".jpg")
+
+
+def test_sanitize_filename_hard_cuts_overlong_extension():
+    result = storage.sanitize_filename("a." + "b" * 300)
+    assert len(result) == 255
+
+
+def test_sanitize_filename_keeps_unicode():
+    assert storage.sanitize_filename("Hochzeit Müller 😀.jpg") == "Hochzeit Müller 😀.jpg"
+
+
+# ---------------------------------------------------------------------------
 # presign_many: one cache MGET, one pipelined write for a page of URLs
 # ---------------------------------------------------------------------------
 
