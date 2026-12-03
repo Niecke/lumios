@@ -308,7 +308,10 @@ def sanitize_filename(name: str, fallback: str = "file", max_length: int = 255) 
         if len(ext) >= max_length:
             clean = clean[:max_length]
         else:
-            clean = base[: max_length - len(ext)] + ext
+            clean = base[: max_length - len(ext)].rstrip() + ext
+        clean = clean.strip()
+        if not clean.strip("."):
+            return fallback
     return clean
 
 

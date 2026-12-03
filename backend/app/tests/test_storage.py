@@ -502,6 +502,15 @@ def test_sanitize_filename_falls_back_when_empty(name):
     assert storage.sanitize_filename(name) == "file"
 
 
+def test_sanitize_filename_falls_back_when_truncated_to_dots():
+    assert storage.sanitize_filename("." * 300 + "a", fallback="upload.jpg") == "upload.jpg"
+
+
+def test_sanitize_filename_truncation_leaves_no_trailing_space():
+    result = storage.sanitize_filename("a" * 250 + " " * 10 + ".jpg")
+    assert result == "a" * 250 + ".jpg"
+
+
 def test_sanitize_filename_truncates_keeping_extension():
     result = storage.sanitize_filename("a" * 300 + ".jpg")
     assert len(result) == 255

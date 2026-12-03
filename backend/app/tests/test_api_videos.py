@@ -345,13 +345,6 @@ class TestVideoInit:
         assert log.creator_id == photographer.id
         assert log.related_object_id == video.uuid
 
-
-# ---------------------------------------------------------------------------
-# POST .../videos/<uuid>/finalize
-# ---------------------------------------------------------------------------
-
-
-
     @pytest.mark.parametrize(
         "filename, expected",
         [("../../v.mp4", "v.mp4"), ("..\\v.mp4", "v.mp4"), ("../", "upload.mp4")],
@@ -361,6 +354,12 @@ class TestVideoInit:
         assert res.status_code == 201
         video = db.session.execute(select(Video)).scalar_one()
         assert video.original_filename == expected
+
+
+# ---------------------------------------------------------------------------
+# POST .../videos/<uuid>/finalize
+# ---------------------------------------------------------------------------
+
 
 @pytest.fixture
 def finalize_storage():

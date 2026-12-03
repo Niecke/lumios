@@ -876,6 +876,30 @@ class TestDownloadLibraryZip:
         for name in names:
             assert "/" not in name and "\\" not in name and ".." not in name
 
+    def test_long_duplicate_member_names_stay_within_255(self, client, public_library):
+        public_library.download_enabled = True
+        for i in range(2):
+            db.session.add(
+                Image(
+                    library_id=public_library.id,
+                    s3_key=f"long-{i}.jpg",
+                    original_filename="x" * 251 + ".jpg",
+                    content_type="image/jpeg",
+                    size=10,
+                    width=1,
+                    height=1,
+                )
+            )
+        db.session.commit()
+
+        with _patch("services.storage.iter_object_chunks", side_effect=lambda k: [b"x"]):
+            res = client.get(f"{BASE}/libraries/{public_library.uuid}/download")
+            body = b"".join(res.response)
+
+        names = _zipfile.ZipFile(_io.BytesIO(body)).namelist()
+        assert len(names) == 2
+        assert all(len(n) <= 255 and n.endswith(".jpg") for n in names)
+
     def test_uses_originals_variant_when_configured(self, client, public_library, image_in_library):
         public_library.download_enabled = True
         public_library.use_original_as_preview = True

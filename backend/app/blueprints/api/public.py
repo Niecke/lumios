@@ -50,6 +50,10 @@ public_api = Blueprint("public_api", __name__, url_prefix="/public")
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
+# ZIP member names are capped below 255 so the " (n)" de-duplication suffix
+# still fits the usual file name limit when the archive is extracted.
+ZIP_MEMBER_NAME_MAX = 240
+
 
 def _get_public_library(library_uuid: str) -> Library | None:
     """Library behind a share link, or None (the caller answers 404).
@@ -569,11 +573,11 @@ def download_library_zip(library_uuid: str):
     snapshots = []
     for img in images:
         snapshots.append(
-            (sanitize_filename(img.original_filename), img.storage_path(variant, user_id=library.user_id), img.created_at)
+            (sanitize_filename(img.original_filename, max_length=ZIP_MEMBER_NAME_MAX), img.storage_path(variant, user_id=library.user_id), img.created_at)
         )
     for vid in videos:
         snapshots.append(
-            (sanitize_filename(vid.original_filename), vid.storage_path("originals", user_id=library.user_id), vid.created_at)
+            (sanitize_filename(vid.original_filename, max_length=ZIP_MEMBER_NAME_MAX), vid.storage_path("originals", user_id=library.user_id), vid.created_at)
         )
     # Read everything the response needs before the commit: the commit expires
     # the instance, and a later attribute read would open a new transaction
