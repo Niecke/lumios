@@ -17,6 +17,7 @@ from datetime import datetime, timezone, timedelta, date
 from sqlalchemy import select, func, desc
 from sqlalchemy.orm import selectinload
 from services import storage
+from services.storage import sanitize_filename
 from models import (
     db,
     User,
@@ -694,7 +695,7 @@ def user_gdpr_export(user_id):
                 try:
                     data = storage.get_object_bytes(img.storage_path(variant, user_id=user_id))
                     zf.writestr(
-                        f"photos/{img.library_id}/{variant}/{img.original_filename}",
+                        f"photos/{img.library_id}/{variant}/{sanitize_filename(img.original_filename)}",
                         data,
                     )
                 except Exception:

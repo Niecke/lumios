@@ -17,6 +17,8 @@ import zipfile
 from datetime import datetime
 from typing import Callable, Iterable, Iterator, Union
 
+from services.storage import sanitize_filename
+
 DateTime = Union[datetime, tuple, None]
 
 # ZIP stores DOS timestamps, which cannot represent anything before 1980.
@@ -92,7 +94,8 @@ def stream_zip(
     called once and is expected to return an iterator that yields the file's
     raw bytes. An optional third element sets the member's modification time
     (``datetime`` or 6-tuple); if omitted or ``None`` the current time is used.
-    Filenames are deduplicated within the archive.
+    Filenames are reduced to a plain name (no path components, no control
+    characters, see ``sanitize_filename``) and deduplicated within the archive.
     """
     buf = _ChunkBuffer()
     used: dict[str, int] = {}
@@ -103,7 +106,8 @@ def stream_zip(
             filename, get_chunks = entry_spec[0], entry_spec[1]
             date_time = entry_spec[2] if len(entry_spec) > 2 else None
             info = zipfile.ZipInfo(
-                _unique_name(filename, used), date_time=_zip_date_time(date_time)
+                _unique_name(sanitize_filename(filename), used),
+                date_time=_zip_date_time(date_time),
             )
             with zf.open(info, mode="w", force_zip64=True) as entry:
                 for chunk in get_chunks():

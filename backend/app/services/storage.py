@@ -109,6 +109,26 @@ def get_presigned_url(key: str, expires_in: int = 3600) -> str:
     return url
 
 
+def sanitize_filename(name: str, fallback: str = "file", max_length: int = 255) -> str:
+    """Reduce a client-supplied filename to a safe plain name.
+
+    Control characters are dropped, backslashes count as path separators and
+    only the last path component is kept. A name that is empty or consists
+    only of dots becomes ``fallback``. Names longer than ``max_length``
+    characters are shortened, keeping the extension where possible."""
+    clean = re.sub(r"[\x00-\x1f\x7f]", "", name or "")
+    clean = os.path.basename(clean.replace("\\", "/")).strip()
+    if not clean.strip("."):
+        return fallback
+    if len(clean) > max_length:
+        base, ext = os.path.splitext(clean)
+        if len(ext) >= max_length:
+            clean = clean[:max_length]
+        else:
+            clean = base[: max_length - len(ext)] + ext
+    return clean
+
+
 def format_content_disposition(filename: str, disposition: str = "attachment") -> str:
     """Build a safe Content-Disposition value (RFC 6266 / RFC 8187).
 

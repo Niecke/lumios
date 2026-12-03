@@ -22,6 +22,7 @@ from config import (
 from models import db, Video, VideoProcessingStatus, AuditLogType
 from services.audit import write_audit_log
 from services import storage
+from services.storage import sanitize_filename
 from services.redis_client import cache_delete, cache_delete_pattern, cache_get, cache_set, get_redis
 
 if TYPE_CHECKING:
@@ -97,7 +98,7 @@ def init_video_upload(
         uuid=video_uuid,
         library_id=library.id,
         s3_key=s3_key,
-        original_filename=filename,
+        original_filename=sanitize_filename(filename, fallback=f"upload.{ext}"),
         content_type=content_type,
         size=size,
         processing_status=VideoProcessingStatus.uploading,

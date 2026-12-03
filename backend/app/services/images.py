@@ -15,6 +15,7 @@ import piexif
 from models import db, Image, AuditLogType
 from services.audit import write_audit_log
 from services import storage
+from services.storage import sanitize_filename
 from services.covers import enqueue_library_cover
 from services.redis_client import cache_delete, cache_delete_pattern
 
@@ -568,7 +569,7 @@ def process_and_store_image(
         uuid=photo_uuid,
         library_id=library.id,
         s3_key=s3_key,
-        original_filename=filename,
+        original_filename=sanitize_filename(filename, fallback=f"upload.{ext}"),
         content_type=content_type,
         size=len(file_data),
         width=width,
