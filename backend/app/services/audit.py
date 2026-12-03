@@ -1,16 +1,14 @@
 """Audit log helper — call write_audit_log() at each auditable event."""
 
-from flask import has_request_context, request
+from flask import has_request_context
 from models import db, AuditLog, AuditLogType
+from services.login_protection import get_client_ip
 
 
 def _get_ip() -> str:
     if not has_request_context():
         return ""  # CLI commands run without a request
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.remote_addr or ""
+    return get_client_ip()
 
 
 def write_audit_log(

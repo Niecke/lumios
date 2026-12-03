@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import unicodedata
+from typing import Iterable
 from urllib.parse import quote
 
 import boto3
@@ -19,22 +20,24 @@ from config import (
     S3_ACCESS_KEY,
     S3_SECRET_KEY,
     S3_BUCKET,
+    S3_REGION,
     DEBUG,
 )
 
 
-def _make_client(endpoint_url: str):
+def _make_client(endpoint_url: str, **config_overrides):
     return boto3.client(
         "s3",
         endpoint_url=endpoint_url,
         aws_access_key_id=S3_ACCESS_KEY,
         aws_secret_access_key=S3_SECRET_KEY,
-        region_name=os.getenv("S3_REGION", "auto"),
+        region_name=S3_REGION,
         config=Config(
             signature_version="s3v4",
             s3={"addressing_style": "path"},
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
+            **config_overrides,
         ),
     )
 
@@ -42,30 +45,39 @@ def _make_client(endpoint_url: str):
 _client = _make_client(S3_ENDPOINT_URL)
 _public_client = _make_client(S3_PUBLIC_ENDPOINT_URL)
 
+# The startup check must give up quickly on an endpoint that drops packets:
+# botocore's defaults (60 s connect timeout, several retries) would outlast the
+# backend's startup probe before the error is logged. check-storage retries
+# itself, so botocore does not.
+CHECK_TIMEOUT_SECONDS = 10
+_check_client = _make_client(
+    S3_ENDPOINT_URL,
+    connect_timeout=CHECK_TIMEOUT_SECONDS,
+    read_timeout=CHECK_TIMEOUT_SECONDS,
+    retries={"total_max_attempts": 1},
+)
 
-_bucket_verified = False
 
+def check_bucket() -> None:
+    """Check that the configured bucket exists and is reachable with our key.
 
-def ensure_bucket() -> None:
-    global _bucket_verified
-    if _bucket_verified:
-        return
-    logger = logging.getLogger(__name__)
-    try:
-        _client.head_bucket(Bucket=S3_BUCKET)
-    except ClientError:
-        logger.warning("Bucket %s not found, creating it", S3_BUCKET)
-        _client.create_bucket(Bucket=S3_BUCKET)
+    Never creates a bucket: the bucket, its key and its region are set up by
+    the operator. Errors (``ClientError``, ``BotoCoreError``) propagate to the
+    caller; the ``check-storage`` CLI command runs this at startup. Uses a
+    client with short timeouts and no botocore retries."""
+    _check_client.head_bucket(Bucket=S3_BUCKET)
     if DEBUG:
         _set_bucket_cors_for_dev()
-    _bucket_verified = True
 
 
 def _set_bucket_cors_for_dev() -> None:
-    """Configure CORS on the local dev bucket so the browser can PUT directly via presigned URL."""
+    """Configure CORS on the local dev bucket so the browser can PUT directly via presigned URL.
+
+    Best effort, on the short-timeout check client so a stalled request does
+    not hold up startup."""
     logger = logging.getLogger(__name__)
     try:
-        _client.put_bucket_cors(
+        _check_client.put_bucket_cors(
             Bucket=S3_BUCKET,
             CORSConfiguration={
                 "CORSRules": [
@@ -90,6 +102,120 @@ def upload_fileobj(file_obj, key: str, content_type: str) -> None:
         key,
         ExtraArgs={"ContentType": content_type},
     )
+
+
+UPLOAD_STREAM_PART_SIZE = 8 * 1024 * 1024
+# S3 allows at most 10,000 parts per multipart upload.
+UPLOAD_STREAM_MAX_PARTS = 10_000
+
+
+def upload_stream(
+    chunks: Iterable[bytes],
+    key: str,
+    content_type: str,
+    part_size: int = UPLOAD_STREAM_PART_SIZE,
+) -> None:
+    """Upload a stream of byte chunks of unknown length, one part at a time.
+
+    At most one part plus one incoming chunk is held in memory. Input smaller
+    than ``part_size`` is sent with a single ``put_object``; anything larger
+    becomes a multipart upload whose parts (except the last) are exactly
+    ``part_size`` bytes. If anything fails after the multipart upload was
+    created, it is aborted and the exception re-raised. A stream that needs
+    more than ``UPLOAD_STREAM_MAX_PARTS`` parts (about 78 GiB at the default
+    part size) fails with ``ValueError`` as soon as the limit is reached.
+
+    The multipart calls are made by hand: boto3's ``upload_fileobj`` buffers up
+    to ten parts of a non-seekable stream and does not let us lower that.
+    """
+    buf = bytearray()
+    upload_id: str | None = None
+    parts: list[dict] = []
+
+    def _send_part(body: bytes | bytearray) -> None:
+        number = len(parts) + 1
+        if number > UPLOAD_STREAM_MAX_PARTS:
+            raise ValueError(
+                f"upload_stream: more than {UPLOAD_STREAM_MAX_PARTS} parts of "
+                f"{part_size} bytes, the object is too large"
+            )
+        response = _client.upload_part(
+            Bucket=S3_BUCKET,
+            Key=key,
+            PartNumber=number,
+            UploadId=upload_id,
+            Body=body,
+        )
+        parts.append({"ETag": response["ETag"], "PartNumber": number})
+
+    try:
+        for chunk in chunks:
+            buf += chunk
+            while len(buf) >= part_size:
+                if upload_id is None:
+                    upload_id = _client.create_multipart_upload(
+                        Bucket=S3_BUCKET, Key=key, ContentType=content_type
+                    )["UploadId"]
+                # Split without copying the part: the tail moves to a new
+                # buffer, the truncated old one is sent as it is.
+                rest = buf[part_size:]
+                del buf[part_size:]
+                body, buf = buf, rest
+                _send_part(body)
+                del body
+
+        if upload_id is None:
+            _client.put_object(
+                Bucket=S3_BUCKET, Key=key, Body=bytes(buf), ContentType=content_type
+            )
+            return
+
+        if buf:
+            _send_part(buf)
+        _client.complete_multipart_upload(
+            Bucket=S3_BUCKET,
+            Key=key,
+            UploadId=upload_id,
+            MultipartUpload={"Parts": parts},
+        )
+    except BaseException:
+        if upload_id is not None:
+            try:
+                _client.abort_multipart_upload(
+                    Bucket=S3_BUCKET, Key=key, UploadId=upload_id
+                )
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Could not abort the multipart upload of %s", key
+                )
+        raise
+
+
+def abort_multipart_uploads(prefix: str) -> int:
+    """Abort every unfinished multipart upload of a key starting with ``prefix``; returns the count."""
+    aborted = 0
+    paginator = _client.get_paginator("list_multipart_uploads")
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=prefix):
+        for upload in page.get("Uploads", []):
+            key = upload.get("Key", "")
+            if not key.startswith(prefix):
+                continue
+            _client.abort_multipart_upload(
+                Bucket=S3_BUCKET, Key=key, UploadId=upload["UploadId"]
+            )
+            aborted += 1
+    return aborted
+
+
+def list_keys(prefix: str) -> list[str]:
+    """Keys of all objects whose key starts with ``prefix``."""
+    keys: list[str] = []
+    paginator = _client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=prefix):
+        keys.extend(
+            obj["Key"] for obj in page.get("Contents", []) if obj["Key"].startswith(prefix)
+        )
+    return keys
 
 
 def get_presigned_url(key: str, expires_in: int = 3600) -> str:
@@ -156,27 +282,90 @@ def get_presigned_download_url(key: str, filename: str, expires_in: int = 3600) 
     return url
 
 
-def create_presigned_put_url(key: str, content_type: str, expires_in: int = 3600) -> str:
-    """Generate a presigned PUT URL for direct browser-to-storage upload."""
+def create_presigned_put_url(
+    key: str, content_type: str, content_length: int, expires_in: int = 3600
+) -> str:
+    """Generate a presigned PUT URL for direct browser-to-storage upload.
+
+    Content-Length is part of the signature, so storage refuses a body of any
+    other size: a re-used URL can only write an object of the declared size.
+    """
     return _public_client.generate_presigned_url(
         "put_object",
-        Params={"Bucket": S3_BUCKET, "Key": key, "ContentType": content_type},
+        Params={
+            "Bucket": S3_BUCKET,
+            "Key": key,
+            "ContentType": content_type,
+            "ContentLength": content_length,
+        },
         ExpiresIn=expires_in,
         HttpMethod="PUT",
     )
 
 
-def object_exists(key: str) -> bool:
-    """Return True if the object exists in the bucket."""
+def get_object_size(key: str) -> int | None:
+    """Return the stored size of an object in bytes, or None if it does not exist."""
     try:
-        _client.head_object(Bucket=S3_BUCKET, Key=key)
-        return True
+        response = _client.head_object(Bucket=S3_BUCKET, Key=key)
     except ClientError:
-        return False
+        return None
+    return int(response["ContentLength"])
 
 
 def delete_object(key: str) -> None:
     _client.delete_object(Bucket=S3_BUCKET, Key=key)
+
+
+def delete_prefix(prefix: str) -> int:
+    """Delete every object whose key starts with prefix; return the number of keys deleted.
+
+    The prefix must end in "/" so that "gdpr-exports/12/" never matches
+    "gdpr-exports/123/". One DeleteObjects call per listing page (at most 1000 keys,
+    the same limit as DeleteObjects).
+    """
+    if not prefix or not prefix.endswith("/") or prefix == "/":
+        raise ValueError("prefix must be non-empty and end in '/'")
+    log = logging.getLogger(__name__)
+    deleted = 0
+    paginator = _client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=prefix):
+        keys = [obj["Key"] for obj in page.get("Contents", [])]
+        if not keys:
+            continue
+        try:
+            response = _client.delete_objects(
+                Bucket=S3_BUCKET,
+                Delete={"Objects": [{"Key": k} for k in keys], "Quiet": True},
+            )
+        except ClientError as exc:
+            # Some S3-compatible backends reject DeleteObjects (e.g. its checksum
+            # header): fall back to one DeleteObject call per key.
+            log.warning(
+                "delete_prefix: DeleteObjects rejected under %s (%s), deleting key by key",
+                prefix,
+                exc.response.get("Error", {}).get("Code"),
+            )
+            for key in keys:
+                try:
+                    _client.delete_object(Bucket=S3_BUCKET, Key=key)
+                    deleted += 1
+                except ClientError as key_exc:
+                    log.warning(
+                        "delete_prefix: key %s not deleted: %s",
+                        key,
+                        key_exc.response.get("Error", {}).get("Code"),
+                    )
+            continue
+        errors = response.get("Errors", []) if isinstance(response, dict) else []
+        for error in errors:
+            # Keys hold only ids; logged so an operator can delete them by hand.
+            log.warning(
+                "delete_prefix: key %s not deleted: %s",
+                error.get("Key"),
+                error.get("Code"),
+            )
+        deleted += len(keys) - len(errors)
+    return deleted
 
 
 def get_object_bytes(key: str) -> bytes:

@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import uuid as uuid_module
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from PIL import Image as PilImage
@@ -19,9 +20,13 @@ from config import (
     VIDEO_EXTENSIONS,
     VIDEO_JOB_TIMEOUT_SECONDS,
 )
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
 from models import db, Video, VideoProcessingStatus, AuditLogType
 from services.audit import write_audit_log
 from services import storage
+from services.metrics import record_upload
 from services.redis_client import cache_delete, cache_delete_pattern, cache_get, cache_set, get_redis
 
 if TYPE_CHECKING:
@@ -30,6 +35,62 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 THUMB_SIZE = 600
+
+# Lifetime of the presigned PUT URL handed out by init. A row still `uploading`
+# after it can no longer receive its file: the quota ignores it, and the
+# expire_unfinalized_videos job deletes it once the grace period has passed too
+# (the grace lets a PUT that started just before expiry still be finalized).
+VIDEO_UPLOAD_URL_TTL_SECONDS = 3600
+VIDEO_UPLOAD_EXPIRY_GRACE_SECONDS = 900
+
+
+def stale_upload_cutoff(now: datetime | None = None) -> datetime:
+    """Naive UTC time before which an `uploading` row's upload URL has expired."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
+    return now - timedelta(seconds=VIDEO_UPLOAD_URL_TTL_SECONDS)
+
+
+def expired_upload_cutoff(now: datetime | None = None) -> datetime:
+    """Naive UTC time before which an `uploading` row is past URL TTL + grace.
+
+    Such a row is deleted by expire_unfinalized_uploads and finalize rejects it.
+    """
+    return stale_upload_cutoff(now) - timedelta(
+        seconds=VIDEO_UPLOAD_EXPIRY_GRACE_SECONDS
+    )
+
+
+def _naive_utc(value: datetime) -> datetime:
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def upload_url_expired(video: "Video", now: datetime | None = None) -> bool:
+    """True once the presigned PUT URL of this video has expired."""
+    return _naive_utc(video.created_at) < stale_upload_cutoff(now)
+
+
+def upload_expired_for_good(video: "Video", now: datetime | None = None) -> bool:
+    """True once the row is past URL TTL + grace and may no longer be finalized."""
+    return _naive_utc(video.created_at) < expired_upload_cutoff(now)
+
+
+def select_video_for_finalize(*conditions):
+    """SELECT of one video for finalize, row-locked until the finalize commits.
+
+    The lock serialises finalize with expire_unfinalized_uploads: the job skips a
+    locked row, and a finalize waiting on the job's lock finds the row gone.
+    populate_existing re-reads the status after waiting on the lock.
+    """
+    return (
+        select(Video)
+        .where(*conditions)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
 STEP_DOWNLOADING = "Downloading"
 STEP_PROBING = "Probing & thumbnail"
@@ -70,8 +131,7 @@ def validate_video_init(content_type: str, size: int, filename: str) -> None:
     if content_type not in ALLOWED_VIDEO_TYPES:
         raise ValueError("Only MP4, MOV, WebM, and M4V videos are allowed")
     if size > MAX_VIDEO_FILE_SIZE:
-        limit_mb = MAX_VIDEO_FILE_SIZE // (1024 * 1024)
-        raise ValueError(f"File too large (max {limit_mb} MB)")
+        raise ValueError(_too_large_message())
     if not filename:
         raise ValueError("Filename is required")
 
@@ -90,8 +150,9 @@ def init_video_upload(
     s3_key = f"{video_uuid}.{ext}"
     original_path = f"photos/{owner.id}/{library.id}/originals/{s3_key}"
 
-    storage.ensure_bucket()
-    upload_url = storage.create_presigned_put_url(original_path, content_type, expires_in=3600)
+    upload_url = storage.create_presigned_put_url(
+        original_path, content_type, size, expires_in=VIDEO_UPLOAD_URL_TTL_SECONDS
+    )
 
     video = Video(
         uuid=video_uuid,
@@ -116,12 +177,107 @@ def init_video_upload(
     return video, upload_url
 
 
+EXPIRE_BATCH_SIZE = 100
+
+
+def expire_unfinalized_uploads(now: datetime | None = None) -> int:
+    """Hard-delete `uploading` rows whose upload URL expired more than the grace ago.
+
+    Soft-deleted rows are included. The original object (if a PUT ever landed) is
+    deleted first; if that fails the row stays and the next run tries again.
+    Rows are taken in batches of EXPIRE_BATCH_SIZE with `FOR UPDATE SKIP LOCKED`
+    and each batch is committed on its own: a row a finalize holds is skipped
+    (it is no longer `uploading` afterwards), and a finalize that waits on this
+    job's lock finds the row gone and answers 404.
+    Returns the number of deleted rows.
+    """
+    cutoff = expired_upload_cutoff(now)
+
+    deleted = 0
+    last_id = 0
+    libraries: dict[int, tuple[str, int]] = {}
+    while True:
+        videos = (
+            db.session.execute(
+                select(Video)
+                .where(
+                    Video.processing_status == VideoProcessingStatus.uploading,
+                    Video.created_at < cutoff,
+                    Video.id > last_id,
+                )
+                .order_by(Video.id)
+                .limit(EXPIRE_BATCH_SIZE)
+                .with_for_update(skip_locked=True)
+                .options(selectinload(Video.library))
+            )
+            .scalars()
+            .all()
+        )
+        if not videos:
+            break
+        last_id = videos[-1].id
+
+        for video in videos:
+            try:
+                storage.delete_object(video.storage_path("originals"))
+            except Exception:
+                logger.warning(
+                    "Could not delete object of unfinalized video %s, retrying next run",
+                    video.uuid,
+                )
+                continue
+            library = video.library
+            libraries[library.id] = (library.uuid, library.user_id)
+            db.session.delete(video)
+            deleted += 1
+
+        db.session.commit()
+
+    for library_uuid, user_id in libraries.values():
+        cache_delete_pattern(f"public:library:{library_uuid}:*")
+        cache_delete(f"user:storage:{user_id}")
+
+    logger.info("Expired %d unfinalized video upload(s)", deleted)
+    return deleted
+
+
+def _too_large_message() -> str:
+    limit_mb = MAX_VIDEO_FILE_SIZE // (1024 * 1024)
+    return f"File too large (max {limit_mb} MB)"
+
+
 def finalize_video_upload(video: "Video") -> None:
-    """Verify the object exists in storage then enqueue processing."""
+    """Verify the uploaded object and its real size, then enqueue processing.
+
+    The presigned PUT URL signs the declared Content-Length, but the size is
+    still read from storage here so the check does not depend on the storage
+    provider enforcing that header. An object
+    larger than declared or than MAX_VIDEO_FILE_SIZE is deleted and the video row
+    soft-deleted (so the still valid PUT URL cannot be reused for this row).
+    """
     original_path = video.storage_path("originals")
-    if not storage.object_exists(original_path):
+    real_size = storage.get_object_size(original_path)
+    if real_size is None:
         raise ValueError("Video not found in storage — upload may have failed")
 
+    if real_size > video.size or real_size > MAX_VIDEO_FILE_SIZE:
+        logger.warning(
+            "Rejecting video %s: stored size %d, declared %d, max %d",
+            video.uuid, real_size, video.size, MAX_VIDEO_FILE_SIZE,
+        )
+        try:
+            storage.delete_object(original_path)
+        except Exception:
+            logger.exception("Could not delete oversized video object of %s", video.uuid)
+        video.deleted_at = datetime.now(timezone.utc)
+        db.session.commit()
+        cache_delete_pattern(f"public:library:{video.library.uuid}:*")
+        cache_delete(f"user:storage:{video.library.user_id}")
+        if real_size > MAX_VIDEO_FILE_SIZE:
+            raise ValueError(_too_large_message())
+        raise ValueError("Uploaded file does not match the declared size")
+
+    video.size = real_size
     video.processing_status = VideoProcessingStatus.processing
     db.session.commit()
 
@@ -137,13 +293,15 @@ def finalize_video_upload(video: "Video") -> None:
             lock=f"video-{video.uuid}", queueing_lock=f"video-{video.uuid}"
         ).defer(video_uuid=video.uuid)
     except AlreadyEnqueued:
-        pass
+        # A concurrent finalize already queued the job and counted the upload.
+        return
     except Exception:
         # No job exists: go back to uploading so the client can call finalize again.
         db.session.rollback()
         video.processing_status = VideoProcessingStatus.uploading
         db.session.commit()
         raise
+    record_upload("video", "customer" if video.is_external else "photographer", video.size)
 
 
 def process_video(video_uuid: str) -> None:
@@ -183,8 +341,15 @@ def _process_video(video: "Video") -> None:
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=f".{ext}")
     try:
         # Download full video to temp file
+        # Never take more than the size checked on finalize: the presigned PUT
+        # URL stays valid for a while and could replace the object afterwards.
+        max_bytes = min(video.size, MAX_VIDEO_FILE_SIZE)
+        written = 0
         with os.fdopen(tmp_fd, "wb") as tmp:
             for chunk in storage.iter_object_chunks(original_path):
+                written += len(chunk)
+                if written > max_bytes:
+                    raise ValueError("Video object larger than its recorded size")
                 tmp.write(chunk)
 
         # Extract frame and probe metadata

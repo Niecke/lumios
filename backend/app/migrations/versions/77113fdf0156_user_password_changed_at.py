@@ -1,7 +1,7 @@
 """user password_changed_at
 
 Revision ID: 77113fdf0156
-Revises: 6404f791db99
+Revises: 5e0be0cfa106
 Create Date: 2026-12-02 21:45:57.102110
 
 """
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision = '77113fdf0156'
-down_revision = '6404f791db99'
+down_revision = '5e0be0cfa106'
 branch_labels = None
 depends_on = None
 
