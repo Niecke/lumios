@@ -637,7 +637,7 @@ class TestVideoDelete:
         video = _make_video(library)
 
         with patch("blueprints.api.videos.cache_delete") as cd, patch(
-            "blueprints.api.videos.cache_delete_pattern"
+            "blueprints.api.videos.invalidate_public_library_cache"
         ) as cdp:
             res = _delete(client, photographer, library.id, video.id)
 
@@ -648,7 +648,7 @@ class TestVideoDelete:
         assert log.audit_type == AuditLogType.video_deleted
         assert log.creator_id == photographer.id
         assert log.related_object_id == VIDEO_UUID
-        cdp.assert_called_once_with(f"public:library:{library.uuid}:*")
+        cdp.assert_called_once_with(library.uuid)
         cd.assert_called_once_with(f"user:storage:{photographer.id}")
 
     def test_deleted_video_is_gone_for_get(self, client, photographer, library):

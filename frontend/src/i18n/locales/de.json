@@ -267,6 +267,8 @@
     "publicUploadsNotEnabled": "Uploads durch Besucher sind für diese Galerie nicht aktiviert",
     "watermarkMustBePng": "Das Wasserzeichen muss ein PNG-Bild sein",
     "watermarkTooLarge": "Die Wasserzeichen-Datei ist zu groß (max. 5 MB)",
+    "watermarkDimensionsTooLarge": "Das Wasserzeichen ist zu groß (max. 64 Megapixel)",
+    "imageDimensionsTooLarge": "Das Foto ist zu groß (max. 64 Megapixel)",
     "storageError": "Speicherfehler. Bitte versuchen Sie es erneut.",
     "invalidLanguage": "Sprache fehlt oder ist ungültig",
     "imageNotFound": "Foto nicht gefunden",
@@ -299,7 +301,6 @@
     "ratingRequired": "Bitte wählen Sie eine Bewertung",
     "accountDeactivated": "Konto deaktiviert",
     "sessionExpired": "Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.",
-    "imageDimensionsTooLarge": "Die Bildabmessungen sind zu groß",
     "watermarkRunActive": "Die Wasserzeichen werden bereits aktualisiert",
     "watermarkRunNotStarted": "Die Aktualisierung der Wasserzeichen konnte nicht gestartet werden. Bitte versuchen Sie es erneut."
   },

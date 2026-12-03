@@ -186,6 +186,145 @@ class TestUpdateCustomerState:
         assert res.status_code == 404
 
 
+class _FakeRedis:
+    """Dict-backed stand-in for the few Redis commands the page cache uses."""
+
+    def __init__(self):
+        self.data = {}
+        self.reads = []
+
+    def get(self, key):
+        self.reads.append(key)
+        return self.data.get(key)
+
+    def setex(self, key, ttl, value):
+        self.data[key] = value.encode() if isinstance(value, str) else value
+
+    def incr(self, key):
+        self.data[key] = str(int(self.data.get(key, b"0")) + 1).encode()
+        return int(self.data[key])
+
+    def expire(self, key, ttl):
+        return True
+
+    def scan(self, *args, **kwargs):
+        raise AssertionError("SCAN must not be used for cache invalidation")
+
+    def eval(self, script, numkeys, key, *args):
+        # Only the version bump script runs here (see cache_bump_version).
+        assert "INCR" in script
+        if key in self.data:
+            self.incr(key)
+        else:
+            self.data[key] = str(args[1]).encode()
+
+    def pipeline(self):
+        fake = self
+
+        class _Pipe:
+            def __init__(self):
+                self.ops = []
+
+            def __getattr__(self, name):
+                return lambda *a, **kw: self.ops.append((name, a, kw))
+
+            def execute(self):
+                return [getattr(fake, n)(*a, **kw) for n, a, kw in self.ops]
+
+        return _Pipe()
+
+
+class TestPublicLibraryCacheInvalidation:
+    def test_like_moves_next_read_to_a_new_cache_key(
+        self, client, public_library, image_in_library
+    ):
+        fake = _FakeRedis()
+        uuid = public_library.uuid
+        url = f"{BASE}/libraries/{uuid}"
+        with patch("services.redis_client.get_redis", return_value=fake), patch(
+            "services.storage.get_presigned_url", return_value="http://example.com/img"
+        ):
+            first = client.get(url).get_json()
+            assert f"public:library:{uuid}:v0:p1:s20" in fake.data
+
+            # Second read is served from the cached page, even if the DB changes.
+            image_in_library.customer_state = CustomerState.liked
+            db.session.commit()
+            assert client.get(url).get_json() == first
+            image_in_library.customer_state = CustomerState.none
+            db.session.commit()
+
+            res = client.patch(
+                f"{url}/images/{image_in_library.uuid}/state",
+                json={"customer_state": "liked"},
+            )
+            assert res.status_code == 200
+            version = int(fake.data[f"public:library:{uuid}:ver"])
+            assert version > 0
+
+            fake.reads.clear()
+            fresh = client.get(url).get_json()
+
+        assert f"public:library:{uuid}:v{version}:p1:s20" in fake.reads
+        assert f"public:library:{uuid}:v{version}:p1:s20" in fake.data
+        assert first["images"][0]["customer_state"] == "none"
+        assert fresh["images"][0]["customer_state"] == "liked"
+
+    def test_expired_version_is_never_reused(
+        self, client, public_library, image_in_library
+    ):
+        fake = _FakeRedis()
+        uuid = public_library.uuid
+        url = f"{BASE}/libraries/{uuid}"
+        ver_key = f"public:library:{uuid}:ver"
+        with patch("services.redis_client.get_redis", return_value=fake), patch(
+            "services.storage.get_presigned_url", return_value="http://example.com/img"
+        ), patch("services.redis_client.time") as fake_time:
+            fake_time.time.side_effect = [1000.0, 2000.0]
+            client.patch(
+                f"{url}/images/{image_in_library.uuid}/state",
+                json={"customer_state": "liked"},
+            )
+            old_version = fake.data[ver_key]
+            client.get(url)  # cache a page under the first version
+            del fake.data[ver_key]  # the counter expires, the page survives
+
+            client.patch(
+                f"{url}/images/{image_in_library.uuid}/state",
+                json={"customer_state": "none"},
+            )
+            assert fake.data[ver_key] != old_version
+            fresh = client.get(url).get_json()
+
+        assert fresh["images"][0]["customer_state"] == "none"
+
+    def test_failed_version_read_bypasses_cache(
+        self, client, public_library, image_in_library
+    ):
+        fake = _FakeRedis()
+        uuid = public_library.uuid
+        url = f"{BASE}/libraries/{uuid}"
+        # A stale page of version 0 is still cached.
+        fake.data[f"public:library:{uuid}:v0:p1:s20"] = b'{"stale": true}'
+        real_get = fake.get
+
+        def failing_get(key):
+            if key.endswith(":ver"):
+                raise ConnectionError("Redis blip")
+            return real_get(key)
+
+        fake.get = failing_get
+        with patch("services.redis_client.get_redis", return_value=fake), patch(
+            "services.storage.get_presigned_url", return_value="http://example.com/img"
+        ):
+            body = client.get(url).get_json()
+
+        assert "stale" not in body
+        assert body["images"][0]["uuid"] == image_in_library.uuid
+        assert fake.reads == []
+        assert list(fake.data) == [f"public:library:{uuid}:v0:p1:s20"]
+
+
 # ---------------------------------------------------------------------------
 # POST /api/v1/public/libraries/<uuid>/finish
 # ---------------------------------------------------------------------------
@@ -445,7 +584,7 @@ class TestPublicUpload:
         ):
             res = self._post_jpeg(client, upload_library.uuid)
         assert res.status_code == 413
-        assert res.get_json()["error"] == "Image dimensions too large"
+        assert res.get_json()["error"].startswith("Image dimensions too large (max ")
         st.upload_fileobj.assert_not_called()
 
     def test_upload_enabled_accepts_webp(self, client, upload_library):
@@ -496,6 +635,17 @@ class TestPublicUpload:
             )
         assert res.status_code == 415
         mock_storage.upload_fileobj.assert_not_called()
+
+    def test_public_upload_over_pixel_limit_rejected_413(self, client, upload_library):
+        buf = _io.BytesIO()
+        _PilImage.new("RGB", (200, 200), color="blue").save(buf, format="JPEG")
+        with _patch("services.images.MAX_IMAGE_PIXELS", 10_000), \
+                _patch("services.images.storage") as mock_storage:
+            res = self._post_jpeg(client, upload_library.uuid, buf.getvalue())
+        assert res.status_code == 413
+        assert "dimensions too large" in res.get_json()["error"]
+        mock_storage.upload_fileobj.assert_not_called()
+        assert db.session.execute(select(Image)).scalars().all() == []
 
     def test_upload_marks_image_as_external(self, client, upload_library):
         from models import Image as _Image
@@ -1356,9 +1506,9 @@ class TestPublicVideoCustomerState:
 
     def test_invalidates_public_cache(self, client, public_library):
         _add_video(public_library)
-        with _patch("blueprints.api.public.cache_delete_pattern") as cdp:
+        with _patch("blueprints.api.public.invalidate_public_library_cache") as inv:
             self._patch(client, public_library.uuid)
-        cdp.assert_called_once_with(f"public:library:{public_library.uuid}:*")
+        inv.assert_called_once_with(public_library.uuid)
 
 
 class TestPublicVideoDownload:

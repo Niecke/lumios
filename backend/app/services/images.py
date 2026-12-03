@@ -21,7 +21,7 @@ from services.audit import write_audit_log
 from services import storage
 from services.covers import enqueue_library_cover
 from services.metrics import record_upload
-from services.redis_client import cache_delete, cache_delete_pattern
+from services.redis_client import cache_delete, cache_delete_indexed, invalidate_public_library_cache
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,14 @@ _DEJAVU_FONT = os.path.join(
 ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
 THUMB_SIZE = 600  # longest side in pixels
+# Largest accepted image (width * height), checked from the header before any
+# pixel is decoded. 64 MP leaves room for 61 MP full-frame bodies (9504x6336).
+# The photo worker decodes an accepted photo in full, so this also bounds its
+# memory (see process_photo and charts/lumios/values.yaml).
+MAX_IMAGE_PIXELS = 64_000_000
+# Every later Image.open in the process raises DecompressionBombError above
+# twice this (and warns above it) instead of Pillow's default of about 179 MP.
+PilImage.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 PREVIEW_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 WATERMARK_TEXT = "lumios.at"
 WATERMARK_OPACITY = 80  # 0-255
@@ -54,18 +62,51 @@ MAGIC_BYTES = {
 # File extension per allowed content type
 EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
-# Largest photo (width x height) accepted for upload; the photo worker decodes it
-# in full, so this bounds its memory (one RGB copy plus the output, see
-# process_photo; measured in charts/lumios/values.yaml). Pillow's own limit (89.5 MP).
-MAX_IMAGE_PIXELS = PilImage.MAX_IMAGE_PIXELS or 89_478_485
-
 # EXIF Orientation values that rotate by 90/270 degrees (width and height swap)
 _ORIENTATION_SWAPS_AXES = frozenset({5, 6, 7, 8})
 
 
 def invalidate_watermark_previews(library_id: int) -> None:
     """Drop all cached watermark previews (and their index) of a library."""
-    cache_delete_pattern(f"watermark_preview:{library_id}:*")
+    cache_delete_indexed(f"watermark_preview:{library_id}:index")
+
+
+class ImageTooLargeError(ValueError):
+    """The image has more pixels than MAX_IMAGE_PIXELS."""
+
+
+def pixel_limit_message(subject: str = "Image") -> str:
+    """User-facing rejection message; contains "too large" so the routes answer 413."""
+    return f"{subject} dimensions too large (max {MAX_IMAGE_PIXELS // 1_000_000} megapixels)"
+
+
+def check_pixel_limit(img: PilImage.Image) -> None:
+    """Raise ImageTooLargeError when an opened (not yet decoded) image is too large.
+
+    Image.open reads only the header, so img.size is known without decoding pixels.
+    """
+    w, h = img.size
+    if w * h > MAX_IMAGE_PIXELS:
+        raise ImageTooLargeError(pixel_limit_message())
+
+
+def open_checked(data: bytes) -> PilImage.Image:
+    """Open image bytes lazily and enforce the pixel limit before any decode.
+
+    Raises ImageTooLargeError above the limit (also when Pillow's own
+    DecompressionBombError fires while reading the header); other errors of
+    Image.open propagate unchanged.
+    """
+    try:
+        img = PilImage.open(io.BytesIO(data))
+    except PilImage.DecompressionBombError:
+        raise ImageTooLargeError(pixel_limit_message())
+    try:
+        check_pixel_limit(img)
+    except ImageTooLargeError:
+        img.close()
+        raise
+    return img
 
 
 def validate_upload(file_data: bytes, content_type: str) -> None:
@@ -80,15 +121,17 @@ def validate_upload(file_data: bytes, content_type: str) -> None:
     if content_type == "image/webp" and file_data[8:12] != b"WEBP":
         raise ValueError("File content does not match its declared type")
     try:
-        img = PilImage.open(io.BytesIO(file_data))
-        width, height = img.size
-        img.verify()
-    except PilImage.DecompressionBombError:
-        raise ValueError("Image dimensions too large")
+        img = open_checked(file_data)
+    except ImageTooLargeError:
+        raise
     except Exception:
         raise ValueError("File is not a valid image")
-    if width * height > MAX_IMAGE_PIXELS:
-        raise ValueError("Image dimensions too large")
+    try:
+        img.verify()
+    except PilImage.DecompressionBombError:
+        raise ImageTooLargeError(pixel_limit_message())
+    except Exception:
+        raise ValueError("File is not a valid image")
     if content_type in _STRIPPERS:
         # Fail closed: a file whose metadata cannot be removed is not stored
         strip = _STRIPPERS[content_type]
@@ -534,7 +577,8 @@ def _load_library_logo(library: "Library") -> PilImage.Image | None:
         return None
     try:
         data = storage.get_object_bytes(library.watermark_gcs_key)
-        return PilImage.open(io.BytesIO(data)).convert("RGBA")
+        with open_checked(data) as logo:
+            return logo.convert("RGBA")
     except Exception:
         current_app.logger.warning(
             "Failed to load watermark logo for library %s", library.id
@@ -555,7 +599,8 @@ def _header_size(file_data: bytes) -> tuple[int, int]:
     Width and height are swapped when the EXIF Orientation rotates the photo by
     90 or 270 degrees, so they match the previews the worker writes.
     """
-    with PilImage.open(io.BytesIO(file_data)) as img:
+    # open_checked: second pixel-limit guard for callers that skip validate_upload
+    with open_checked(file_data) as img:
         width, height = img.size
         try:
             if img.format == "JPEG":
@@ -626,7 +671,7 @@ def process_and_store_image(
         related_object_id=image.uuid,
     )
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     invalidate_watermark_previews(library.id)
     cache_delete(f"user:storage:{owner.id}")
     if not enqueue_process_photo(image.id):
@@ -785,7 +830,7 @@ def process_photo(image_id: int, run_id: str | None = None) -> None:
 
     image.processing_status = ImageProcessingStatus.ready
     db.session.commit()
-    cache_delete_pattern(f"public:library:{library.uuid}:*")
+    invalidate_public_library_cache(library.uuid)
     invalidate_watermark_previews(library.id)
     enqueue_library_cover(library.id)
 
