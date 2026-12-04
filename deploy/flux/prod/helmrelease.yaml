@@ -64,7 +64,7 @@ spec:
       image:
         # Written by release.yml from a vX.Y.Z tag — a merge to main never
         # moves production. Rolling back is reverting that Deploy commit.
-        tag: 0.8.0
+        tag: 0.9.0
     workers:
       video:
         # Below the backend and Postgres (priority 0): under memory pressure the
@@ -76,11 +76,11 @@ spec:
       # nodes (highAvailability in charts/lumios/values.yaml).
       replicas: 2
       image:
-        tag: 0.8.0
+        tag: 0.9.0
     landingpage:
       replicas: 2
       image:
-        tag: 0.8.0
+        tag: 0.9.0
     backup:
       image:
-        tag: 0.8.0
+        tag: 0.9.0
