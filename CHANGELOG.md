@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.9.0](https://github.com/Niecke/lumios/compare/v0.8.0...v0.9.0) (2026-12-04)
+
+
+### Features
+
+* **backend:** generate photo previews and watermark runs on the photo worker ([#762](https://github.com/Niecke/lumios/issues/762)) ([b9acfab](https://github.com/Niecke/lumios/commit/b9acfab6145f432c3740d504cdfdf118041c3a8a))
+* **backend:** Prometheus metrics for logins, uploads and job queues ([#755](https://github.com/Niecke/lumios/issues/755)) ([9c7a479](https://github.com/Niecke/lumios/commit/9c7a479c552f9e4586ace5d73d33391f8efd51c5))
+* **frontend:** fresher visual style with AA-compliant design tokens ([#747](https://github.com/Niecke/lumios/issues/747)) ([02bd852](https://github.com/Niecke/lumios/commit/02bd8529ff15b059e89c06fe261bcca2f6599ea6))
+* **security:** structural checks of uploaded photos and videos in the worker ([#787](https://github.com/Niecke/lumios/issues/787)) ([d806705](https://github.com/Niecke/lumios/commit/d8067056648082c5eb5a178388b59828cef0d3e5))
+
+
+### Bug Fixes
+
+* **admin:** show soft-deleted users in the admin user list until purge ([#756](https://github.com/Niecke/lumios/issues/756)) ([fc8942c](https://github.com/Niecke/lumios/commit/fc8942c3bb308ff9844733bd3d6b7c02b68a7b7a))
+* **auth:** 8 h admin sessions, audit API password change, invalidate tokens on password change ([#773](https://github.com/Niecke/lumios/issues/773)) ([5182c94](https://github.com/Niecke/lumios/commit/5182c9497cbf02a2ae8c95ba76b0c081c57bbe65))
+* **auth:** check the password before revealing pending or inactive accounts ([#784](https://github.com/Niecke/lumios/issues/784)) ([6021544](https://github.com/Niecke/lumios/commit/6021544f2bb3d1c51065098b6287e6ffabfc1ba1))
+* **auth:** validate registration email and release expired pending slots ([#770](https://github.com/Niecke/lumios/issues/770)) ([6c36f14](https://github.com/Niecke/lumios/commit/6c36f14cc74bc060f2b1a0bea4a3504bfba2a190))
+* **auth:** verify g_csrf_token in the Google sign-in redirect callback ([#772](https://github.com/Niecke/lumios/issues/772)) ([b05b875](https://github.com/Niecke/lumios/commit/b05b875daee106051e1bf688d381e35768edb726))
+* **backend:** threaded gunicorn workers and one audit row per ZIP download ([#777](https://github.com/Niecke/lumios/issues/777)) ([f76e65d](https://github.com/Niecke/lumios/commit/f76e65dae9279c557b5ecadccb9aa5681a158ff3))
+* **chart:** read-only root filesystem and reduced worker secrets (audit S-17) ([#780](https://github.com/Niecke/lumios/issues/780)) ([784c3ee](https://github.com/Niecke/lumios/commit/784c3ee53487a6b55974997a4d5d16aea15546e6))
+* **deps:** migrate to sentry-sdk 3 ([#743](https://github.com/Niecke/lumios/issues/743)) ([ff69491](https://github.com/Niecke/lumios/commit/ff694918d186315349132ce1a508bab6380f9832))
+* **deps:** update dependency boto3 to v1.44.14 ([#774](https://github.com/Niecke/lumios/issues/774)) ([8ae862d](https://github.com/Niecke/lumios/commit/8ae862d59c7755bda2e2d77c405d0238557065e1))
+* **deps:** update dependency boto3 to v1.44.15 ([#775](https://github.com/Niecke/lumios/issues/775)) ([985b468](https://github.com/Niecke/lumios/commit/985b46822b15ccb5b84443b7dfdc40968ece8378))
+* **deps:** update dependency boto3 to v1.44.16 ([#788](https://github.com/Niecke/lumios/issues/788)) ([596d842](https://github.com/Niecke/lumios/commit/596d8420c2df86bb0765f14139052e104a737b4b))
+* **deps:** update dependency sentry-sdk to v3.0.2 ([#778](https://github.com/Niecke/lumios/issues/778)) ([dacb90d](https://github.com/Niecke/lumios/commit/dacb90d7e2762f6a0cd0aea8c5d0394e8619ae73))
+* **frontend:** show translated error when liking hits the rate limit ([#783](https://github.com/Niecke/lumios/issues/783)) ([baa0fe5](https://github.com/Niecke/lumios/commit/baa0fe508531935316ee64568ed7b7acfb82eddf))
+* **frontend:** two-row customer gallery header on mobile, drop login link ([#746](https://github.com/Niecke/lumios/issues/746)) ([ebde380](https://github.com/Niecke/lumios/commit/ebde380cb418863ec1410c635ad5bfb5cabe754f))
+* **gdpr:** purge videos, feedback, watermarks and GDPR exports on account purge, commit per user ([#764](https://github.com/Niecke/lumios/issues/764)) ([d4c455b](https://github.com/Niecke/lumios/commit/d4c455b02098d998310cc6eb676e30be6f87b5ac))
+* **images:** reject uploads above 64 megapixels before decoding ([#776](https://github.com/Niecke/lumios/issues/776)) ([bb7ad45](https://github.com/Niecke/lumios/commit/bb7ad45f0eb65e27c3907fb09263c77829c60021))
+* **legal:** list Sentry and current processors in privacy policy, AVV and AGB ([#589](https://github.com/Niecke/lumios/issues/589)) ([1a3ee85](https://github.com/Niecke/lumios/commit/1a3ee853bdc2603052af100a5e6ca7f06e34958e))
+* never create the S3 bucket; refuse to start when it is missing ([#761](https://github.com/Niecke/lumios/issues/761)) ([81e0d53](https://github.com/Niecke/lumios/commit/81e0d53ad0d3278ea68ef87b9c8acbd1b590211a))
+* **public:** block share links of deleted or inactive accounts ([#769](https://github.com/Niecke/lumios/issues/769)) ([6256f4c](https://github.com/Niecke/lumios/commit/6256f4ccfb0dcb3dde52c0f4deb8ce9861ff4b05))
+* **security:** use the right-most trusted client IP for rate limits, audit log and view dedupe ([#771](https://github.com/Niecke/lumios/issues/771)) ([a3faa2f](https://github.com/Niecke/lumios/commit/a3faa2fc792fc6d14ad2377a17582a05a400f4dc))
+* stream the GDPR export ZIP to object storage in a worker job ([#752](https://github.com/Niecke/lumios/issues/752)) ([ebeaaaf](https://github.com/Niecke/lumios/commit/ebeaaafa9c72aa3a76ce9ebc1bb32e85dddd550b))
+* **uploads:** sanitise original filenames and ZIP member names ([#786](https://github.com/Niecke/lumios/issues/786)) ([3ac1305](https://github.com/Niecke/lumios/commit/3ac1305d90813c6a67950a1796c907755c6bf394))
+* **videos:** expire unfinalized video uploads so they stop counting toward quota ([#766](https://github.com/Niecke/lumios/issues/766)) ([9204859](https://github.com/Niecke/lumios/commit/9204859930c1df3e75ad482ba0cc93891571d6fd))
+* **videos:** verify real object size on finalize and limit worker /tmp ([#765](https://github.com/Niecke/lumios/issues/765)) ([1f40cf8](https://github.com/Niecke/lumios/commit/1f40cf8a1c20dfa46d0558c638d2f897cc555534))
+
+
+### Performance Improvements
+
+* **cache:** replace SCAN-based invalidation with per-library cache versioning ([#779](https://github.com/Niecke/lumios/issues/779)) ([675c97c](https://github.com/Niecke/lumios/commit/675c97c1f7212279897ab7abbc877198cffc164a))
+* **images:** scale previews to 2048 px at JPEG quality 85 ([#781](https://github.com/Niecke/lumios/issues/781)) ([53437d0](https://github.com/Niecke/lumios/commit/53437d05cf017d2158280e2bc80cc08d3c04c34c))
+* **storage:** batch presigned URL cache lookups with MGET and pipeline ([#785](https://github.com/Niecke/lumios/issues/785)) ([e5277d2](https://github.com/Niecke/lumios/commit/e5277d2b3b7842839f995c1ec53165127e3139cb))
+
 ## [0.8.0](https://github.com/Niecke/lumios/compare/v0.7.0...v0.8.0) (2026-12-01)
 
 
