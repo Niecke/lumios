@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/Niecke/lumios/compare/v0.9.0...v0.9.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **frontend:** confirm before deleting a gallery from the library list ([#792](https://github.com/Niecke/lumios/issues/792)) ([4958c06](https://github.com/Niecke/lumios/commit/4958c0647105281bb226420c0ff98305b5ee6388))
+
 ## [0.9.0](https://github.com/Niecke/lumios/compare/v0.8.0...v0.9.0) (2026-12-04)
 
 
