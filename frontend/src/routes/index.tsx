@@ -2,11 +2,11 @@
 //
 // Shows all of the photographer's libraries as cards in a responsive grid.
 // A "New Library" button opens a dialog where the user enters a name.
-// Inline rename and delete are available on each card.
+// Inline rename and delete (asks first) are available on each card.
 
 import { createFileRoute, redirect, Link } from "@tanstack/react-router";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { displayErrorMessage, type DisplayError } from "../api/errors";
 import { formatDate } from "../i18n";
@@ -14,6 +14,11 @@ import { authApi, type UserInfo } from "../api/auth";
 import { librariesApi, type Library } from "../api/libraries";
 import { AppBar } from "../components/AppBar";
 import { InfiniteScrollSentinel } from "../components/InfiniteScrollSentinel";
+import {
+  nextDeleteConfirm,
+  type DeleteConfirmEvent,
+  type DeleteConfirmState,
+} from "../libraries/deleteConfirm";
 
 export const Route = createFileRoute("/")({
   beforeLoad: async () => {
@@ -114,6 +119,8 @@ function LibraryCard({ lib, onRenamed, onDeleted }: LibraryCardProps) {
   const [editName, setEditName] = useState(lib.name);
   const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null);
   const coverFailed = failedCoverUrl === lib.cover_url;
+  const [deleteState, setDeleteState] = useState<DeleteConfirmState>("idle");
+  const cardRef = useRef<HTMLDivElement>(null);
 
   const rename = useMutation({
     mutationFn: (name: string) => librariesApi.rename(lib.id, name),
@@ -128,6 +135,24 @@ function LibraryCard({ lib, onRenamed, onDeleted }: LibraryCardProps) {
     onSuccess: onDeleted,
   });
 
+  function deleteEvent(event: DeleteConfirmEvent) {
+    const next = nextDeleteConfirm(deleteState, event);
+    setDeleteState(next.state);
+    if (next.deleteNow) remove.mutate();
+  }
+
+  // A click outside the card while it asks restores the normal actions.
+  useEffect(() => {
+    if (deleteState !== "confirming") return;
+    function handleClick(e: MouseEvent) {
+      if (cardRef.current && !cardRef.current.contains(e.target as Node)) {
+        setDeleteState((s) => nextDeleteConfirm(s, "outside").state);
+      }
+    }
+    document.addEventListener("mousedown", handleClick);
+    return () => document.removeEventListener("mousedown", handleClick);
+  }, [deleteState]);
+
   function startRename() {
     setEditName(lib.name);
     setRenaming(true);
@@ -141,7 +166,7 @@ function LibraryCard({ lib, onRenamed, onDeleted }: LibraryCardProps) {
   }
 
   return (
-    <div className="library-card">
+    <div className="library-card" ref={cardRef}>
       <Link to="/library/$libraryUuid" params={{ libraryUuid: lib.uuid }} className="library-card__media">
         {lib.cover_url && !coverFailed ? (
           <img
@@ -201,7 +226,29 @@ function LibraryCard({ lib, onRenamed, onDeleted }: LibraryCardProps) {
         </Link>
       )}
 
-      {!renaming && (
+      {!renaming && deleteState === "confirming" && (
+        <div className="library-card__actions library-card__confirm">
+          <span>{t("library.deleteQuestion")}</span>
+          <button
+            className="icon-btn icon-btn--danger"
+            onClick={() => deleteEvent("confirm")}
+            disabled={remove.isPending}
+            title={t("library.confirmDelete")}
+          >
+            <span className="material-icons">check</span>
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => deleteEvent("cancel")}
+            disabled={remove.isPending}
+            title={t("common.cancel")}
+          >
+            <span className="material-icons">close</span>
+          </button>
+        </div>
+      )}
+
+      {!renaming && deleteState === "idle" && (
         <div className="library-card__actions">
           <button
             className="icon-btn"
@@ -212,8 +259,7 @@ function LibraryCard({ lib, onRenamed, onDeleted }: LibraryCardProps) {
           </button>
           <button
             className="icon-btn icon-btn--danger"
-            onClick={() => remove.mutate()}
-            disabled={remove.isPending}
+            onClick={() => deleteEvent("delete")}
             title={t("common.delete")}
           >
             <span className="material-icons">delete</span>

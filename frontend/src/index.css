@@ -669,6 +669,13 @@ body {
   padding: 0.5rem 0.75rem 0.75rem;
 }
 
+/* Inline delete question inside card */
+.library-card__confirm {
+  align-items: center;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+
 /* Inline rename row inside card */
 .library-card__rename {
   display: flex;
