@@ -336,6 +336,7 @@ class TestVideoInit:
         assert video.uuid == body["uuid"]
         assert video.library_id == library.id
         assert video.processing_status == VideoProcessingStatus.uploading
+        assert video.scan_status.value == "pending"
         assert video.is_external is False
         assert video.original_filename == "v.mp4"
         assert video.size == SIZE

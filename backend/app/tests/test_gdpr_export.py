@@ -201,6 +201,34 @@ class TestArchive:
         assert f"videos/{lib}/thumbs/raw.jpg" not in names
         assert pending.storage_path("thumbs", user_id=owner.id) not in st.read_keys
 
+    def test_rejected_and_pending_uploads_are_exported_from_where_they_are_stored(
+        self, st, owner, library
+    ):
+        from models import ImageProcessingStatus, ScanStatus
+
+        img = _add_image(library, 1, filename="bad.jpg")
+        img.scan_status = ScanStatus.rejected
+        img.processing_status = ImageProcessingStatus.failed
+        rejected = _add_video(library, 1, status=VideoProcessingStatus.failed, filename="bad.mp4")
+        rejected.scan_status = ScanStatus.rejected
+        waiting = _add_video(library, 2, status=VideoProcessingStatus.processing, filename="new.mp4")
+        waiting.scan_status = ScanStatus.pending
+        db.session.commit()
+        st.objects[img.storage_path("quarantine", user_id=owner.id)] = b"img-quarantined"
+        st.objects[rejected.storage_path("quarantine", user_id=owner.id)] = b"vid-quarantined"
+        st.objects[waiting.storage_path("uploads", user_id=owner.id)] = b"vid-staged"
+
+        run_gdpr_export(owner.id, owner.id, PREFIX)
+
+        zf = st.archive()
+        lib = library.id
+        assert zf.read(f"photos/{lib}/quarantine/bad.jpg") == b"img-quarantined"
+        assert zf.read(f"videos/{lib}/quarantine/bad.mp4") == b"vid-quarantined"
+        assert zf.read(f"videos/{lib}/originals/new.mp4") == b"vid-staged"
+        # The deleted variants of a rejected photo are not looked for
+        for variant in ("originals", "previews", "thumbs"):
+            assert img.storage_path(variant, user_id=owner.id) not in st.read_keys
+
     def test_user_json_contains_email_and_language_without_secrets(self, st, owner):
         run_gdpr_export(owner.id, owner.id, PREFIX)
 

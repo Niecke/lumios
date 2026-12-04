@@ -20,6 +20,7 @@ from models import (
     User,
     Waitlist,
     AuditLogType,
+    ScanStatus,
 )
 from services.audit import write_audit_log
 from services.login_protection import get_client_ip
@@ -103,8 +104,16 @@ def _record_library_view(library: Library) -> None:
         db.session.add(notification)
 
 
-# Customers only see photos whose watermarked preview exists
-_PHOTO_READY = Image.processing_status == ImageProcessingStatus.ready
+# Customers only see photos whose watermarked preview exists and that the
+# upload check did not reject (a rejected photo is also failed; explicit anyway)
+_PHOTO_READY = (Image.processing_status == ImageProcessingStatus.ready) & (
+    Image.scan_status != ScanStatus.rejected
+)
+# Videos are listed while they are processed, but never once rejected
+_VIDEO_NOT_REJECTED = Video.scan_status != ScanStatus.rejected
+
+# Single download of a file the upload check has not passed yet (409)
+_STILL_CHECKED_ERROR = "File is still being checked"
 
 PUBLIC_PAGE_SIZE_DEFAULT = 20
 PUBLIC_PAGE_SIZE_MAX = 50
@@ -125,7 +134,9 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
     vid_count = (
         db.session.scalar(
             select(func.count(Video.id)).where(
-                Video.library_id == library.id, Video.deleted_at.is_(None)
+                Video.library_id == library.id,
+                Video.deleted_at.is_(None),
+                _VIDEO_NOT_REJECTED,
             )
         )
         or 0
@@ -142,7 +153,9 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
         Video.id.label("id"),
         literal("video").label("media_type"),
         Video.created_at.label("created_at"),
-    ).where(Video.library_id == library.id, Video.deleted_at.is_(None))
+    ).where(
+        Video.library_id == library.id, Video.deleted_at.is_(None), _VIDEO_NOT_REJECTED
+    )
 
     combined = union_all(image_q, video_q).subquery()
     rows = db.session.execute(
@@ -189,7 +202,7 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
             preview_path = img.storage_path(preview_variant, user_id=owner_id)
             requests.append((preview_path, None))
             requests.append((img.storage_path("thumbs", user_id=owner_id), None))
-            if library.download_enabled:
+            if library.download_enabled and img.scan_status == ScanStatus.clean:
                 requests.append((preview_path, img.original_filename))
         else:
             vid = videos_by_id.get(row.id)
@@ -198,7 +211,7 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
             orig_path = vid.storage_path("originals", user_id=owner_id)
             requests.append((orig_path, None))
             requests.append((vid.storage_path("thumbs", user_id=owner_id), None))
-            if library.download_enabled:
+            if library.download_enabled and vid.scan_status == ScanStatus.clean:
                 requests.append((orig_path, vid.original_filename))
     urls = storage.presign_many(requests)
 
@@ -219,9 +232,11 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
                     "customer_state": img.customer_state.value,
                     "preview_url": urls[(preview_path, None)],
                     "thumb_url": urls[(img.storage_path("thumbs", user_id=owner_id), None)],
+                    # No download before the upload check passed
                     "download_url": (
                         urls[(preview_path, img.original_filename)]
                         if library.download_enabled
+                        and img.scan_status == ScanStatus.clean
                         else None
                     ),
                 }
@@ -250,7 +265,9 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
                     "thumb_url": thumb_url,
                     "download_url": (
                         urls[(orig_path, vid.original_filename)]
-                        if library.download_enabled and orig_url
+                        if library.download_enabled
+                        and orig_url
+                        and vid.scan_status == ScanStatus.clean
                         else None
                     ),
                 }
@@ -372,6 +389,7 @@ def update_video_customer_state(library_uuid: str, video_uuid: str):
             Video.uuid == video_uuid,
             Video.library_id == library.id,
             Video.deleted_at.is_(None),
+            _VIDEO_NOT_REJECTED,
         )
     ).scalar_one_or_none()
     if video is None:
@@ -413,6 +431,7 @@ def finish_library(library_uuid: str):
             .where(
                 Video.library_id == library.id,
                 Video.deleted_at.is_(None),
+                _VIDEO_NOT_REJECTED,
                 Video.customer_state == CustomerState.liked,
             )
         )
@@ -480,6 +499,8 @@ def download_image(library_uuid: str, image_uuid: str):
     ).scalar_one_or_none()
     if image is None:
         return jsonify({"error": "Image not found"}), 404
+    if image.scan_status != ScanStatus.clean:
+        return jsonify({"error": _STILL_CHECKED_ERROR}), 409
 
     variant = "originals" if library.use_original_as_preview else "previews"
     download_url = storage.get_presigned_download_url(
@@ -514,10 +535,13 @@ def download_video(library_uuid: str, video_uuid: str):
             Video.library_id == library.id,
             Video.deleted_at.is_(None),
             Video.processing_status == VideoProcessingStatus.ready,
+            _VIDEO_NOT_REJECTED,
         )
     ).scalar_one_or_none()
     if video is None:
         return jsonify({"error": "Video not found"}), 404
+    if video.scan_status != ScanStatus.clean:
+        return jsonify({"error": _STILL_CHECKED_ERROR}), 409
 
     download_url = storage.get_presigned_download_url(
         video.storage_path("originals", user_id=library.user_id), video.original_filename
@@ -546,7 +570,13 @@ def download_library_zip(library_uuid: str):
     images = (
         db.session.execute(
             select(Image)
-            .where(Image.library_id == library.id, Image.deleted_at.is_(None), _PHOTO_READY)
+            .where(
+                Image.library_id == library.id,
+                Image.deleted_at.is_(None),
+                _PHOTO_READY,
+                # Files the upload check has not passed are left out
+                Image.scan_status == ScanStatus.clean,
+            )
             .order_by(Image.created_at.asc())
         )
         .scalars()
@@ -559,6 +589,7 @@ def download_library_zip(library_uuid: str):
                 Video.library_id == library.id,
                 Video.deleted_at.is_(None),
                 Video.processing_status == VideoProcessingStatus.ready,
+                Video.scan_status == ScanStatus.clean,
             )
             .order_by(Video.created_at.asc())
         )

@@ -387,6 +387,15 @@ def delete_object(key: str) -> None:
     _client.delete_object(Bucket=S3_BUCKET, Key=key)
 
 
+def copy_object(src_key: str, dst_key: str) -> None:
+    """Copy an object within the bucket (server-side, the bytes never pass through us)."""
+    _client.copy_object(
+        Bucket=S3_BUCKET,
+        Key=dst_key,
+        CopySource={"Bucket": S3_BUCKET, "Key": src_key},
+    )
+
+
 def delete_prefix(prefix: str) -> int:
     """Delete every object whose key starts with prefix; return the number of keys deleted.
 

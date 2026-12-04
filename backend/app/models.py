@@ -52,6 +52,7 @@ class NotificationType(enum.Enum):
     library_marked = "library_marked"
     library_viewed = "library_viewed"
     ticket_comment_added = "ticket_comment_added"
+    upload_rejected = "upload_rejected"
 
 
 roles_users = db.Table(
@@ -269,6 +270,14 @@ class ImageProcessingStatus(enum.Enum):
     failed = "failed"
 
 
+class ScanStatus(enum.Enum):
+    """Result of the structural upload check run by the photo/video worker."""
+
+    pending = "pending"
+    clean = "clean"
+    rejected = "rejected"
+
+
 class Image(db.Model):
     __table_args__ = (
         db.Index(
@@ -315,13 +324,23 @@ class Image(db.Model):
         default=ImageProcessingStatus.ready,
         server_default=ImageProcessingStatus.ready.value,
     )
+    # The upload path sets pending explicitly; rows created otherwise (and all
+    # rows that existed before the upload check) count as checked.
+    scan_status = db.Column(
+        db.Enum(ScanStatus, name="scanstatus"),
+        nullable=False,
+        default=ScanStatus.clean,
+        server_default=ScanStatus.clean.value,
+    )
+    scan_reason = db.Column(db.String(32), nullable=True)
 
     library = db.relationship("Library", backref=db.backref("images", lazy="dynamic"))
 
     def storage_path(
         self, variant: str = "originals", user_id: int | None = None
     ) -> str:
-        """Build full object storage key for a variant: originals, previews, or thumbs.
+        """Build full object storage key for a variant: originals, previews, thumbs
+        or quarantine (the original of a rejected upload).
 
         Pass user_id (the library owner) when it is known to avoid a lazy load
         of the library relationship.
@@ -348,6 +367,8 @@ class Image(db.Model):
             "height": self.height,
             "media_type": "photo",
             "processing_status": self.processing_status.value,
+            "scan_status": self.scan_status.value,
+            "scan_reason": self.scan_reason,
             "customer_state": self.customer_state.value,
             "is_external": self.is_external,
             "created_at": self.created_at.isoformat(),
@@ -504,6 +525,15 @@ class Video(db.Model):
         default=VideoProcessingStatus.uploading,
         server_default=VideoProcessingStatus.uploading.value,
     )
+    # The init path sets pending explicitly; rows created otherwise (and all
+    # rows that existed before the upload check) count as checked.
+    scan_status = db.Column(
+        db.Enum(ScanStatus, name="scanstatus"),
+        nullable=False,
+        default=ScanStatus.clean,
+        server_default=ScanStatus.clean.value,
+    )
+    scan_reason = db.Column(db.String(32), nullable=True)
     hevc_warning = db.Column(
         db.Boolean, nullable=False, default=False, server_default=db.false()
     )
@@ -526,7 +556,10 @@ class Video(db.Model):
     def storage_path(
         self, variant: str = "originals", user_id: int | None = None
     ) -> str:
-        """Build full object storage key for a variant: originals or thumbs.
+        """Build full object storage key for a variant: originals, thumbs,
+        uploads (staging key of the presigned PUT, until the upload check has
+        written the checked bytes to originals) or quarantine (the original of
+        a rejected upload).
 
         Pass user_id (the library owner) when it is known to avoid a lazy load
         of the library relationship.
@@ -558,6 +591,8 @@ class Video(db.Model):
             "duration_ms": self.duration_ms,
             "media_type": "video",
             "processing_status": self.processing_status.value,
+            "scan_status": self.scan_status.value,
+            "scan_reason": self.scan_reason,
             "hevc_warning": self.hevc_warning,
             "customer_state": self.customer_state.value,
             "is_external": self.is_external,
@@ -595,6 +630,7 @@ class AuditLogType(enum.Enum):
     video_uploaded = "video_uploaded"
     video_deleted = "video_deleted"
     video_downloaded = "video_downloaded"
+    upload_rejected = "upload_rejected"
     # Admin / compliance
     gdpr_export = "gdpr_export"
 

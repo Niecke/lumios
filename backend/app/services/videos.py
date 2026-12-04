@@ -23,11 +23,18 @@ from config import (
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from models import db, Video, VideoProcessingStatus, AuditLogType
+from models import db, Video, VideoProcessingStatus, AuditLogType, ScanStatus
 from services.audit import write_audit_log
 from services import storage
 from services.storage import sanitize_filename
 from services.metrics import record_upload
+from services.scan import (
+    VIDEO_FORMAT_WHITELIST,
+    VIDEO_HEADER_BYTES,
+    quarantine_video,
+    scan_video_header,
+    scan_video_probe,
+)
 from services.redis_client import cache_delete, invalidate_public_library_cache, cache_get, cache_set, get_redis
 
 if TYPE_CHECKING:
@@ -145,14 +152,20 @@ def init_video_upload(
     size: int,
     is_external: bool = False,
 ) -> tuple["Video", str]:
-    """Create a Video DB row (status=uploading) and return a presigned PUT URL."""
+    """Create a Video DB row (status=uploading) and return a presigned PUT URL.
+
+    The URL signs the staging key (``uploads/``), never the served
+    ``originals/`` key: it stays valid for an hour, so a second PUT after the
+    upload check must not be able to replace what customers download.
+    process_video writes the bytes it checked to ``originals/``.
+    """
     ext = VIDEO_EXTENSIONS.get(content_type, "mp4")
     video_uuid = str(uuid_module.uuid4())
     s3_key = f"{video_uuid}.{ext}"
-    original_path = f"photos/{owner.id}/{library.id}/originals/{s3_key}"
+    upload_path = f"photos/{owner.id}/{library.id}/uploads/{s3_key}"
 
     upload_url = storage.create_presigned_put_url(
-        original_path, content_type, size, expires_in=VIDEO_UPLOAD_URL_TTL_SECONDS
+        upload_path, content_type, size, expires_in=VIDEO_UPLOAD_URL_TTL_SECONDS
     )
 
     video = Video(
@@ -163,6 +176,7 @@ def init_video_upload(
         content_type=content_type,
         size=size,
         processing_status=VideoProcessingStatus.uploading,
+        scan_status=ScanStatus.pending,
         is_external=is_external,
     )
     db.session.add(video)
@@ -179,6 +193,17 @@ def init_video_upload(
 
 
 EXPIRE_BATCH_SIZE = 100
+
+
+def upload_source_key(video: "Video") -> str:
+    """Key the client PUT the video to: the staging key while it awaits the check.
+
+    Rows from before the upload check (``clean`` by server default) were
+    presigned on ``originals/`` directly.
+    """
+    if video.scan_status == ScanStatus.pending:
+        return video.storage_path("uploads")
+    return video.storage_path("originals")
 
 
 def expire_unfinalized_uploads(now: datetime | None = None) -> int:
@@ -220,7 +245,8 @@ def expire_unfinalized_uploads(now: datetime | None = None) -> int:
 
         for video in videos:
             try:
-                storage.delete_object(video.storage_path("originals"))
+                for variant in ("uploads", "originals"):
+                    storage.delete_object(video.storage_path(variant))
             except Exception:
                 logger.warning(
                     "Could not delete object of unfinalized video %s, retrying next run",
@@ -256,7 +282,7 @@ def finalize_video_upload(video: "Video") -> None:
     larger than declared or than MAX_VIDEO_FILE_SIZE is deleted and the video row
     soft-deleted (so the still valid PUT URL cannot be reused for this row).
     """
-    original_path = video.storage_path("originals")
+    original_path = upload_source_key(video)
     real_size = storage.get_object_size(original_path)
     if real_size is None:
         raise ValueError("Video not found in storage — upload may have failed")
@@ -306,9 +332,13 @@ def finalize_video_upload(video: "Video") -> None:
 
 
 def process_video(video_uuid: str) -> None:
-    """Download video from storage, extract the thumbnail, update the DB row.
+    """Download video from storage, check it, extract the thumbnail, update the DB row.
 
-    Safe to run again: a video that is already ready is left alone. Errors
+    The upload check (services.scan) runs on the downloaded file before the
+    thumbnail: a rejected video is quarantined and gets no thumbnail; a clean
+    one becomes ``clean`` together with ``ready``.
+
+    Safe to run again: a video that is already ready or rejected is left alone. Errors
     propagate so the worker can retry the job; marking the video failed after
     the last attempt is the worker's job (worker.process_video_task).
     """
@@ -326,6 +356,8 @@ def process_video(video_uuid: str) -> None:
 
     if video.processing_status == VideoProcessingStatus.ready:
         return
+    if video.scan_status == ScanStatus.rejected:
+        return
 
     try:
         _process_video(video)
@@ -335,8 +367,10 @@ def process_video(video_uuid: str) -> None:
 
 def _process_video(video: "Video") -> None:
     set_video_step(video.uuid, STEP_DOWNLOADING)
+    source_path = upload_source_key(video)
     original_path = video.storage_path("originals")
     thumb_path = video.storage_path("thumbs")
+    staged = source_path != original_path
 
     ext = video.s3_key.rsplit(".", 1)[-1]
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=f".{ext}")
@@ -347,15 +381,33 @@ def _process_video(video: "Video") -> None:
         max_bytes = min(video.size, MAX_VIDEO_FILE_SIZE)
         written = 0
         with os.fdopen(tmp_fd, "wb") as tmp:
-            for chunk in storage.iter_object_chunks(original_path):
+            for chunk in storage.iter_object_chunks(source_path):
                 written += len(chunk)
                 if written > max_bytes:
                     raise ValueError("Video object larger than its recorded size")
                 tmp.write(chunk)
 
-        # Extract frame and probe metadata
+        # Extract frame and probe metadata; a pending video is checked first
         set_video_step(video.uuid, STEP_PROBING)
-        info = _extract_video_info(tmp_path)
+        verdict = None
+        if video.scan_status == ScanStatus.pending:
+            with open(tmp_path, "rb") as fh:
+                verdict = scan_video_header(fh.read(VIDEO_HEADER_BYTES), video.content_type)
+            if verdict.ok:
+                info = _extract_video_info(tmp_path, check=True)
+                verdict = info.get("scan")
+        else:
+            info = _extract_video_info(tmp_path)
+
+        if verdict is not None and not verdict.ok:
+            quarantine_video(video, verdict.reason, tmp_path)
+            return
+
+        if staged:
+            # Store exactly the bytes that were checked: the staging object can
+            # still be replaced through its presigned URL, the served key cannot.
+            with open(tmp_path, "rb") as fh:
+                storage.upload_fileobj(fh, original_path, video.content_type)
     finally:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -385,26 +437,59 @@ def _process_video(video: "Video") -> None:
     video.bitrate = info.get("bitrate")
     video.hevc_warning = bool(info.get("hevc_warning"))
     video.processing_status = VideoProcessingStatus.ready
+    video.scan_status = ScanStatus.clean
     db.session.commit()
+
+    if staged:
+        try:
+            storage.delete_object(source_path)
+        except Exception:
+            logger.warning("Could not delete the staging object of video %s", video.uuid)
 
     invalidate_public_library_cache(video.library.uuid)
     cache_delete(f"user:storage:{video.library.user_id}")
 
 
-def _extract_video_info(tmp_path: str) -> dict:
-    """Extract one frame and metadata from a video file using imageio-ffmpeg."""
+# Input options of every ffmpeg call (they must come before -i): read local
+# files only (no http, concat or other protocols a crafted file could point to)
+# and open only the allowed containers.
+FFMPEG_INPUT_OPTIONS = (
+    "-protocol_whitelist", "file",
+    "-format_whitelist", VIDEO_FORMAT_WHITELIST,
+)
+
+
+def _extract_video_info(tmp_path: str, check: bool = False) -> dict:
+    """Extract one frame and metadata from a video file using imageio-ffmpeg.
+
+    With ``check`` the probe output is checked first (services.scan) and the
+    result is returned under ``"scan"``; a rejected video returns only that,
+    no frame is extracted. A timeout raises subprocess.TimeoutExpired, which
+    is not a verdict: the job is retried.
+    """
     import imageio_ffmpeg
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
     # Parse metadata from ffmpeg -i stderr
     info_proc = subprocess.run(
-        [ffmpeg_exe, "-i", tmp_path, "-hide_banner"],
+        [ffmpeg_exe, *FFMPEG_INPUT_OPTIONS, "-i", tmp_path, "-hide_banner"],
         capture_output=True,
         text=True,
         timeout=VIDEO_JOB_TIMEOUT_SECONDS,
     )
     stderr = info_proc.stderr
+    verdict = None
+    if check:
+        if info_proc.returncode < 0:
+            # Killed by a signal (e.g. OOM): the output is partial, not a
+            # verdict. Raise so the job is retried.
+            raise RuntimeError(
+                f"ffmpeg terminated by signal {-info_proc.returncode}"
+            )
+        verdict = scan_video_probe(stderr)
+        if not verdict.ok:
+            return {"scan": verdict}
 
     video_match = re.search(r"Video:\s+(\w+)", stderr)
     video_codec = video_match.group(1).lower() if video_match else None
@@ -441,6 +526,7 @@ def _extract_video_info(tmp_path: str) -> dict:
         "audio_codec": audio_codec,
         "bitrate": bitrate,
         "hevc_warning": hevc_warning,
+        "scan": verdict,
     }
 
 
@@ -449,6 +535,7 @@ def _extract_frame_jpeg(ffmpeg_exe: str, tmp_path: str, seek_seconds: int) -> by
         [
             ffmpeg_exe,
             "-ss", str(seek_seconds),
+            *FFMPEG_INPUT_OPTIONS,
             "-i", tmp_path,
             "-vframes", "1",
             "-f", "image2",

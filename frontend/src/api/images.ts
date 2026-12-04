@@ -2,6 +2,15 @@
 
 import { tokenStore } from "./auth";
 
+/** Reason codes of a rejected upload (backend services/scan.py). */
+type ScanReason =
+  | "type_mismatch"
+  | "too_many_pixels"
+  | "decompression_bomb"
+  | "undecodable"
+  | "format_not_allowed"
+  | "no_video_stream";
+
 export interface Image {
   id: number;
   uuid: string;
@@ -12,6 +21,9 @@ export interface Image {
   height: number | null;
   media_type: "photo" | "video";
   processing_status?: "uploading" | "processing" | "ready" | "failed";
+  // Upload check run by the worker (#523); a rejected file has no URLs.
+  scan_status?: "pending" | "clean" | "rejected";
+  scan_reason?: ScanReason | null;
   duration_ms?: number;
   hevc_warning?: boolean;
   customer_state: string;

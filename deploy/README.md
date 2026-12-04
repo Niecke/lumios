@@ -62,6 +62,21 @@ keeps running the previous release.
 | Ingress | one per host, plus Traefik Middlewares | cert-manager issues one certificate per host. |
 | PodDisruptionBudget, spread | one PDB per Deployment with more than one replica | `highAvailability` in `charts/lumios/values.yaml`: a Deployment with `replicas` > 1 (backend, frontend, landingpage in production; any scaled worker) gets `topologySpreadConstraints` on `kubernetes.io/hostname` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, `matchLabelKeys: [pod-template-hash]`, so a rollout spreads the new ReplicaSet on its own and a small cluster still schedules every pod) and a `policy/v1` PodDisruptionBudget with `maxUnavailable: 1`, so a node drain evicts its replicas one after the other. `unhealthyPodEvictionPolicy: AlwaysAllow` lets a drain evict pods that are not Ready (e.g. all backend pods while Postgres is down), so the PDB never blocks a drain while the app is already down. Single-replica Deployments, Postgres and Redis get neither. |
 
+Uploaded photos and videos are checked inside the existing `worker-photo` and
+`worker-video` pods (`services/scan.py`, #523): no scanner pod, no new value, no
+external service. The photo check decodes the stored original once, in full,
+before the preview step: at most 64 MP, about 256 MiB for a 4-channel image,
+freed before the preview is built. The peak of a job stays the preview step's
+figure above, so `worker-photo`'s limits are unchanged (an estimate from the
+pixel limit, not a measurement). The video check reads the first 16 bytes of the
+downloaded file and the output of the `ffmpeg -i` call the job already makes;
+every ffmpeg call runs with `-protocol_whitelist file` and a container
+`-format_whitelist`, and `worker-video` is unchanged too. Video uploads now go
+to a staging key `photos/<user>/<library>/uploads/`; the video worker writes the
+checked bytes to `originals/` and deletes the staging object. Rejected originals stay
+in the same bucket under `photos/<user>/<library>/quarantine/` and are listed on
+`/admin/workers` under **Rejected uploads**.
+
 Staging (on the Talos cluster) redeploys on two kinds of commit on `main`:
 
 - a chart change under `charts/lumios/` — picked up because the staging

@@ -119,6 +119,29 @@
     </table>
 </div>
 
+<h2>Rejected uploads</h2>
+<p class="text-muted">Photos and videos the upload check rejected; the original is kept under <span class="text-mono">quarantine/</span> in the library's folder.</p>
+<div class="table-container">
+    <table class="table" id="rejected-uploads-table">
+        <thead>
+            <tr><th>Type</th><th>Library</th><th>UUID</th><th>Reason</th><th>Uploaded</th></tr>
+        </thead>
+        <tbody>
+            {% for upload in workers.rejected_uploads %}
+            <tr>
+                <td>{{ upload.kind }}</td>
+                <td>{{ upload.library_id }}</td>
+                <td class="text-mono">{{ upload.uuid }}</td>
+                <td><span class="badge badge-error">{{ upload.reason or '—' }}</span></td>
+                <td>{{ upload.created_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5"><span class="text-muted">No rejected uploads.</span></td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+
 <h2>Finished jobs</h2>
 <form method="GET" action="{{ url_for('admin.workers_view') }}" class="filter-form">
     <div class="filter-row">

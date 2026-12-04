@@ -24,6 +24,9 @@ function notificationMessage(n: Notification, t: TFunction): string {
   if (n.type === "library_viewed") {
     return t("notifications.libraryViewed", { name: n.library_name ?? t("notifications.unknown") });
   }
+  if (n.type === "upload_rejected") {
+    return t("notifications.uploadRejected", { name: n.library_name ?? t("notifications.unknown") });
+  }
   if (n.type === "ticket_comment_added") {
     return t("notifications.ticketComment", {
       subject: n.ticket_subject ?? t("notifications.supportTicket"),
@@ -79,7 +82,10 @@ export function AppBar({ name, picture, saveLanguage = true }: AppBarProps) {
       markSeen.mutate(n.id);
     }
     setShowDropdown(false);
-    if ((n.type === "library_marked" || n.type === "library_viewed") && n.related_object) {
+    if (
+      (n.type === "library_marked" || n.type === "library_viewed" || n.type === "upload_rejected") &&
+      n.related_object
+    ) {
       navigate({ to: "/library/$libraryUuid", params: { libraryUuid: n.related_object } });
     } else if (n.type === "ticket_comment_added") {
       navigate({ to: "/support" });
@@ -124,7 +130,7 @@ export function AppBar({ name, picture, saveLanguage = true }: AppBarProps) {
                     onClick={() => handleNotificationClick(n)}
                   >
                     <span className="material-icons notification-item__icon">
-                      {n.type === "library_marked" ? "check_circle" : n.type === "library_viewed" ? "visibility" : n.type === "ticket_comment_added" ? "chat" : "info"}
+                      {n.type === "library_marked" ? "check_circle" : n.type === "library_viewed" ? "visibility" : n.type === "upload_rejected" ? "report" : n.type === "ticket_comment_added" ? "chat" : "info"}
                     </span>
                     <div className="notification-item__body">
                       <span className="notification-item__text">

@@ -155,7 +155,7 @@ class TestInitVideoUpload:
 
         storage.check_bucket.assert_not_called()
         storage.create_presigned_put_url.assert_called_once_with(
-            f"photos/{owner.id}/{library.id}/originals/{video.uuid}.mp4",
+            f"photos/{owner.id}/{library.id}/uploads/{video.uuid}.mp4",
             "video/mp4",
             10,
             expires_in=3600,
@@ -205,6 +205,18 @@ class TestInitVideoUpload:
 
 
 class TestFinalizeVideoUpload:
+    def test_pending_video_is_read_from_the_staging_key(self, video, storage):
+        from models import ScanStatus
+
+        video.scan_status = ScanStatus.pending
+        db.session.commit()
+        storage.get_object_size.return_value = None
+
+        with pytest.raises(ValueError, match="not found in storage"):
+            finalize_video_upload(video)
+
+        storage.get_object_size.assert_called_once_with(video.storage_path("uploads"))
+
     def test_missing_object_raises_and_keeps_status(self, video, storage):
         storage.get_object_size.return_value = None
 
@@ -635,7 +647,8 @@ class TestExtractVideoInfo:
         _, run = self._run(frames={1: _jpeg()})
 
         probe, *extracts = run.calls
-        assert probe[:3] == ["/usr/bin/ffmpeg", "-i", "/tmp/in.mp4"]
+        assert probe[0] == "/usr/bin/ffmpeg"
+        assert probe[probe.index("-i") + 1] == "/tmp/in.mp4"
         assert len(extracts) == 1
         assert extracts[0][extracts[0].index("-ss") + 1] == "1"
 
@@ -766,8 +779,9 @@ class TestExpireUnfinalizedUploads:
         stale = _aged_video(library, timedelta(hours=2))
         stale_deleted = _aged_video(library, timedelta(hours=3), deleted=True)
         expected = {
-            f"photos/{owner.id}/{library.id}/originals/{stale.uuid}.mp4",
-            f"photos/{owner.id}/{library.id}/originals/{stale_deleted.uuid}.mp4",
+            f"photos/{owner.id}/{library.id}/{variant}/{v.uuid}.mp4"
+            for v in (stale, stale_deleted)
+            for variant in ("uploads", "originals")
         }
 
         assert expire_unfinalized_uploads() == 2

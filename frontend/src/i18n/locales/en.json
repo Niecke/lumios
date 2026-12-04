@@ -45,6 +45,7 @@
     "libraryMarked": "Library \"{{name}}\" was marked as finished by the customer",
     "libraryViewed": "Library \"{{name}}\" was viewed by a customer",
     "ticketComment": "New reply on your ticket \"{{subject}}\"",
+    "uploadRejected": "A file in library \"{{name}}\" was rejected by the upload check",
     "generic": "New notification"
   },
   "cookie": {
@@ -302,7 +303,8 @@
     "accountDeactivated": "Account deactivated",
     "sessionExpired": "Your session has expired. Please sign in again.",
     "watermarkRunActive": "The watermarks are already being updated",
-    "watermarkRunNotStarted": "Could not start updating the watermarks. Please try again."
+    "watermarkRunNotStarted": "Could not start updating the watermarks. Please try again.",
+    "fileBeingChecked": "This file is still being checked. Please try again later."
   },
   "uploads": {
     "widgetLabel": "Uploads",
@@ -314,5 +316,17 @@
     "clearFinished": "Clear finished",
     "currentProgress": "Progress of {{name}}",
     "toggle": "Show upload details"
+  },
+  "media": {
+    "rejected": {
+      "title": "File rejected",
+      "type_mismatch": "The content does not match the file type",
+      "too_many_pixels": "The image has too many pixels",
+      "decompression_bomb": "The image would expand to an unsafe size",
+      "undecodable": "The file is damaged and cannot be read",
+      "format_not_allowed": "The video format is not supported",
+      "no_video_stream": "The file contains no video",
+      "unknown": "The file did not pass the upload check"
+    }
   }
 }
