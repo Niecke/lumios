@@ -818,6 +818,7 @@ lumios.niecke-it.de, lumios-app.niecke-it.de, lumios-api.niecke-it.de, www.lumio
 ```
 
 - The redirects come from `ingress.redirects` (old host → new host, set in `deploy/flux/prod/helmrelease.yaml`, rendered on Talos through `deploy/flux/prod-talos/`): per entry one Ingress with its own certificate and a Traefik `redirectRegex` Middleware (`permanent: true`) that keeps path and query
+- Production's Ingresses (redirects included) also carry `ingress.extraMiddlewares`: the detect-only CrowdSec AppSec middleware from `traefik-public` (`deploy/flux/prod-talos/helmrelease-patch.yaml`), appended after the chart's own; staging and the defaults set none
 - DNS records point at the Talos load balancers; Cloudflare may proxy them
 - Traefik (running in the Talos cluster) is the ingress controller, one Ingress per host plus Traefik Middlewares (`charts/lumios/templates/ingress.yaml`)
 - cert-manager issues one Let's Encrypt certificate per host (ClusterIssuer `letsencrypt`)

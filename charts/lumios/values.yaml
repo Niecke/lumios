@@ -301,6 +301,12 @@ ingress:
     # authenticates with a JWT in the Authorization header, the same header
     # basic auth uses, and the landing page calls it cross-origin.
     secretName: ""
+  # Further Traefik middlewares for every Ingress of the chart (also the
+  # frontend /api/ and the redirect Ingresses), appended after the chart's own.
+  # Full references as Traefik names them: <namespace>-<name>@kubernetescrd.
+  # A middleware in another namespace needs allowCrossNamespace on Traefik.
+  extraMiddlewares: []
+  #  - traefik-public-crowdsec-appsec@kubernetescrd
 
 # ---------------------------------------------------------------------------
 # Migration — the Job (install) or pre-upgrade hook Job that runs `flask db upgrade` once per release,
