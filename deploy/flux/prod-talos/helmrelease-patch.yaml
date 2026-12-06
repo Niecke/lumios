@@ -22,6 +22,11 @@ spec:
       tls:
         # DNS-01, so the certificates are issued before DNS points here.
         clusterIssuer: letsencrypt-dns01
+      # Detect-only CrowdSec AppSec (Niecke/infrastructure #248, runbook §21).
+      # Fails open, never blocks. Lives in traefik-public, hence the prefix.
+      # A list: the merge patch replaces it, which is intended (prod sets none).
+      extraMiddlewares:
+        - traefik-public-crowdsec-appsec@kubernetescrd
     postgres:
       storage:
         # hcloud-volumes (Hetzner CSI). 10Gi is twice the measured data (17.1.6)

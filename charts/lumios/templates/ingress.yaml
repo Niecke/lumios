@@ -1,6 +1,8 @@
 {{- if .Values.ingress.enabled -}}
 {{- $fullName := include "lumios.fullname" . -}}
 # Traefik refers to a Middleware as <namespace>-<name>@kubernetescrd.
+# ingress.extraMiddlewares (full references of that form, e.g. one living in
+# another namespace) are appended after the chart's own on every Ingress below.
 {{- $compressRef := printf "%s-%s-compress@kubernetescrd" .Release.Namespace $fullName }}
 {{- $noindexRef := printf "%s-%s-noindex@kubernetescrd" .Release.Namespace $fullName }}
 {{- $basicAuthRef := printf "%s-%s-basic-auth@kubernetescrd" .Release.Namespace $fullName }}
@@ -78,6 +80,7 @@ for nothing.
 {{- if and $.Values.ingress.basicAuth.secretName (ne $component "backend") }}
 {{- $middlewares = append $middlewares $basicAuthRef }}
 {{- end }}
+{{- $middlewares = concat $middlewares $.Values.ingress.extraMiddlewares }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -115,6 +118,7 @@ spec:
 {{- if $.Values.ingress.noindex }}
 {{- $apiMiddlewares = append $apiMiddlewares $noindexRef }}
 {{- end }}
+{{- $apiMiddlewares = concat $apiMiddlewares $.Values.ingress.extraMiddlewares }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -180,7 +184,7 @@ metadata:
     {{- if $.Values.ingress.tls.enabled }}
     cert-manager.io/cluster-issuer: {{ $.Values.ingress.tls.clusterIssuer | quote }}
     {{- end }}
-    traefik.ingress.kubernetes.io/router.middlewares: {{ printf "%s-%s@kubernetescrd" $.Release.Namespace $name }}
+    traefik.ingress.kubernetes.io/router.middlewares: {{ join "," (concat (list (printf "%s-%s@kubernetescrd" $.Release.Namespace $name)) $.Values.ingress.extraMiddlewares) }}
 spec:
   ingressClassName: {{ $.Values.ingress.className }}
   {{- if $.Values.ingress.tls.enabled }}
