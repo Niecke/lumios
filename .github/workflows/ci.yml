@@ -513,8 +513,8 @@ jobs:
           # CrowdSec AppSec (detect-only) sits last on every production Ingress,
           # behind the chart's own middlewares; no other render mentions it.
           [ "$(yq -N 'select(.kind == "Ingress") | .metadata.name' "$RUNNER_TEMP/prod-talos.yaml" | wc -l)" -eq "$(yq -N 'select(.kind == "Ingress") | .metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"] | select(test("(^|,)traefik-public-crowdsec-appsec@kubernetescrd$"))' "$RUNNER_TEMP/prod-talos.yaml" | wc -l)" ]
-          [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend") | .metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]' "$RUNNER_TEMP/prod-talos.yaml")" = 'lumios-lumios-compress@kubernetescrd,traefik-public-crowdsec-appsec@kubernetescrd' ]
-          [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-redirect-lumios-app-niecke-it-de") | .metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]' "$RUNNER_TEMP/prod-talos.yaml")" = 'lumios-lumios-redirect-lumios-app-niecke-it-de@kubernetescrd,traefik-public-crowdsec-appsec@kubernetescrd' ]
+          [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-frontend") | .metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]' "$RUNNER_TEMP/prod-talos.yaml")" = 'default-lumios-compress@kubernetescrd,traefik-public-crowdsec-appsec@kubernetescrd' ]
+          [ "$(yq -N 'select(.kind == "Ingress" and .metadata.name == "lumios-redirect-lumios-app-niecke-it-de") | .metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]' "$RUNNER_TEMP/prod-talos.yaml")" = 'default-lumios-redirect-lumios-app-niecke-it-de@kubernetescrd,traefik-public-crowdsec-appsec@kubernetescrd' ]
           for env in default staging staging-talos; do
             [ "$(grep -c crowdsec "$RUNNER_TEMP/$env.yaml" || true)" -eq 0 ]
           done
