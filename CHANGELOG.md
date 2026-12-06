@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.10.0](https://github.com/Niecke/lumios/compare/v0.9.1...v0.10.0) (2026-12-06)
+
+
+### Features
+
+* **chart:** ingress.extraMiddlewares, CrowdSec AppSec middleware in production ([#805](https://github.com/Niecke/lumios/issues/805)) ([cf283ab](https://github.com/Niecke/lumios/commit/cf283ab44b764204ff4c9113c4efd42c3b0d5905))
+
+
+### Bug Fixes
+
+* **deps:** update dependency authlib to v1.9.11 ([#807](https://github.com/Niecke/lumios/issues/807)) ([5396d0c](https://github.com/Niecke/lumios/commit/5396d0c0c1f415ef008570a2138ac6c1dcbebf80))
+* **deps:** update dependency boto3 to v1.44.18 ([#796](https://github.com/Niecke/lumios/issues/796)) ([7d0ba97](https://github.com/Niecke/lumios/commit/7d0ba97afda599791c4d0a56cd5b8e00f745213c))
+* **deps:** update dependency cryptography to v51 ([#804](https://github.com/Niecke/lumios/issues/804)) ([a2607c7](https://github.com/Niecke/lumios/commit/a2607c7b19cdaaae7e71143e37487e713186534d))
+* **deps:** update opentelemetry ([#794](https://github.com/Niecke/lumios/issues/794)) ([e684ced](https://github.com/Niecke/lumios/commit/e684ced0885ae7c3e7fcc4b0eff25dff7a470213))
+
 ## [0.9.1](https://github.com/Niecke/lumios/compare/v0.9.0...v0.9.1) (2026-12-04)
 
 
