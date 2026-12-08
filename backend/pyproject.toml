@@ -10,7 +10,7 @@ dependencies = [
     "authlib==1.9.11",
     "psycopg[binary]==3.3.9",
     "requests==2.34.2",
-    "cryptography==51.0.0",
+    "cryptography==51.0.1",
     "Flask-Migrate==4.1.0",
     "argon2-cffi==25.1.0",
     "flask-talisman==1.1.0",
