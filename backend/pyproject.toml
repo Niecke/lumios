@@ -27,10 +27,10 @@ dependencies = [
     # Pinned exactly: a bump needs a new Alembic revision calling
     # migrations/procrastinate_schema.ensure_schema (see CLAUDE.md, Background worker).
     "procrastinate[psycopg]==3.12.0",
-    "opentelemetry-api==1.45.3",
-    "opentelemetry-sdk==1.45.3",
+    "opentelemetry-api==1.46.1",
+    "opentelemetry-sdk==1.46.1",
     "opentelemetry-instrumentation-flask==0.66b3",
-    "opentelemetry-exporter-otlp-proto-grpc==1.45.3",
+    "opentelemetry-exporter-otlp-proto-grpc==1.46.1",
     "opentelemetry-instrumentation-sqlalchemy==0.66b3",
     "sentry-sdk[flask]==3.0.2",
     "prometheus-client==0.26.0",
