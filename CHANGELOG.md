@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/Niecke/lumios/compare/v0.10.0...v0.10.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** update dependency cryptography to v51.0.1 ([#811](https://github.com/Niecke/lumios/issues/811)) ([5026e4c](https://github.com/Niecke/lumios/commit/5026e4c692aef63f6b94bc43fc8fb9b494cdc18a))
+
 ## [0.10.0](https://github.com/Niecke/lumios/compare/v0.9.1...v0.10.0) (2026-12-06)
 
 
