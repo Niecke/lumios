@@ -48,7 +48,7 @@ services:
       retries: 5
 
   s3:
-    image: docker.io/versity/versitygw:v1.11.0@sha256:5da5e2cd887eec7ae6ab1cd6f5099207c754964358ab6351da2a9d6b80507e4e
+    image: docker.io/versity/versitygw:v1.12.0@sha256:f5af0fe1bff01f02a5b0f9868e5dcc0b469c1a2bab5cd3e58e7ccb7856707a70
     container_name: lumios-s3
     entrypoint: ["/bin/sh", "-ec", "mkdir -p /data/buckets /data/versions && exec /usr/local/bin/docker-entrypoint.sh"]
     environment:
