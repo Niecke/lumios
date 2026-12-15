@@ -9,7 +9,7 @@ FROM docker.io/library/postgres:19.0-alpine@sha256:5ff02674c0b20dbb699e58729e566
 # rclone from the official image, the same way the backend Dockerfile takes uv
 # from the astral image. Pinned by digest. The binary is statically linked and
 # comes from an Alpine image as well, so it runs here as it is.
-COPY --from=docker.io/rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466 /usr/local/bin/rclone /usr/local/bin/rclone
+COPY --from=docker.io/rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 /usr/local/bin/rclone /usr/local/bin/rclone
 
 # bash for pipefail, curl for the healthchecks.io pings, brotli for the dump.
 # The upgrade takes Alpine security updates that landed after the Postgres image
