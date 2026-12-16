@@ -32,7 +32,7 @@ dependencies = [
     "opentelemetry-instrumentation-flask==0.66b3",
     "opentelemetry-exporter-otlp-proto-grpc==1.45.3",
     "opentelemetry-instrumentation-sqlalchemy==0.66b3",
-    "sentry-sdk[flask]==3.0.2",
+    "sentry-sdk[flask]==3.1.0",
     "prometheus-client==0.26.0",
 ]
 
