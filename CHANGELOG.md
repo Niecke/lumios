@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.10.1](https://github.com/Niecke/lumios/compare/v0.10.0...v0.10.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **deps:** update dependency boto3 to v1.44.23 ([#814](https://github.com/Niecke/lumios/issues/814)) ([ca0909d](https://github.com/Niecke/lumios/commit/ca0909dab47c3a6fdd872f721211c53ffb5c310f))
+* **deps:** update dependency cryptography to v51.0.1 ([#811](https://github.com/Niecke/lumios/issues/811)) ([5026e4c](https://github.com/Niecke/lumios/commit/5026e4c692aef63f6b94bc43fc8fb9b494cdc18a))
+* **deps:** update dependency psycopg to v3.3.10 ([#831](https://github.com/Niecke/lumios/issues/831)) ([3508cac](https://github.com/Niecke/lumios/commit/3508cac9a44e57876873abe8af4d4148b0b3ad1a))
+* **deps:** update dependency sentry-sdk to v3.1.0 ([#836](https://github.com/Niecke/lumios/issues/836)) ([706f6d5](https://github.com/Niecke/lumios/commit/706f6d5d6c1ebfa08d000933ed3fd6829f7ad725))
+
 ## [0.10.0](https://github.com/Niecke/lumios/compare/v0.9.1...v0.10.0) (2026-12-06)
 
 
