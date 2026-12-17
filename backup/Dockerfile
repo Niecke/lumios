@@ -4,7 +4,7 @@
 # postgres.image) rather than a plain Alpine, because pg_dump refuses to dump a
 # server newer than itself — the major version here has to track the one the
 # StatefulSet runs.
-FROM docker.io/library/postgres:19.0-alpine@sha256:13bce259ad07db8cc889c7b393bcaef807dd1a3d0d858dfcbbd22d42ac12f357
+FROM docker.io/library/postgres:19.0-alpine@sha256:c11abae8b93955fd349fc6aa13cb13b950b8dd7a9317ed11d48f87446a2e641b
 
 # rclone from the official image, the same way the backend Dockerfile takes uv
 # from the astral image. Pinned by digest. The binary is statically linked and
