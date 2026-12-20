@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.10.1](https://github.com/Niecke/lumios/compare/v0.10.0...v0.10.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **deps:** update dependency boto3 to v1.44.23 ([#814](https://github.com/Niecke/lumios/issues/814)) ([ca0909d](https://github.com/Niecke/lumios/commit/ca0909dab47c3a6fdd872f721211c53ffb5c310f))
+* **deps:** update dependency boto3 to v1.45.2 ([#847](https://github.com/Niecke/lumios/issues/847)) ([e205e9e](https://github.com/Niecke/lumios/commit/e205e9e43958fb31af1ee2438cf603884c8b051f))
+* **deps:** update dependency cryptography to v51.0.1 ([#811](https://github.com/Niecke/lumios/issues/811)) ([5026e4c](https://github.com/Niecke/lumios/commit/5026e4c692aef63f6b94bc43fc8fb9b494cdc18a))
+* **deps:** update dependency prometheus-client to v0.27.0 ([#848](https://github.com/Niecke/lumios/issues/848)) ([f3fecff](https://github.com/Niecke/lumios/commit/f3fecff6408dce5901183aa4ca2b32bfb90d9f6f))
+* **deps:** update dependency psycopg to v3.3.10 ([#831](https://github.com/Niecke/lumios/issues/831)) ([3508cac](https://github.com/Niecke/lumios/commit/3508cac9a44e57876873abe8af4d4148b0b3ad1a))
+* **deps:** update dependency redis to v8.2.1 ([#846](https://github.com/Niecke/lumios/issues/846)) ([60c985b](https://github.com/Niecke/lumios/commit/60c985ba65b167fe2b321837515fddb944a0f172))
+* **deps:** update dependency sentry-sdk to v3.1.0 ([#836](https://github.com/Niecke/lumios/issues/836)) ([706f6d5](https://github.com/Niecke/lumios/commit/706f6d5d6c1ebfa08d000933ed3fd6829f7ad725))
+
 ## [0.10.0](https://github.com/Niecke/lumios/compare/v0.9.1...v0.10.0) (2026-12-06)
 
 
