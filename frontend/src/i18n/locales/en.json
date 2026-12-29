@@ -252,7 +252,32 @@
     "notFound": "Sorry, we haven't found your photos.",
     "empty": "No photos in this library yet.",
     "finishFailed": "Failed to mark as complete",
-    "likeFailed": "Could not save your selection. Please try again."
+    "likeFailed": "Could not save your selection. Please try again.",
+    "inApp": {
+      "title": "Download hint",
+      "ios": "Downloads often fail inside this app. Copy the link and open it in Safari.",
+      "android": "Downloads often fail inside this app. Copy the link and open it in Chrome.",
+      "copy": "Copy link",
+      "link": "Gallery link"
+    },
+    "savePhoto": {
+      "title": "Save photo",
+      "preparing": "Preparing…",
+      "shareIos": "Save to Photos",
+      "shareAndroid": "Save to Photos or share",
+      "iosNext": "Choose \"Save Image\" in the next step.",
+      "androidNext": "In the next step, choose where to save the photo.",
+      "unavailable": "Download the photo as a file.",
+      "asFile": "Download as file"
+    },
+    "zipHelp": {
+      "title": "Download all",
+      "ios": "You get a ZIP file. It is in the Files app under Downloads. Tap it to create a folder with the photos.",
+      "android": "You get a ZIP file. Open the Files app, then Downloads. Tap the ZIP file and choose Extract.",
+      "inAppIos": "Open the gallery in Safari first.",
+      "inAppAndroid": "Open the gallery in Chrome first.",
+      "start": "Download ZIP"
+    }
   },
   "errors": {
     "unknown": "Something went wrong",

@@ -26,6 +26,9 @@ import { videosApi } from "../api/videos";
 import { isVideoFile, uploadStatusIcon, type UploadItem } from "../uploads/uploadStore.ts";
 import { useUploadStore } from "../uploads/UploadContext.tsx";
 import { AppBar } from "../components/AppBar";
+import { PhotoDownloadDialog, ZipDownloadDialog } from "../components/DownloadDialog";
+import { InAppBrowserHint } from "../components/InAppBrowserHint";
+import { currentBrowserEnv } from "../public/browserEnv.ts";
 import { InfiniteScrollSentinel } from "../components/InfiniteScrollSentinel";
 
 export const Route = createFileRoute("/library/$libraryUuid")({
@@ -1238,6 +1241,13 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
   const [viewKey, setViewKey] = useState<string | null>(null);
   const lastViewIndex = useRef(0);
   const [showLikedOnly, setShowLikedOnly] = useState(false);
+  // On phones the download controls open a helper dialog; desktop keeps the plain links.
+  const [{ platform, inApp }] = useState(currentBrowserEnv);
+  const [savePhoto, setSavePhoto] = useState<(PublicImage & { download_url: string }) | null>(null);
+  const [showZipHelp, setShowZipHelp] = useState(false);
+  const closeSavePhoto = useCallback(() => setSavePhoto(null), []);
+  const closeZipHelp = useCallback(() => setShowZipHelp(false), []);
+  const zipUrl = `/api/v1/public/libraries/${libraryUuid}/download`;
   const [finishError, setFinishError] = useState<DisplayError | null>(null);
   const [likeError, setLikeError] = useState<DisplayError | null>(null);
   const [finishing, setFinishing] = useState(false);
@@ -1508,7 +1518,12 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
           {library?.download_enabled && allImages.length > 0 && (
             <a
               className="btn btn-outlined"
-              href={`/api/v1/public/libraries/${libraryUuid}/download`}
+              href={zipUrl}
+              onClick={(e) => {
+                if (platform === "other") return;
+                e.preventDefault();
+                setShowZipHelp(true);
+              }}
               title={t("public.downloadAllTitle")}
               aria-label={t("public.downloadAllTitle")}
             >
@@ -1518,6 +1533,7 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
           )}
         </div>
       </header>
+      {inApp && library?.download_enabled && <InAppBrowserHint platform={platform} />}
       {finishError && (
         <div className="alert alert--error" style={{ margin: "0.5rem 1.5rem" }}>
           {displayErrorMessage(finishError, t)}
@@ -1614,6 +1630,11 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
                     <a
                       className="photo-tile__download"
                       href={img.download_url}
+                      onClick={(e) => {
+                        if (platform === "other" || isVideo) return;
+                        e.preventDefault();
+                        setSavePhoto({ ...img, download_url: img.download_url! });
+                      }}
                       title={isVideo ? t("public.downloadVideo") : t("public.downloadPhoto")}
                     >
                       <span className="material-icons">download</span>
@@ -1652,6 +1673,13 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
           />
         )}
       </main>
+
+      {savePhoto && (
+        <PhotoDownloadDialog image={savePhoto} platform={platform} onClose={closeSavePhoto} />
+      )}
+      {showZipHelp && (
+        <ZipDownloadDialog href={zipUrl} platform={platform} inApp={inApp} onClose={closeZipHelp} />
+      )}
     </>
   );
 }
