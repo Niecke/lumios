@@ -23,7 +23,7 @@
 
     <main class="impressum-main">
         <h1>Datenschutzerklärung</h1>
-        <p class="impressum-subtitle">Stand: 6. November 2026</p>
+        <p class="impressum-subtitle">Stand: 29. Dezember 2026</p>
 
         <!-- Präambel -->
         <div class="dsg-section">
@@ -336,9 +336,9 @@
             <p>Wir verwenden Cookies und die lokale Speicherung des Browsers ausschließlich, soweit sie für den Betrieb der Plattform technisch notwendig sind (§ 165 Abs. 3 TKG 2021). Tracking- oder Werbe-Cookies werden nicht eingesetzt. Technisch notwendige Speicherungen erfordern keine Einwilligung und erfolgen auf Basis unserer berechtigten Interessen an einem funktionsfähigen Angebot.</p>
             <div class="dsg-info-block">
                 <ul>
-                    <li><strong>Verarbeitete Datenarten:</strong> Meta- und Verfahrensdaten (Session-IDs, Anmeldetoken, Spracheinstellung).</li>
-                    <li><strong>Betroffene Personen:</strong> Registrierte Nutzer.</li>
-                    <li><strong>Zwecke:</strong> Authentifizierung, Sitzungsverwaltung.</li>
+                    <li><strong>Verarbeitete Datenarten:</strong> Meta- und Verfahrensdaten (Session-IDs, Anmeldetoken, Spracheinstellung, Zugangs-Cookie für passwortgeschützte Galerien).</li>
+                    <li><strong>Betroffene Personen:</strong> Registrierte Nutzer; Besucher passwortgeschützter Galerien.</li>
+                    <li><strong>Zwecke:</strong> Authentifizierung, Sitzungsverwaltung, Zugangsschutz für Galerien.</li>
                     <li><strong>Rechtsgrundlagen:</strong> Art. 6 Abs. 1 lit. f DSGVO (berechtigte Interessen).</li>
                 </ul>
             </div>
@@ -358,6 +358,12 @@
                             <td>Lumios (Erstanbieter)</td>
                             <td>Sitzungsverwaltung für eingeloggte Administratoren</td>
                             <td>Sitzungsende (Browser schließen)</td>
+                        </tr>
+                        <tr>
+                            <td><code>gallery_access</code> (Cookie)</td>
+                            <td>Lumios (Erstanbieter)</td>
+                            <td>Zugang zu einer passwortgeschützten Galerie nach Eingabe des Passworts</td>
+                            <td>Sitzungsende (Browser schließen), höchstens 7 Tage</td>
                         </tr>
                         <tr>
                             <td><code>lumios_token</code> (sessionStorage)</td>

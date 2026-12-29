@@ -53,6 +53,7 @@ lumios/
 │   │   │   ├── audit.py      # Audit log creation helpers
 │   │   │   ├── auth.py       # Auth service logic
 │   │   │   ├── covers.py     # Library cover: enqueue, generate from previews, presigned cover_url
+│   │   │   ├── gallery_access.py # Password-protected galleries: the signed per-gallery access cookie
 │   │   │   ├── gdpr_export.py # GDPR export job: collect the account data, stream the ZIP to gdpr-exports/
 │   │   │   ├── images.py     # Pillow processing: watermarked preview + thumbnail
 │   │   │   ├── mail.py       # Brevo email sending
@@ -316,7 +317,9 @@ Quota limits come solely from the subscription tier (`SUBSCRIPTION_LIMITS` in `c
 
 **roles_users** — `user_id FK, role_id FK` (junction table, indexed on both columns)
 
-**libraries** — `id, uuid (unique, indexed), user_id FK, name, created_at, archived_at, deleted_at, finished_at, use_original_as_preview, download_enabled, is_private, last_viewed_at, watermark_gcs_key, watermark_scale, watermark_position, public_upload_enabled, cover_key, watermark_run_id, watermark_run_total, watermark_run_done, watermark_run_failed, watermark_run_started_at`
+**libraries** — `id, uuid (unique, indexed), user_id FK, name, created_at, archived_at, deleted_at, finished_at, use_original_as_preview, download_enabled, is_private, password_hash, last_viewed_at, watermark_gcs_key, watermark_scale, watermark_position, public_upload_enabled, cover_key, watermark_run_id, watermark_run_total, watermark_run_done, watermark_run_failed, watermark_run_started_at`
+
+`password_hash` is the Argon2id hash of the optional gallery password (NULL = none; see Share Link Mechanism). API responses only carry `has_password`.
 
 The `watermark_run_*` columns hold the progress of the last watermark run (see Photo processing); `Library.watermark_run_state()` returns `{total, done, failed, active}` (`done + failed` clamped to `total`) or `None` before the first run, served as `watermark_run` by the library endpoints.
 
@@ -564,6 +567,8 @@ URL: https://app.lumios.at/library/<uuid>
 - Returns image metadata list (preview URLs and thumb URLs only — never original)
 ```
 
+**Gallery password** (optional, 6–128 characters, trimmed; set/removed with `PATCH /api/v1/libraries/<id>` `{password}`): every public library route except `unlock` goes through `_open_public_library` and answers 401 `{code: "gallery_password_required"}` without a valid access cookie, before it reads or writes anything (no view, no notification, no page cache). `POST .../unlock` checks the password and sets the `gallery_access` cookie (`services/gallery_access.py`: signed, `HttpOnly`, `SameSite=Lax`, path = the gallery's API prefix, browser session, at most 7 days; bound to the password hash, so a change locks everyone out — never rehash it on verify). `FAILED_LOGIN_MAX_ATTEMPTS` wrong passwords per gallery and client IP block that pair for `FAILED_LOGIN_BLOCK_MINUTES` (`login_protection` scope `gallery:<uuid>`, not counted in the login lockout metric). A new route under `/public/libraries/<uuid>` needs the check and an entry in `tests/test_gallery_password.py`.
+
 ---
 
 ## API Endpoints
@@ -618,6 +623,7 @@ GET  /api/v1/libraries/<id>/videos/<video_uuid>              # Video metadata / 
 DELETE /api/v1/libraries/<id>/videos/<video_id>              # Delete video
 
 # Public (/api/v1/public, no auth)
+POST /api/v1/public/libraries/<uuid>/unlock         # Gallery password -> access cookie (403 wrong, 429 after too many)
 GET  /api/v1/public/libraries/<uuid>                # Get library + image metadata (share link)
 PATCH /api/v1/public/libraries/<uuid>/images/<image_uuid>/state  # Set customer state (liked/none)
 PATCH /api/v1/public/libraries/<uuid>/videos/<video_uuid>/state  # Set customer state (liked/none)
@@ -721,6 +727,7 @@ tests/
 ├── test_photos.py            # services/images.py photo pipeline: process_photo, idempotency, logo, watermark runs and fan-out
 ├── test_entrypoint.py
 ├── test_feedback.py
+├── test_gallery_password.py  # gallery password: 401 on every public library route, unlock, cookie, attempts
 ├── test_gdpr_export.py       # services/gdpr_export.py: archive content, skipped objects, audit log, enqueue, bounded memory
 ├── test_health.py
 ├── test_login_protection.py
