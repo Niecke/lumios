@@ -17,6 +17,8 @@ import { isMediaProcessing } from "../uploads/photoPreview";
 import { dedupeMedia } from "../uploads/appendMedia";
 import { publicApi, type PublicImage, type PublicLibraryPage } from "../api/public";
 import { setItemState } from "../public/customerState.ts";
+import { isGalleryLocked, retryPublicLibrary } from "../public/galleryLock.ts";
+import { GalleryPasswordForm } from "../components/GalleryPasswordForm";
 import {
   pendingUploadPollInterval,
   addPendingUploads,
@@ -470,7 +472,7 @@ function UploadQueue({ items }: { items: UploadItem[] }) {
 
 // ── Share dialog ──────────────────────────────────────────────────────────────
 
-function ShareDialog({ onClose }: { onClose: () => void }) {
+function ShareDialog({ hasPassword, onClose }: { hasPassword: boolean; onClose: () => void }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const shareUrl = window.location.href;
@@ -486,7 +488,7 @@ function ShareDialog({ onClose }: { onClose: () => void }) {
       <div className="dialog" onClick={(e) => e.stopPropagation()}>
         <h2>{t("library.shareTitle")}</h2>
         <p style={{ marginBottom: "0.75rem", color: "var(--clr-on-surface-var)" }}>
-          {t("library.shareText")}
+          {hasPassword ? t("library.shareTextPassword") : t("library.shareText")}
         </p>
         <input
           type="text"
@@ -817,6 +819,76 @@ function WatermarkSettings({
   );
 }
 
+// ── Gallery password settings ─────────────────────────────────────────────────
+
+function GalleryPasswordSettings({
+  library,
+  onUpdate,
+}: {
+  library: { id: number; has_password: boolean };
+  onUpdate: () => void;
+}) {
+  const { t } = useTranslation();
+  const [password, setPassword] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<DisplayError | null>(null);
+
+  async function save(value: string | null) {
+    setError(null);
+    setPending(true);
+    try {
+      await librariesApi.update(library.id, { password: value });
+      setPassword("");
+      onUpdate();
+    } catch (err) {
+      setError(err instanceof Error ? { error: err } : { key: "settings.passwordFailed" });
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+      <div style={{ fontWeight: 500, fontSize: "0.9rem" }}>
+        {library.has_password ? t("settings.passwordOn") : t("settings.passwordOff")}
+      </div>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          save(password);
+        }}
+        style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: "0.5rem" }}
+      >
+        <div className="text-field" style={{ flex: "1 1 12rem" }}>
+          <label htmlFor="settings-gallery-password">{t("settings.passwordNew")}</label>
+          {/* Visible text: the photographer passes this password on to customers */}
+          <input
+            id="settings-gallery-password"
+            type="text"
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </div>
+        <button type="submit" className="btn btn-contained" disabled={pending || !password.trim()}>
+          {t("common.save")}
+        </button>
+        {library.has_password && (
+          <button type="button" className="btn btn-outlined" disabled={pending} onClick={() => save(null)}>
+            {t("settings.passwordRemove")}
+          </button>
+        )}
+      </form>
+      {error && (
+        <div className="alert alert--error" role="alert">{displayErrorMessage(error, t)}</div>
+      )}
+      <div style={{ fontSize: "0.8rem", color: "var(--clr-on-surface-var)" }}>{t("settings.passwordHint")}</div>
+    </div>
+  );
+}
+
 // ── Library settings overlay ──────────────────────────────────────────────────
 
 function LibrarySettingsOverlay({
@@ -825,7 +897,7 @@ function LibrarySettingsOverlay({
   onClose,
   updateLibrary,
 }: {
-  library: { id: number; use_original_as_preview: boolean; download_enabled: boolean; is_private: boolean; public_upload_enabled: boolean; watermark_gcs_key: string | null; watermark_scale: number | null; watermark_position: string | null; watermark_run: WatermarkRun | null };
+  library: { id: number; use_original_as_preview: boolean; download_enabled: boolean; is_private: boolean; public_upload_enabled: boolean; has_password: boolean; watermark_gcs_key: string | null; watermark_scale: number | null; watermark_position: string | null; watermark_run: WatermarkRun | null };
   onUpdate: () => void;
   onClose: () => void;
   updateLibrary: { mutate: (patch: { use_original_as_preview?: boolean; download_enabled?: boolean; is_private?: boolean; public_upload_enabled?: boolean }) => void; isPending: boolean };
@@ -906,6 +978,9 @@ function LibrarySettingsOverlay({
             </div>
           ))}
         </div>
+
+        <div className="settings-section-label">{t("settings.passwordTitle")}</div>
+        <GalleryPasswordSettings library={library} onUpdate={onUpdate} />
 
         <div className="settings-section-label">{t("watermark.title")}</div>
         <WatermarkSettings library={library} onUpdate={onUpdate} />
@@ -1207,7 +1282,9 @@ function AuthenticatedLibraryView({ libraryUuid, user }: { libraryUuid: string; 
         )}
       </main>
 
-      {showShare && <ShareDialog onClose={() => setShowShare(false)} />}
+      {showShare && (
+        <ShareDialog hasPassword={library?.has_password ?? false} onClose={() => setShowShare(false)} />
+      )}
       {showSettings && library && (
         <LibrarySettingsOverlay
           library={library}
@@ -1253,6 +1330,7 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
 
   const {
     data,
+    error,
     isLoading,
     isError,
     fetchNextPage,
@@ -1267,8 +1345,25 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     },
     initialPageParam: 1,
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.page + 1 : undefined),
-    refetchInterval: (query) => pendingUploadPollInterval(pendingUploads, query.state.data?.pages),
+    refetchInterval: (query) =>
+      isGalleryLocked(query.state.error)
+        ? false
+        : pendingUploadPollInterval(pendingUploads, query.state.data?.pages),
+    retry: retryPublicLibrary,
+    // A refetch of a locked gallery without data would replace the password form
+    // by the skeleton, and lose what was typed, e.g. after switching to the chat
+    // to copy the password.
+    refetchOnWindowFocus: (query) => !isGalleryLocked(query.state.error),
+    refetchOnReconnect: (query) => !isGalleryLocked(query.state.error),
   });
+  const locked = isGalleryLocked(error);
+
+  function handleUnlocked() {
+    setViewKey(null);
+    setLikeError(null);
+    setFinishError(null);
+    queryClient.resetQueries({ queryKey: ["public-library", libraryUuid] });
+  }
 
   const allImages = data?.pages.flatMap((p) => p.images) ?? [];
   const library = data?.pages[0]?.library;
@@ -1330,6 +1425,8 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     const prevState = img.customer_state;
     const newState = prevState === "liked" ? "none" : "liked";
     function setState(state: string) {
+      // Writing to the cache clears the query error and would hide the password form
+      if (isGalleryLocked(queryClient.getQueryState(queryKey)?.error)) return;
       queryClient.setQueryData<InfiniteData<PublicLibraryPage, number>>(queryKey, (d) =>
         setItemState(d, img.media_type, img.uuid, state)
       );
@@ -1357,7 +1454,9 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
     } catch (err) {
       // Known API errors keep their own text. Anything else (a network TypeError,
       // Flask-Limiter's HTML 429 as "Request failed (429)") shows our own text.
-      setLikeError(isKnownApiError(err) ? { error: err } : { key: "public.likeFailed" });
+      // Locked (password changed meanwhile): the refetch below brings up the form
+      if (isGalleryLocked(err)) refetch = true;
+      else setLikeError(isKnownApiError(err) ? { error: err } : { key: "public.likeFailed" });
     } finally {
       if (await cancelFetch()) refetch = true;
       setState(finalState);
@@ -1373,7 +1472,11 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
       await publicApi.finishLibrary(libraryUuid);
       queryClient.invalidateQueries({ queryKey: ["public-library", libraryUuid] });
     } catch (err) {
-      setFinishError(err instanceof Error ? { error: err } : { key: "public.finishFailed" });
+      if (isGalleryLocked(err)) {
+        queryClient.invalidateQueries({ queryKey: ["public-library", libraryUuid] });
+      } else {
+        setFinishError(err instanceof Error ? { error: err } : { key: "public.finishFailed" });
+      }
     } finally {
       setFinishing(false);
     }
@@ -1421,6 +1524,9 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
         );
       } catch (err) {
         const message: DisplayError = err instanceof Error ? { error: err } : { key: "watermark.uploadFailed" };
+        if (isGalleryLocked(err)) {
+          queryClient.invalidateQueries({ queryKey: ["public-library", libraryUuid] });
+        }
         setPublicQueue((q) =>
           q.map((i) =>
             i.id === item.id ? { ...i, status: "error", error: message } : i
@@ -1454,6 +1560,24 @@ function PublicLibraryView({ libraryUuid }: { libraryUuid: string }) {
       xhr.addEventListener("abort", () => reject(new Error("Upload aborted")));
       xhr.send(file);
     });
+  }
+
+  // Nothing of the gallery while locked, also not from pages still in the cache.
+  // The component stays mounted, so the upload list is kept.
+  if (locked) {
+    return (
+      <>
+        <header className="app-bar app-bar--public">
+          <div className="app-bar__row app-bar__row--top">
+            <span className="app-bar__brand">Lumios</span>
+            <div className="app-bar__lang">
+              <LanguageSwitcher />
+            </div>
+          </div>
+        </header>
+        <GalleryPasswordForm libraryUuid={libraryUuid} onUnlocked={handleUnlocked} />
+      </>
+    );
   }
 
   return (

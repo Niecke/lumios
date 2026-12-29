@@ -422,3 +422,64 @@ test.describe("customer gallery header", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Password-protected gallery (#860)
+// ---------------------------------------------------------------------------
+
+test.describe("password-protected gallery", () => {
+  test.skip(!FRONTEND_URL, "FRONTEND_URL not set (frontend container not running)");
+
+  const NAME = "Passwort-Galerie";
+  const PASSWORD = "e2e-summer-2026";
+  let lockedId: number;
+  let lockedUuid: string;
+
+  test.beforeAll(async ({ request }) => {
+    const created = await request.post(`${API}/libraries`, {
+      headers: bearer(token),
+      data: { name: NAME },
+    });
+    expect(created.status()).toBe(201);
+    const lib = await created.json();
+    lockedId = lib.id;
+    lockedUuid = lib.uuid;
+    const patch = await request.patch(`${API}/libraries/${lockedId}`, {
+      headers: bearer(token),
+      data: { password: PASSWORD },
+    });
+    expect(patch.status()).toBe(200);
+    expect((await patch.json()).has_password).toBe(true);
+  });
+
+  test.afterAll(async ({ request }) => {
+    if (lockedId) {
+      await request.delete(`${API}/libraries/${lockedId}`, { headers: bearer(token) });
+    }
+  });
+
+  test("asks for the password once per browser session", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.goto(`${FRONTEND_URL}/library/${lockedUuid}`);
+    const password = page.locator("#gallery-password");
+    await expect(password).toBeVisible();
+    await expect(page.getByText(NAME)).toHaveCount(0);
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
+
+    // One wrong attempt only: the counter is shared per gallery and IP
+    await password.fill("not-the-password");
+    await password.press("Enter");
+    await expect(page.getByRole("alert")).toHaveText("Das Passwort ist falsch");
+
+    await password.fill(PASSWORD);
+    await password.press("Enter");
+    await expect(page.locator("header .app-bar__title")).toHaveText(NAME);
+
+    await page.reload();
+    await expect(page.locator("header .app-bar__title")).toHaveText(NAME);
+    await expect(password).toHaveCount(0);
+  });
+});

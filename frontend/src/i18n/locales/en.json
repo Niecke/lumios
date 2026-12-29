@@ -198,7 +198,8 @@
     "addMedia": "Add photos",
     "mediaCount": "{{total}} of {{max}} media items",
     "loadFailed": "Failed to load photos. Please refresh.",
-    "uploadNotQueued": "The gallery could not be loaded, so the files were not uploaded."
+    "uploadNotQueued": "The gallery could not be loaded, so the files were not uploaded.",
+    "shareTextPassword": "Visitors need this link and the library password to view the photos."
   },
   "settings": {
     "title": "Library Settings",
@@ -214,7 +215,14 @@
     "privateOff": "Anyone with the link can view this library",
     "uploadsLabel": "Allow visitor uploads",
     "uploadsOn": "Visitors can upload photos to this library",
-    "uploadsOff": "Only you can upload photos"
+    "uploadsOff": "Only you can upload photos",
+    "passwordTitle": "Library password",
+    "passwordOn": "A password is set",
+    "passwordOff": "No password set",
+    "passwordNew": "New password (6–128 characters)",
+    "passwordRemove": "Remove",
+    "passwordHint": "The password cannot be shown again. If you change it, current visitors have to enter the new one.",
+    "passwordFailed": "The password could not be saved"
   },
   "watermark": {
     "title": "Watermark / Logo",
@@ -252,7 +260,11 @@
     "notFound": "Sorry, we haven't found your photos.",
     "empty": "No photos in this library yet.",
     "finishFailed": "Failed to mark as complete",
-    "likeFailed": "Could not save your selection. Please try again."
+    "likeFailed": "Could not save your selection. Please try again.",
+    "lockedTitle": "Password required",
+    "lockedText": "This library is protected by a password.",
+    "unlock": "Open library",
+    "unlockFailed": "The library could not be opened. Please try again."
   },
   "errors": {
     "unknown": "Something went wrong",
@@ -304,7 +316,13 @@
     "sessionExpired": "Your session has expired. Please sign in again.",
     "watermarkRunActive": "The watermarks are already being updated",
     "watermarkRunNotStarted": "Could not start updating the watermarks. Please try again.",
-    "fileBeingChecked": "This file is still being checked. Please try again later."
+    "fileBeingChecked": "This file is still being checked. Please try again later.",
+    "galleryPasswordRequired": "Gallery password required",
+    "wrongGalleryPassword": "Wrong password",
+    "tooManyAttempts": "Too many attempts. Please try again later.",
+    "passwordRequired": "Password is required",
+    "galleryPasswordInvalid": "Invalid password",
+    "galleryPasswordLength": "The library password must be 6 to 128 characters long"
   },
   "uploads": {
     "widgetLabel": "Uploads",

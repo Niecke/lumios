@@ -58,10 +58,16 @@ const EXACT: Record<string, string> = {
   "A watermark run is already in progress": "errors.watermarkRunActive",
   "File is still being checked": "errors.fileBeingChecked",
   "Could not start the watermark run. Please try again.": "errors.watermarkRunNotStarted",
+  "Wrong gallery password": "errors.wrongGalleryPassword",
+  "Too many attempts. Please try again later.": "errors.tooManyAttempts",
+  "Password is required": "errors.passwordRequired",
+  "password must be a string or null": "errors.galleryPasswordInvalid",
+  "Gallery password must be between 6 and 128 characters": "errors.galleryPasswordLength",
 };
 
 const CODES: Record<string, string> = {
   token_expired: "errors.tokenExpired",
+  gallery_password_required: "errors.galleryPasswordRequired",
 };
 
 // Own keys only: a message like "constructor" must not hit Object.prototype.

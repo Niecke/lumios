@@ -198,7 +198,8 @@
     "addMedia": "Fotos hinzufügen",
     "mediaCount": "{{total}} von {{max}} Medien",
     "loadFailed": "Die Fotos konnten nicht geladen werden. Bitte laden Sie die Seite neu.",
-    "uploadNotQueued": "Die Galerie konnte nicht geladen werden, die Dateien wurden daher nicht hochgeladen."
+    "uploadNotQueued": "Die Galerie konnte nicht geladen werden, die Dateien wurden daher nicht hochgeladen.",
+    "shareTextPassword": "Besucher benötigen diesen Link und das Galerie-Passwort, um die Fotos anzusehen."
   },
   "settings": {
     "title": "Galerie-Einstellungen",
@@ -214,7 +215,14 @@
     "privateOff": "Jeder mit dem Link kann diese Galerie ansehen",
     "uploadsLabel": "Uploads durch Besucher erlauben",
     "uploadsOn": "Besucher können Fotos in diese Galerie hochladen",
-    "uploadsOff": "Nur Sie können Fotos hochladen"
+    "uploadsOff": "Nur Sie können Fotos hochladen",
+    "passwordTitle": "Galerie-Passwort",
+    "passwordOn": "Ein Passwort ist gesetzt",
+    "passwordOff": "Kein Passwort gesetzt",
+    "passwordNew": "Neues Passwort (6–128 Zeichen)",
+    "passwordRemove": "Entfernen",
+    "passwordHint": "Das Passwort kann später nicht mehr angezeigt werden. Wenn Sie es ändern, müssen aktuelle Besucher das neue Passwort eingeben.",
+    "passwordFailed": "Das Passwort konnte nicht gespeichert werden"
   },
   "watermark": {
     "title": "Wasserzeichen / Logo",
@@ -252,7 +260,11 @@
     "notFound": "Leider haben wir Ihre Fotos nicht gefunden.",
     "empty": "In dieser Galerie sind noch keine Fotos.",
     "finishFailed": "Die Auswahl konnte nicht abgeschlossen werden",
-    "likeFailed": "Die Auswahl konnte nicht gespeichert werden. Bitte versuchen Sie es erneut."
+    "likeFailed": "Die Auswahl konnte nicht gespeichert werden. Bitte versuchen Sie es erneut.",
+    "lockedTitle": "Passwort erforderlich",
+    "lockedText": "Diese Galerie ist durch ein Passwort geschützt.",
+    "unlock": "Galerie öffnen",
+    "unlockFailed": "Die Galerie konnte nicht geöffnet werden. Bitte versuchen Sie es erneut."
   },
   "errors": {
     "unknown": "Etwas ist schiefgelaufen",
@@ -304,7 +316,13 @@
     "sessionExpired": "Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.",
     "watermarkRunActive": "Die Wasserzeichen werden bereits aktualisiert",
     "watermarkRunNotStarted": "Die Aktualisierung der Wasserzeichen konnte nicht gestartet werden. Bitte versuchen Sie es erneut.",
-    "fileBeingChecked": "Diese Datei wird noch geprüft. Bitte versuchen Sie es später erneut."
+    "fileBeingChecked": "Diese Datei wird noch geprüft. Bitte versuchen Sie es später erneut.",
+    "galleryPasswordRequired": "Für diese Galerie ist ein Passwort erforderlich",
+    "wrongGalleryPassword": "Das Passwort ist falsch",
+    "tooManyAttempts": "Zu viele Versuche. Bitte versuchen Sie es später erneut.",
+    "passwordRequired": "Bitte geben Sie das Passwort ein",
+    "galleryPasswordInvalid": "Ungültiges Passwort",
+    "galleryPasswordLength": "Das Galerie-Passwort muss 6 bis 128 Zeichen lang sein"
   },
   "uploads": {
     "widgetLabel": "Uploads",
