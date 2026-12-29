@@ -374,6 +374,86 @@ class TestRenameLibrary:
 # ---------------------------------------------------------------------------
 
 
+class TestGalleryPassword:
+    def _patch(self, client, user, library_id, value):
+        return client.patch(
+            f"{BASE}/{library_id}",
+            json={"password": value},
+            headers=auth_header(make_token(user)),
+        )
+
+    def _stored_hash(self, library):
+        db.session.expire_all()
+        return db.session.get(Library, library.id).password_hash
+
+    def test_set_change_and_remove(self, client, photographer, library):
+        res = self._patch(client, photographer, library.id, "  summer2026  ")
+        assert res.status_code == 200
+        assert res.get_json()["has_password"] is True
+        first = self._stored_hash(library)
+        assert first.startswith("$argon2id$")
+        assert db.session.get(Library, library.id).verify_password("summer2026")
+
+        self._patch(client, photographer, library.id, "winter2026")
+        assert self._stored_hash(library) != first
+
+        res = self._patch(client, photographer, library.id, None)
+        assert res.status_code == 200
+        assert res.get_json()["has_password"] is False
+        assert self._stored_hash(library) is None
+
+    def test_other_patch_keeps_the_password(self, client, photographer, library):
+        self._patch(client, photographer, library.id, "summer2026")
+        stored = self._stored_hash(library)
+        client.patch(
+            f"{BASE}/{library.id}",
+            json={"name": "Renamed"},
+            headers=auth_header(make_token(photographer)),
+        )
+        assert self._stored_hash(library) == stored
+
+    @pytest.mark.parametrize("value", ["a" * 6, "a" * 128])
+    def test_length_limits_are_accepted(self, client, photographer, library, value):
+        assert self._patch(client, photographer, library.id, value).status_code == 200
+
+    @pytest.mark.parametrize("value", ["", "a" * 5, "  abcde  ", "a" * 129])
+    def test_wrong_length_returns_400(self, client, photographer, library, value):
+        res = self._patch(client, photographer, library.id, value)
+        assert res.status_code == 400
+        assert res.get_json() == {
+            "error": "Gallery password must be between 6 and 128 characters"
+        }
+        assert self._stored_hash(library) is None
+
+    @pytest.mark.parametrize("value", [123456, True, ["secret1"], {"a": 1}])
+    def test_wrong_type_returns_400(self, client, photographer, library, value):
+        res = self._patch(client, photographer, library.id, value)
+        assert res.status_code == 400
+        assert res.get_json() == {"error": "password must be a string or null"}
+
+    def test_other_photographers_library_returns_404(
+        self, client, other_photographer, library
+    ):
+        res = self._patch(client, other_photographer, library.id, "summer2026")
+        assert res.status_code == 404
+        assert self._stored_hash(library) is None
+
+    def test_responses_hold_neither_password_nor_hash(
+        self, client, photographer, library
+    ):
+        headers = auth_header(make_token(photographer))
+        patched = self._patch(client, photographer, library.id, "summer2026")
+        listed = client.get(BASE, headers=headers)
+        detail = client.get(f"{BASE}/uuid/{library.uuid}", headers=headers)
+        assert listed.get_json()["libraries"][0]["has_password"] is True
+        assert detail.get_json()["has_password"] is True
+        for res in (patched, listed, detail):
+            body = res.get_data(as_text=True)
+            assert "summer2026" not in body
+            assert "argon2" not in body
+            assert "password_hash" not in body
+
+
 class TestDeleteLibrary:
     def test_soft_deletes_library_and_returns_204(self, client, photographer, library):
         token = make_token(photographer)

@@ -21,9 +21,16 @@ from models import (
     Waitlist,
     AuditLogType,
     ScanStatus,
+    GALLERY_PASSWORD_MAX_LENGTH,
 )
 from services.audit import write_audit_log
-from services.login_protection import get_client_ip
+from services.login_protection import (
+    clear_login_failures,
+    get_client_ip,
+    is_login_blocked,
+    record_login_failure,
+)
+from services.gallery_access import grant_gallery_access, has_gallery_access
 from services.auth import occupies_registration_slot
 from sqlalchemy import select, func, literal, union_all
 from services import storage
@@ -74,6 +81,25 @@ def _get_public_library(library_uuid: str) -> Library | None:
             User.deleted_at.is_(None),
         )
     ).scalar_one_or_none()
+
+
+def _open_public_library(library_uuid: str) -> tuple[Library | None, tuple | None]:
+    """The library behind a share link if this request may use it.
+
+    Returns ``(library, None)``, or ``(None, error response)``: the 404 of
+    ``_get_public_library``, or 401 for a protected gallery without a valid
+    access cookie. Every route under ``/libraries/<uuid>`` but ``unlock`` goes
+    through here, before it reads or writes anything."""
+    library = _get_public_library(library_uuid)
+    if library is None:
+        return None, (jsonify({"error": "Library not found"}), 404)
+    if not has_gallery_access(library):
+        body = {
+            "error": "Gallery password required",
+            "code": "gallery_password_required",
+        }
+        return None, (jsonify(body), 401, {"Cache-Control": "no-store"})
+    return library, None
 
 
 def _record_library_view(library: Library) -> None:
@@ -279,9 +305,9 @@ def _public_media_page(library: Library, page: int, page_size: int) -> tuple[lis
 @public_api.route("/libraries/<library_uuid>", methods=["GET"])
 @limiter.limit("30 per minute")
 def get_public_library(library_uuid: str):
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
 
     page = max(1, request.args.get("page", 1, type=int))
     page_size = min(
@@ -301,7 +327,8 @@ def get_public_library(library_uuid: str):
         db.session.commit()
         if count_view:
             record_share_link_view()
-        return jsonify(cached)
+        # no-store: a browser copy must not outlive a password set afterwards
+        return jsonify(cached), 200, {"Cache-Control": "no-store"}
 
     media_dicts, total = _public_media_page(library, page, page_size)
 
@@ -330,7 +357,45 @@ def get_public_library(library_uuid: str):
     }
     if cache_key:
         cache_set(cache_key, result, ttl=300)
-    return jsonify(result)
+    return jsonify(result), 200, {"Cache-Control": "no-store"}
+
+
+@public_api.route("/libraries/<library_uuid>/unlock", methods=["POST"])
+@limiter.limit("10 per minute")
+def unlock_library(library_uuid: str):
+    """Exchange the gallery password for the access cookie of this gallery."""
+    library = _get_public_library(library_uuid)
+    if library is None:
+        return jsonify({"error": "Library not found"}), 404
+    if not library.has_password:
+        return jsonify({"ok": True})
+
+    # Counted per gallery and client IP, apart from the photographer logins
+    scope = f"gallery:{library.uuid}"
+    blocked, retry_after = is_login_blocked(scope=scope)
+    if blocked:
+        return (
+            jsonify({"error": "Too many attempts. Please try again later."}),
+            429,
+            {"Retry-After": str(retry_after)},
+        )
+
+    body = request.get_json(silent=True)
+    password = body.get("password") if isinstance(body, dict) else None
+    password = password.strip() if isinstance(password, str) else ""
+    if not password:
+        return jsonify({"error": "Password is required"}), 400
+
+    if len(password) > GALLERY_PASSWORD_MAX_LENGTH or not library.verify_password(
+        password
+    ):
+        record_login_failure(scope=scope)
+        return jsonify({"error": "Wrong gallery password"}), 403
+
+    clear_login_failures(scope=scope)
+    response = jsonify({"ok": True})
+    grant_gallery_access(response, library)
+    return response
 
 
 @public_api.route(
@@ -346,9 +411,9 @@ def update_customer_state(library_uuid: str, image_uuid: str):
         allowed = [s.value for s in CustomerState]
         return jsonify({"error": f"Invalid state. Allowed: {allowed}"}), 400
 
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
 
     image = db.session.execute(
         select(Image).where(
@@ -380,9 +445,9 @@ def update_video_customer_state(library_uuid: str, video_uuid: str):
         allowed = [s.value for s in CustomerState]
         return jsonify({"error": f"Invalid state. Allowed: {allowed}"}), 400
 
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
 
     video = db.session.execute(
         select(Video).where(
@@ -404,9 +469,9 @@ def update_video_customer_state(library_uuid: str, video_uuid: str):
 @public_api.route("/libraries/<library_uuid>/finish", methods=["POST"])
 @limiter.limit("5 per minute")
 def finish_library(library_uuid: str):
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
 
     if library.finished_at is not None:
         return jsonify({"error": "Library is already marked as finished"}), 409
@@ -482,9 +547,9 @@ def finish_library(library_uuid: str):
 )
 @limiter.limit("30 per minute")
 def download_image(library_uuid: str, image_uuid: str):
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
 
     if not library.download_enabled:
         return jsonify({"error": "Downloads are not enabled for this library"}), 403
@@ -522,9 +587,9 @@ def download_image(library_uuid: str, image_uuid: str):
 )
 @limiter.limit("30 per minute")
 def download_video(library_uuid: str, video_uuid: str):
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
 
     if not library.download_enabled:
         return jsonify({"error": "Downloads are not enabled for this library"}), 403
@@ -561,9 +626,9 @@ def download_video(library_uuid: str, video_uuid: str):
 @limiter.limit("3 per minute")
 def download_library_zip(library_uuid: str):
     """Stream a ZIP of all images and videos in the library."""
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
     if not library.download_enabled:
         return jsonify({"error": "Downloads are not enabled for this library"}), 403
 
@@ -641,9 +706,9 @@ def download_library_zip(library_uuid: str):
 @public_api.route("/libraries/<library_uuid>/images", methods=["POST"])
 @limiter.limit("10 per minute")
 def public_upload_image(library_uuid: str):
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
     if not library.public_upload_enabled:
         return (
             jsonify({"error": "Public uploads are not enabled for this library"}),
@@ -709,9 +774,9 @@ def public_init_video_upload(library_uuid: str):
     if not VIDEO_UPLOADS_ENABLED:
         return jsonify({"error": "Video uploads are not enabled"}), 501
 
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
     if not library.public_upload_enabled:
         return (
             jsonify({"error": "Public uploads are not enabled for this library"}),
@@ -760,9 +825,9 @@ def public_finalize_video_upload(library_uuid: str, video_uuid: str):
     if not VIDEO_UPLOADS_ENABLED:
         return jsonify({"error": "Video uploads are not enabled"}), 501
 
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
     if not library.public_upload_enabled:
         return (
             jsonify({"error": "Public uploads are not enabled for this library"}),
@@ -812,9 +877,9 @@ def public_get_video_status(library_uuid: str, video_uuid: str):
     if not VIDEO_UPLOADS_ENABLED:
         return jsonify({"error": "Video uploads are not enabled"}), 501
 
-    library = _get_public_library(library_uuid)
-    if library is None:
-        return jsonify({"error": "Library not found"}), 404
+    library, error = _open_public_library(library_uuid)
+    if error:
+        return error
 
     video = db.session.execute(
         select(Video).where(

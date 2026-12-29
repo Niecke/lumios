@@ -2,6 +2,9 @@
 Failed password login protection.
 
 Failed attempts are counted per client IP in Redis (``failed_logins:ip:<ip>``).
+Other password checks count separately under their own ``scope``
+(``failed_logins:<scope>:<ip>``, e.g. ``gallery:<uuid>``), so a lockout there
+never affects logins.
 Once ``FAILED_LOGIN_MAX_ATTEMPTS`` is reached the IP is blocked until the key
 expires after ``FAILED_LOGIN_BLOCK_MINUTES``. Without Redis (or when Redis
 errors) an in-process tracker is used instead.
@@ -21,9 +24,10 @@ from config import (
 from services.metrics import record_login_lockout
 from services.redis_client import get_redis
 
-_KEY_PREFIX = "failed_logins:ip:"
+_KEY_PREFIX = "failed_logins:"
+_LOGIN_SCOPE = "ip"
 
-# ip -> (failure count, expiry as time.monotonic())
+# full key -> (failure count, expiry as time.monotonic())
 _in_memory_failures: dict[str, tuple[int, float]] = {}
 _lock = threading.Lock()
 
@@ -56,57 +60,62 @@ def get_client_ip() -> str:
     return request.remote_addr or ""
 
 
-def _key(ip: str) -> str:
-    return f"{_KEY_PREFIX}{ip}"
+def _key(ip: str, scope: str) -> str:
+    return f"{_KEY_PREFIX}{scope}:{ip}"
 
 
-def _memory_state(ip: str) -> tuple[int, int]:
+def _memory_state(key: str) -> tuple[int, int]:
     """Return (count, remaining seconds); drops expired entries."""
-    entry = _in_memory_failures.get(ip)
+    entry = _in_memory_failures.get(key)
     if entry is None:
         return 0, 0
     count, expires = entry
     remaining = int(expires - time.monotonic() + 0.999)
     if remaining <= 0:
-        del _in_memory_failures[ip]
+        del _in_memory_failures[key]
         return 0, 0
     return count, remaining
 
 
-def is_login_blocked(ip: str | None = None) -> tuple[bool, int]:
+def is_login_blocked(
+    ip: str | None = None, *, scope: str = _LOGIN_SCOPE
+) -> tuple[bool, int]:
     """Return ``(blocked, remaining_seconds)`` for the given (or current) client IP."""
-    ip = get_client_ip() if ip is None else ip
+    key = _key(get_client_ip() if ip is None else ip, scope)
     r = get_redis()
     if r is not None:
         try:
-            count = int(r.get(_key(ip)) or 0)
+            count = int(r.get(key) or 0)
             if count >= FAILED_LOGIN_MAX_ATTEMPTS:
-                ttl = r.ttl(_key(ip))
+                ttl = r.ttl(key)
                 if ttl and ttl > 0:
                     return True, ttl
             return False, 0
         except Exception:
             pass
     with _lock:
-        count, remaining = _memory_state(ip)
+        count, remaining = _memory_state(key)
     if count >= FAILED_LOGIN_MAX_ATTEMPTS:
         return True, remaining
     return False, 0
 
 
-def record_login_failure(ip: str | None = None) -> int:
-    """Count one failed attempt and return the new failure count."""
-    ip = get_client_ip() if ip is None else ip
+def record_login_failure(ip: str | None = None, *, scope: str = _LOGIN_SCOPE) -> int:
+    """Count one failed attempt and return the new failure count.
+
+    Only lockouts of the login scope are counted in the lockout metric."""
+    key = _key(get_client_ip() if ip is None else ip, scope)
     window = FAILED_LOGIN_BLOCK_MINUTES * 60
     r = get_redis()
     if r is not None:
         try:
-            count = int(r.incr(_key(ip)))
+            count = int(r.incr(key))
             # nx: never leave a counter without TTL, but keep the window start
-            r.expire(_key(ip), window, nx=True)
+            r.expire(key, window, nx=True)
             if count == FAILED_LOGIN_MAX_ATTEMPTS:
-                r.expire(_key(ip), window)
-                record_login_lockout()
+                r.expire(key, window)
+                if scope == _LOGIN_SCOPE:
+                    record_login_lockout()
             return count
         except Exception:
             pass
@@ -114,31 +123,33 @@ def record_login_failure(ip: str | None = None) -> int:
         now = time.monotonic()
         for stale in [k for k, (_, exp) in _in_memory_failures.items() if exp <= now]:
             del _in_memory_failures[stale]
-        count, _ = _memory_state(ip)
+        count, _ = _memory_state(key)
         count += 1
-        previous = _in_memory_failures.get(ip)
+        previous = _in_memory_failures.get(key)
         if previous is None or count == FAILED_LOGIN_MAX_ATTEMPTS:
             expires = time.monotonic() + window
         else:
             expires = previous[1]
-        _in_memory_failures[ip] = (count, expires)
-    if count == FAILED_LOGIN_MAX_ATTEMPTS:
+        _in_memory_failures[key] = (count, expires)
+    if count == FAILED_LOGIN_MAX_ATTEMPTS and scope == _LOGIN_SCOPE:
         record_login_lockout()
     return count
 
 
-def clear_login_failures(ip: str | None = None) -> None:
+def clear_login_failures(
+    ip: str | None = None, *, scope: str = _LOGIN_SCOPE
+) -> None:
     """Reset the failure counter after a successful login.
 
     Trade-off: an attacker owning a valid account can interleave a login to reset
     the counter; the per-second rate limiter still bounds the guess rate.
     """
-    ip = get_client_ip() if ip is None else ip
+    key = _key(get_client_ip() if ip is None else ip, scope)
     with _lock:
-        _in_memory_failures.pop(ip, None)
+        _in_memory_failures.pop(key, None)
     r = get_redis()
     if r is not None:
         try:
-            r.delete(_key(ip))
+            r.delete(key)
         except Exception:
             pass
