@@ -9,7 +9,7 @@
  * Test data is set up in beforeAll via the authenticated photographer API and
  * torn down in afterAll. No external mocks — real backend + real DB + real Versity Gateway.
  */
-import { test, expect, type APIRequestContext, type Page } from "@playwright/test";
+import { test, expect, type APIRequestContext, type Browser, type Page } from "@playwright/test";
 import {
   API,
   PHOTOGRAPHER_EMAIL,
@@ -420,5 +420,161 @@ test.describe("customer gallery header", () => {
     } finally {
       await request.delete(`${API}/libraries/${lib.id}`, { headers: bearer(token) });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Download help on phones and in in-app browsers (#859)
+//
+// Each test opens its own context with a phone user agent. Needs the frontend
+// container, like the header tests above.
+// ---------------------------------------------------------------------------
+
+test.describe("customer gallery downloads", () => {
+  test.skip(!FRONTEND_URL, "FRONTEND_URL not set (frontend container not running)");
+
+  const IPHONE =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+  const UA = {
+    instagram: `${IPHONE} Mobile/15E148 Instagram 350.0.0 (iPhone15,2) Safari/604.1`,
+    safari: `${IPHONE} Version/18.5 Mobile/15E148 Safari/604.1`,
+    android:
+      "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
+    desktop:
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+  };
+
+  let id: number;
+  let uuid: string;
+
+  test.beforeAll(async ({ request }) => {
+    const lib = await request.post(`${API}/libraries`, {
+      headers: bearer(token),
+      data: { name: "Download help" },
+    });
+    expect(lib.status()).toBe(201);
+    ({ id, uuid } = await lib.json());
+    const patch = await request.patch(`${API}/libraries/${id}`, {
+      headers: bearer(token),
+      data: { download_enabled: true },
+    });
+    expect(patch.status()).toBe(200);
+    const upload = await request.post(`${API}/libraries/${id}/images`, {
+      headers: bearer(token),
+      multipart: { file: { name: "test.jpg", mimeType: "image/jpeg", buffer: TINY_JPEG } },
+    });
+    expect(upload.status()).toBe(201);
+    await waitForPhotoReady(request, token, id, (await upload.json()).id);
+  });
+
+  test.afterAll(async ({ request }) => {
+    if (id) await request.delete(`${API}/libraries/${id}`, { headers: bearer(token) });
+  });
+
+  async function open(
+    browser: Browser,
+    userAgent: string,
+    { width = 390, suffix = "", phone = true } = {},
+  ) {
+    const context = await browser.newContext({
+      userAgent,
+      viewport: { width, height: 800 },
+      hasTouch: phone,
+    });
+    // Records what is handed to the share sheet; headless Chromium has none.
+    await context.addInitScript(() => {
+      const shared: string[][] = [];
+      Object.assign(window, { shared });
+      Object.defineProperty(navigator, "canShare", { value: () => true, configurable: true });
+      Object.defineProperty(navigator, "share", {
+        value: async (data: { files: File[] }) => {
+          shared.push(data.files.map((f) => `${f.name} ${f.type}`));
+        },
+        configurable: true,
+      });
+    });
+    const page = await context.newPage();
+    await page.goto(`${FRONTEND_URL}/library/${uuid}${suffix}`);
+    await expect(page.locator(".photo-tile__download")).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    return { context, page };
+  }
+
+  const scrollsSideways = (page: Page) =>
+    page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+
+  test("in-app browser: hint with a copy button for the unchanged link", async ({ browser }) => {
+    const { context, page } = await open(browser, UA.instagram, { suffix: "?x=1#y" });
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const hint = page.locator(".inapp-hint");
+    await expect(hint).toContainText("Safari");
+    await hint.getByRole("button", { name: /Link kopieren/ }).click();
+    await expect(hint.getByRole("button", { name: /Kopiert/ })).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(page.url());
+    expect(page.url()).toContain("?x=1#y");
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      expect(await scrollsSideways(page)).toBe(false);
+    }
+    await hint.getByTitle("Schließen").click();
+    await expect(hint).toHaveCount(0);
+    await context.close();
+  });
+
+  test("iPhone Safari: no hint, the photo is handed to the share sheet", async ({ browser }) => {
+    const { context, page } = await open(browser, UA.safari);
+    await expect(page.locator(".inapp-hint")).toHaveCount(0);
+    await page.locator(".photo-tile__download").click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("link", { name: /Als Datei herunterladen/ })).toBeVisible();
+    await dialog.getByRole("button", { name: /In „Fotos“ sichern/ }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(await page.evaluate(() => (window as unknown as { shared: string[][] }).shared)).toEqual([
+      ["test.jpg image/jpeg"],
+    ]);
+    await context.close();
+  });
+
+  test("photo cannot be fetched: only the plain link", async ({ browser }) => {
+    const { context, page } = await open(browser, UA.safari);
+    await page.route(/X-Amz-Signature/, (route) =>
+      route.request().resourceType() === "fetch" ? route.abort() : route.continue(),
+    );
+    await page.locator(".photo-tile__download").click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("Laden Sie das Foto als Datei herunter.");
+    await expect(dialog.getByRole("link", { name: /Als Datei herunterladen/ })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: /Fotos/ })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await context.close();
+  });
+
+  for (const width of [360, 412]) {
+    test(`Android at ${width}px: the ZIP button explains first`, async ({ browser }) => {
+      const { context, page } = await open(browser, UA.android, { width });
+      await page.locator("header a.btn[href$='/download']").click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toContainText("Extrahieren");
+      await expect(dialog.getByRole("link", { name: /ZIP herunterladen/ })).toHaveAttribute(
+        "href",
+        /\/download$/,
+      );
+      expect(await scrollsSideways(page)).toBe(false);
+      await context.close();
+    });
+  }
+
+  test("desktop: plain download links, no dialog", async ({ browser }) => {
+    const { context, page } = await open(browser, UA.desktop, { width: 1280, phone: false });
+    await expect(page.locator(".inapp-hint")).toHaveCount(0);
+    for (const link of [".photo-tile__download", "header a.btn[href$='/download']"]) {
+      await page.locator(".photo-tile").hover();
+      const download = page.waitForEvent("download");
+      await page.locator(link).click();
+      await (await download).cancel();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+    }
+    await context.close();
   });
 });
