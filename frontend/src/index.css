@@ -1168,6 +1168,15 @@ body {
   font-size: 0.85rem;
 }
 
+.gallery-lock__title {
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.gallery-lock__submit {
+  justify-content: center;
+}
+
 .login-pending {
   text-align: center;
   color: var(--clr-on-surface-var);

@@ -161,6 +161,40 @@ def test_ipv6_forwarded_entry_is_accepted(app):
         assert login_protection.get_client_ip() == "2001:db8::1"
 
 
+@pytest.mark.parametrize("backend", ["fake_redis", "no_redis"])
+def test_scopes_are_counted_independently(request, backend):
+    request.getfixturevalue(backend)
+    for _ in range(FAILED_LOGIN_MAX_ATTEMPTS):
+        record_login_failure(IP, scope="gallery:a")
+    assert is_login_blocked(IP, scope="gallery:a")[0] is True
+    assert is_login_blocked(IP, scope="gallery:b") == (False, 0)
+    assert is_login_blocked(IP) == (False, 0)
+
+    record_login_failure(IP)
+    clear_login_failures(IP)
+    assert is_login_blocked(IP, scope="gallery:a")[0] is True
+    clear_login_failures(IP, scope="gallery:a")
+    assert is_login_blocked(IP, scope="gallery:a") == (False, 0)
+
+
+def test_default_scope_keeps_its_redis_key(fake_redis):
+    record_login_failure(IP)
+    record_login_failure(IP, scope="gallery:a")
+    assert set(fake_redis.values) == {KEY, f"failed_logins:gallery:a:{IP}"}
+
+
+@pytest.mark.parametrize("backend", ["fake_redis", "no_redis"])
+def test_only_login_lockouts_reach_the_metric(request, backend):
+    request.getfixturevalue(backend)
+    with patch.object(login_protection, "record_login_lockout") as metric:
+        for _ in range(FAILED_LOGIN_MAX_ATTEMPTS):
+            record_login_failure(IP, scope="gallery:a")
+        metric.assert_not_called()
+        for _ in range(FAILED_LOGIN_MAX_ATTEMPTS):
+            record_login_failure(IP)
+        metric.assert_called_once_with()
+
+
 def test_in_memory_prunes_expired_entries_of_other_ips(no_redis):
     login_protection._in_memory_failures["198.51.100.1"] = (1, 0.0)
     record_login_failure(IP)

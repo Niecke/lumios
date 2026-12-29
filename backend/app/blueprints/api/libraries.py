@@ -1,6 +1,15 @@
 from flask import Blueprint, request, jsonify, g, current_app, Response
 from security import require_api_auth, require_api_role
-from models import db, User, Library, Image, ImageProcessingStatus, AuditLogType
+from models import (
+    db,
+    User,
+    Library,
+    Image,
+    ImageProcessingStatus,
+    AuditLogType,
+    GALLERY_PASSWORD_MIN_LENGTH,
+    GALLERY_PASSWORD_MAX_LENGTH,
+)
 from services.audit import write_audit_log
 from sqlalchemy import select, func
 from datetime import datetime, timezone
@@ -205,6 +214,24 @@ def update_library(library_id: int):
         if not isinstance(value, bool):
             return jsonify({"error": "public_upload_enabled must be a boolean"}), 400
         library.public_upload_enabled = value
+
+    if "password" in data:
+        password = data["password"]
+        if password is not None:
+            if not isinstance(password, str):
+                return jsonify({"error": "password must be a string or null"}), 400
+            password = password.strip()
+            if not (
+                GALLERY_PASSWORD_MIN_LENGTH
+                <= len(password)
+                <= GALLERY_PASSWORD_MAX_LENGTH
+            ):
+                error = (
+                    f"Gallery password must be between {GALLERY_PASSWORD_MIN_LENGTH}"
+                    f" and {GALLERY_PASSWORD_MAX_LENGTH} characters"
+                )
+                return jsonify({"error": error}), 400
+        library.set_password(password)
 
     if "watermark_scale" in data:
         scale = data["watermark_scale"]

@@ -32,3 +32,20 @@ test("getApiErrorMessage still maps known messages", () => {
   const t = ((key: string) => key) as unknown as TFunction;
   assert.equal(getApiErrorMessage(new Error("Library not found"), t), "errors.libraryNotFound");
 });
+
+test("gallery password errors are translated", () => {
+  const t = ((key: string) => key) as unknown as TFunction;
+  const locked = Object.assign(new Error("Gallery password required"), {
+    code: "gallery_password_required",
+  });
+  assert.equal(getApiErrorMessage(locked, t), "errors.galleryPasswordRequired");
+  for (const [message, key] of [
+    ["Wrong gallery password", "errors.wrongGalleryPassword"],
+    ["Too many attempts. Please try again later.", "errors.tooManyAttempts"],
+    ["Password is required", "errors.passwordRequired"],
+    ["password must be a string or null", "errors.galleryPasswordInvalid"],
+    ["Gallery password must be between 6 and 128 characters", "errors.galleryPasswordLength"],
+  ]) {
+    assert.equal(getApiErrorMessage(new Error(message), t), key);
+  }
+});
