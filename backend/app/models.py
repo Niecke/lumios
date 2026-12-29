@@ -1,5 +1,5 @@
 from flask_sqlalchemy import SQLAlchemy
-from password_handler import hash_password, password_hasher
+from password_handler import hash_password, password_hasher, verify_password
 from argon2.exceptions import VerifyMismatchError
 from config import MIN_PASSWORD_LENGTH, SUBSCRIPTION_LIMITS
 from datetime import datetime, timedelta, timezone
@@ -157,6 +157,12 @@ class User(db.Model):
         return True
 
 
+# Gallery passwords are passed on by chat or on paper, so their rule is separate
+# from the account password (MIN_PASSWORD_LENGTH).
+GALLERY_PASSWORD_MIN_LENGTH = 6
+GALLERY_PASSWORD_MAX_LENGTH = 128
+
+
 class Library(db.Model):
     __table_args__ = (
         db.Index("ix_library_user_id_created_at", "user_id", "created_at"),
@@ -190,6 +196,8 @@ class Library(db.Model):
     public_upload_enabled = db.Column(
         db.Boolean, nullable=False, default=False, server_default=db.false()
     )
+    # Argon2id hash of the optional gallery password; NULL = no password
+    password_hash = db.Column(db.String(255), nullable=True)
     last_viewed_at = db.Column(db.DateTime, nullable=True)
     watermark_gcs_key = db.Column(db.String(512), nullable=True)
     cover_key = db.Column(db.String(512), nullable=True)
@@ -212,6 +220,27 @@ class Library(db.Model):
         "User", backref=db.backref("libraries", lazy="dynamic")
     )
 
+    @property
+    def has_password(self) -> bool:
+        return self.password_hash is not None
+
+    def set_password(self, password: str | None) -> None:
+        """Set the gallery password; None removes it."""
+        if password is None:
+            self.password_hash = None
+        else:
+            # surrogatepass: JSON can carry a lone surrogate, which must not be a 500
+            self.password_hash = hash_password(password.encode("utf-8", "surrogatepass"))
+
+    def verify_password(self, password: str) -> bool:
+        # No rehash on success: the customer cookies are bound to the hash, so a
+        # new one would lock out every visitor who is already in.
+        if self.password_hash is None:
+            return False
+        return verify_password(
+            password.encode("utf-8", "surrogatepass"), self.password_hash
+        )
+
     def to_dict(self):
         return {
             "id": self.id,
@@ -224,6 +253,7 @@ class Library(db.Model):
             "download_enabled": self.download_enabled,
             "is_private": self.is_private,
             "public_upload_enabled": self.public_upload_enabled,
+            "has_password": self.has_password,
             "watermark_gcs_key": self.watermark_gcs_key,
             "watermark_scale": self.watermark_scale,
             "watermark_position": self.watermark_position,

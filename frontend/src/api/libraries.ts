@@ -13,6 +13,7 @@ export interface Library {
   download_enabled: boolean;
   is_private: boolean;
   public_upload_enabled: boolean;
+  has_password: boolean;
   watermark_gcs_key: string | null;
   watermark_scale: number | null;
   watermark_position: string | null;
@@ -86,6 +87,7 @@ export const librariesApi = {
     download_enabled?: boolean;
     is_private?: boolean;
     public_upload_enabled?: boolean;
+    password?: string | null;
     watermark_scale?: number;
     watermark_position?: string;
   }) =>

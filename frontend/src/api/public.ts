@@ -37,14 +37,24 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const contentType = res.headers.get("content-type") ?? "";
   const data = contentType.includes("application/json") ? await res.json() : null;
   if (!res.ok) {
-    throw new Error(
-      (data as { error?: string } | null)?.error ?? `Request failed (${res.status})`
-    );
+    const body = data as { error?: string; code?: string } | null;
+    throw Object.assign(new Error(body?.error ?? `Request failed (${res.status})`), {
+      status: res.status,
+      code: body?.code,
+    });
   }
   return data as T;
 }
 
 export const publicApi = {
+  /** Sets the session cookie of a password-protected gallery. */
+  unlock: (libraryUuid: string, password: string): Promise<{ ok: boolean }> =>
+    apiFetch<{ ok: boolean }>(`/api/v1/public/libraries/${libraryUuid}/unlock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    }),
+
   /** `poll`: a refetch while uploaded photos are awaited, which the server does not count as a view. */
   getLibrary: (uuid: string, page = 1, pageSize = 20, poll = false): Promise<PublicLibraryPage> =>
     apiFetch<PublicLibraryPage>(
