@@ -213,6 +213,7 @@
     "privateLabel": "Private library",
     "privateOn": "Only you can access this library — share link is disabled",
     "privateOff": "Anyone with the link can view this library",
+    "privateOffPassword": "Viewing this library needs the link and the password",
     "uploadsLabel": "Allow visitor uploads",
     "uploadsOn": "Visitors can upload photos to this library",
     "uploadsOff": "Only you can upload photos",

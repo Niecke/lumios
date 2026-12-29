@@ -939,7 +939,7 @@ function LibrarySettingsOverlay({
               label: t("settings.privateLabel"),
               description: library.is_private
                 ? t("settings.privateOn")
-                : t("settings.privateOff"),
+                : t(library.has_password ? "settings.privateOffPassword" : "settings.privateOff"),
               checked: library.is_private,
               onChange: (v: boolean) => updateLibrary.mutate({ is_private: v }),
             },

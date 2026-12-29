@@ -213,6 +213,7 @@
     "privateLabel": "Private Galerie",
     "privateOn": "Nur Sie haben Zugriff auf diese Galerie — der Freigabe-Link ist deaktiviert",
     "privateOff": "Jeder mit dem Link kann diese Galerie ansehen",
+    "privateOffPassword": "Zum Ansehen dieser Galerie sind Link und Passwort nötig",
     "uploadsLabel": "Uploads durch Besucher erlauben",
     "uploadsOn": "Besucher können Fotos in diese Galerie hochladen",
     "uploadsOff": "Nur Sie können Fotos hochladen",
