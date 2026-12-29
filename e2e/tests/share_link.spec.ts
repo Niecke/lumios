@@ -550,6 +550,41 @@ test.describe("customer gallery downloads", () => {
     await context.close();
   });
 
+  test("dialog keeps the focus, returns it and fits a short screen", async ({ browser }) => {
+    const { context, page } = await open(browser, UA.android);
+    await page.setViewportSize({ width: 640, height: 240 });
+    const opener = page.locator("header a.btn[href$='/download']");
+    await opener.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog");
+    const close = dialog.getByRole("button", { name: "Schließen" });
+    const start = dialog.getByRole("link", { name: /ZIP herunterladen/ });
+    for (const [key, target] of [
+      ["Tab", close],
+      ["Tab", start],
+      ["Tab", close],
+      ["Shift+Tab", start],
+    ] as const) {
+      await page.keyboard.press(key);
+      await expect(target).toBeFocused();
+      await expect(target).toBeInViewport({ ratio: 1 });
+    }
+    await page.keyboard.press("Escape");
+    await expect(opener).toBeFocused();
+    await context.close();
+  });
+
+  test("the ZIP dialog closes once the download starts", async ({ browser }) => {
+    const { context, page } = await open(browser, UA.android);
+    await page.locator("header a.btn[href$='/download']").click();
+    const dialog = page.getByRole("dialog");
+    const download = page.waitForEvent("download");
+    await dialog.getByRole("link", { name: /ZIP herunterladen/ }).click();
+    await (await download).cancel();
+    await expect(dialog).toHaveCount(0);
+    await context.close();
+  });
+
   for (const width of [360, 412]) {
     test(`Android at ${width}px: the ZIP button explains first`, async ({ browser }) => {
       const { context, page } = await open(browser, UA.android, { width });

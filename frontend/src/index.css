@@ -888,6 +888,16 @@ body {
   z-index: 600;
 }
 
+/* Short landscape screens and enlarged text: scroll inside the dialog. */
+.dialog-overlay--download .dialog {
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+.dialog-overlay--download .dialog>* {
+  flex-shrink: 0;
+}
+
 @media (max-width: 600px) {
   .dialog-overlay--download .dialog__actions {
     flex-direction: column-reverse;

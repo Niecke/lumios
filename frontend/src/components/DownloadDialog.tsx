@@ -10,13 +10,24 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
   const titleId = useId();
   const ref = useRef<HTMLDivElement>(null);
 
+  // Focus moves into the dialog and goes back to the opener when it closes.
   useEffect(() => {
+    const opener = document.activeElement as HTMLElement | null;
     ref.current?.focus();
+    return () => opener?.focus();
   }, []);
 
   useEffect(() => {
     function handleKey(e: KeyboardEvent) {
       if (e.key === "Escape") onClose();
+      if (e.key !== "Tab" || !ref.current) return;
+      // Tab stays inside: wrap at both ends instead of reaching the gallery behind.
+      const items = [...ref.current.querySelectorAll<HTMLElement>("a[href], button:not(:disabled), input")];
+      const index = items.indexOf(document.activeElement as HTMLElement);
+      const leaves = e.shiftKey ? index <= 0 : index === -1 || index === items.length - 1;
+      if (!leaves) return;
+      e.preventDefault();
+      items[e.shiftKey ? items.length - 1 : 0]?.focus();
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
@@ -146,7 +157,8 @@ export function ZipDownloadDialog({
         <button className="btn btn-text" onClick={onClose}>
           {t("common.close")}
         </button>
-        <a className="btn btn-contained" href={href}>
+        {/* Closed after the click, so the link is still there when the browser follows it. */}
+        <a className="btn btn-contained" href={href} onClick={() => setTimeout(onClose, 0)}>
           <span className="material-icons" style={{ fontSize: 18 }}>download</span>
           {t("public.zipHelp.start")}
         </a>
