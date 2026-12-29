@@ -100,6 +100,7 @@ lumios/
 │   └── package.json
 ├── landingpage/              # Static landing page (nginx container)
 ├── charts/lumios/            # Helm chart (published as OCI chart on release)
+├── docs/                     # Notes outside this guide (scaling-ideas.md)
 ├── deploy/                   # Flux GitOps manifests for production and staging on the Talos cluster (see deploy/README.md)
 ├── e2e/                      # Playwright end-to-end tests (run by e2e-tests.yml)
 ├── cloudflare-waf-rules.md   # Cloudflare WAF rule documentation
@@ -109,7 +110,8 @@ lumios/
 ├── scripts/pentest.sh        # up/down/reset/seed/status for the pentest target
 ├── docker-compose.yml        # Local dev: backend, workers, frontend, landingpage, postgres, redis, s3 (Versity Gateway), jaeger
 ├── CLAUDE.md                 # This file
-└── TODO.md                   # Contains the next steps
+├── FEATURES.md               # User-facing features per role (keep in sync, see Git & CI/CD)
+└── README.md                 # Product description and local development
 ```
 
 ---
@@ -782,6 +784,10 @@ Image tagging: PR → `ci-<head_sha40>`, merge to `main` → `sha-<main_sha7>`, 
 PRs are squash-merged, so the **PR title** is the commit release-please reads (`feat:` → minor, `fix:` → patch, `feat!:` → major; `chore`, `docs`, `ci`, … → no release). Never bump versions or edit `CHANGELOG.md` by hand: release-please owns `.release-please-manifest.json`, `backend/pyproject.toml`, `backend/uv.lock` and `charts/lumios/Chart.yaml`.
 
 Optional secrets: `RELEASE_PLEASE_TOKEN` (PAT; without it the release PR and tag do not trigger further workflows) and `DEPLOY_KEY` (deploy key used by `promote.yml`/`release.yml` to push deploy commits to a protected `main`). Both live as secrets of the GitHub Environment `release`, not as repository secrets; the environment admits only `main` and `v*` tags, so a run from another branch cannot read them. The `release-please`, `promote` and `release` jobs set `environment: release`. Setup: `deploy/README.md`.
+
+### Keep FEATURES.md in sync
+
+A PR that adds, changes or removes something a photographer, customer or admin can see or do updates `FEATURES.md` in the same PR. Internal changes do not.
 
 ### Git Hash
 The short git hash is injected at build time and available everywhere:
