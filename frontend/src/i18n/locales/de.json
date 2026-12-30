@@ -262,6 +262,31 @@
     "empty": "In dieser Galerie sind noch keine Fotos.",
     "finishFailed": "Die Auswahl konnte nicht abgeschlossen werden",
     "likeFailed": "Die Auswahl konnte nicht gespeichert werden. Bitte versuchen Sie es erneut.",
+    "inApp": {
+      "title": "Hinweis zum Herunterladen",
+      "ios": "Downloads funktionieren in dieser App oft nicht. Kopieren Sie den Link und öffnen Sie ihn in Safari.",
+      "android": "Downloads funktionieren in dieser App oft nicht. Kopieren Sie den Link und öffnen Sie ihn in Chrome.",
+      "copy": "Link kopieren",
+      "link": "Link zur Galerie"
+    },
+    "savePhoto": {
+      "title": "Foto speichern",
+      "preparing": "Wird vorbereitet…",
+      "shareIos": "In „Fotos“ sichern",
+      "shareAndroid": "In Fotos sichern oder teilen",
+      "iosNext": "Wählen Sie im nächsten Schritt „Bild sichern“.",
+      "androidNext": "Wählen Sie im nächsten Schritt, wo das Foto gespeichert werden soll.",
+      "unavailable": "Laden Sie das Foto als Datei herunter.",
+      "asFile": "Als Datei herunterladen"
+    },
+    "zipHelp": {
+      "title": "Alle herunterladen",
+      "ios": "Sie erhalten eine ZIP-Datei. Sie liegt in der App „Dateien“ unter „Downloads“. Tippen Sie darauf, um einen Ordner mit den Fotos zu erstellen.",
+      "android": "Sie erhalten eine ZIP-Datei. Öffnen Sie die App „Dateien“ und dort „Downloads“. Tippen Sie auf die ZIP-Datei und wählen Sie „Extrahieren“.",
+      "inAppIos": "Öffnen Sie die Galerie zuerst in Safari.",
+      "inAppAndroid": "Öffnen Sie die Galerie zuerst in Chrome.",
+      "start": "ZIP herunterladen"
+    },
     "lockedTitle": "Passwort erforderlich",
     "lockedText": "Diese Galerie ist durch ein Passwort geschützt.",
     "unlock": "Galerie öffnen",

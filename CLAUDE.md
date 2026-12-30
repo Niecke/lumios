@@ -91,7 +91,7 @@ lumios/
 ├── frontend/                 # React SPA (TanStack Router file-based routing)
 │   ├── src/
 │   │   ├── api/              # API client modules (auth, images, libraries, etc.)
-│   │   ├── components/       # AppBar, CookieBanner, FeedbackWidget, LanguageSwitcher, UploadWidget
+│   │   ├── components/       # AppBar, CookieBanner, DownloadDialog, FeedbackWidget, InAppBrowserHint, LanguageSwitcher, UploadWidget
 │   │   ├── uploads/          # App-level upload queue: store + provider, survives page changes
 │   │   ├── i18n/             # i18next setup (index.ts) + locales/de.json, locales/en.json
 │   │   ├── routes/           # File-based routes (TanStack Router): __root, index, login, register, activate, account, support, library.$libraryUuid
@@ -442,6 +442,8 @@ f"photos/{photographer_id}/{library_id}/uploads/{uuid}.{ext}"      # video stagi
 # - Image uploads: Flask receives multipart, validates, then streams to S3
 # - Video uploads: browser PUTs directly to S3 via presigned URL (see Video Uploads)
 ```
+
+The customer gallery's "Save to Photos" dialog (phones) `fetch`es the photo's `download_url` from the bucket, so the bucket CORS rule must allow `GET` besides `PUT` (see `deploy/README.md`, "CORS on the bucket"); without it only the plain download link is offered.
 
 ### Upload validation (images)
 1. MIME type must be `image/jpeg`, `image/png` or `image/webp` — reject everything else (videos have their own list, see Video Uploads); at most 20 MB and `MAX_IMAGE_PIXELS` (64 MP) width × height, see item 5

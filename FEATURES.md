@@ -76,6 +76,10 @@ the plan; there is no payment in the app.
 - If downloads are allowed: single files, or everything as a ZIP. Photos come as
   the watermarked preview unless the photographer turned on "Use originals as
   preview"; videos are always the original file.
+- On a phone, downloading a photo offers the share sheet ("Save to Photos")
+  or a file download, and the ZIP button first explains where the file lands.
+  Inside an app's browser (Instagram, Facebook, …) a hint offers to copy the
+  link for Safari or Chrome.
 - If visitor uploads are allowed: adds own photos and videos. The upload area is
   gone once the selection is finished.
 

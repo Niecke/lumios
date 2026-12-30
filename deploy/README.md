@@ -434,8 +434,12 @@ rolls the backend and the worker pods on the next reconcile.
 The browser PUTs the video straight to a presigned URL on
 `S3_PUBLIC_ENDPOINT_URL`, so the bucket needs a CORS rule that allows `PUT` and
 the `Content-Type` header from the frontend origin. Without it the browser's
-preflight fails and no upload starts. It is a bucket setting at the storage
-provider: nothing in the cluster, this repository or Terraform configures it.
+preflight fails and no upload starts. The rule also needs `GET`: on phones the
+customer gallery's share button ("Save to Photos") fetches the photo from the
+bucket. Without it customers only get the plain download link. It is a bucket
+setting at the storage provider: nothing in the cluster, this repository or
+Terraform configures it. `put-bucket-cors` replaces the whole configuration, so
+always keep both methods.
 
 Check the current Hetzner Object Storage documentation for CORS support before
 relying on this. The S3 API route works with any S3 tool; the Hetzner Console
@@ -446,7 +450,7 @@ cat > cors.json <<'EOF2'
 {
   "CORSRules": [{
     "AllowedOrigins": ["https://app.lumios.at", "https://lumios-app.niecke-it.de"],
-    "AllowedMethods": ["PUT"],
+    "AllowedMethods": ["GET", "PUT"],
     "AllowedHeaders": ["Content-Type"],
     "MaxAgeSeconds": 3600
   }]
@@ -469,6 +473,11 @@ curl -si -X OPTIONS "https://<region>.your-objectstorage.com/lumios-prod/cors-te
   -H "Origin: https://app.lumios.at" \
   -H "Access-Control-Request-Method: PUT" \
   -H "Access-Control-Request-Headers: content-type" | head -20
+
+# The same for GET (share button of the customer gallery)
+curl -si -X OPTIONS "https://<region>.your-objectstorage.com/lumios-prod/cors-test" \
+  -H "Origin: https://app.lumios.at" \
+  -H "Access-Control-Request-Method: GET" | head -20
 ```
 
 #### Switching it on in production
