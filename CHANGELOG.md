@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.11.0](https://github.com/Niecke/lumios/compare/v0.10.0...v0.11.0) (2026-12-30)
+
+
+### Features
+
+* **gallery:** guide customers through downloading on phones and in in-app browsers ([#875](https://github.com/Niecke/lumios/issues/875)) ([2c6104a](https://github.com/Niecke/lumios/commit/2c6104a453188d8ee01b115a7efd9799c587b9d1))
+* **gallery:** optional password per gallery ([#874](https://github.com/Niecke/lumios/issues/874)) ([ebe5e8a](https://github.com/Niecke/lumios/commit/ebe5e8a0d507e3b7660a510947634dda89bd5ab0))
+
+
+### Bug Fixes
+
+* **deps:** update dependency authlib to v1.10.0 ([#849](https://github.com/Niecke/lumios/issues/849)) ([25d651e](https://github.com/Niecke/lumios/commit/25d651eae3f74124c4d76560f81afc257b54ef2a))
+* **deps:** update dependency boto3 to v1.44.23 ([#814](https://github.com/Niecke/lumios/issues/814)) ([ca0909d](https://github.com/Niecke/lumios/commit/ca0909dab47c3a6fdd872f721211c53ffb5c310f))
+* **deps:** update dependency boto3 to v1.45.2 ([#847](https://github.com/Niecke/lumios/issues/847)) ([e205e9e](https://github.com/Niecke/lumios/commit/e205e9e43958fb31af1ee2438cf603884c8b051f))
+* **deps:** update dependency boto3 to v1.45.8 ([#856](https://github.com/Niecke/lumios/issues/856)) ([43ea28d](https://github.com/Niecke/lumios/commit/43ea28d99d4d83e0688f78022b957965c36fb598))
+* **deps:** update dependency cryptography to v51.0.1 ([#811](https://github.com/Niecke/lumios/issues/811)) ([5026e4c](https://github.com/Niecke/lumios/commit/5026e4c692aef63f6b94bc43fc8fb9b494cdc18a))
+* **deps:** update dependency prometheus-client to v0.27.0 ([#848](https://github.com/Niecke/lumios/issues/848)) ([f3fecff](https://github.com/Niecke/lumios/commit/f3fecff6408dce5901183aa4ca2b32bfb90d9f6f))
+* **deps:** update dependency psycopg to v3.3.10 ([#831](https://github.com/Niecke/lumios/issues/831)) ([3508cac](https://github.com/Niecke/lumios/commit/3508cac9a44e57876873abe8af4d4148b0b3ad1a))
+* **deps:** update dependency psycopg to v3.3.11 ([#888](https://github.com/Niecke/lumios/issues/888)) ([926ac2a](https://github.com/Niecke/lumios/commit/926ac2a750d0cc5d8d8ae04b77009c493ecdd42f))
+* **deps:** update dependency redis to v8.2.1 ([#846](https://github.com/Niecke/lumios/issues/846)) ([60c985b](https://github.com/Niecke/lumios/commit/60c985ba65b167fe2b321837515fddb944a0f172))
+* **deps:** update dependency sentry-sdk to v3.1.0 ([#836](https://github.com/Niecke/lumios/issues/836)) ([706f6d5](https://github.com/Niecke/lumios/commit/706f6d5d6c1ebfa08d000933ed3fd6829f7ad725))
+* **deps:** update opentelemetry ([#813](https://github.com/Niecke/lumios/issues/813)) ([bf63a64](https://github.com/Niecke/lumios/commit/bf63a64396fbefe1331a100a01a4e0e8cea8af52))
+
 ## [0.10.0](https://github.com/Niecke/lumios/compare/v0.9.1...v0.10.0) (2026-12-06)
 
 
