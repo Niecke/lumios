@@ -39,6 +39,13 @@
       "groupName": "opentelemetry"
     },
     {
+      "description": "The OpenTelemetry instrumentation packages only publish beta versions (e.g. 0.67b2). By default Renovate does not offer a beta of a newer minor line, so the opentelemetry group would bump the core alone and uv could not resolve it.",
+      "matchPackageNames": [
+        "opentelemetry-instrumentation-*"
+      ],
+      "ignoreUnstable": false
+    },
+    {
       "description": "Digest-only updates of already-pinned images carry no new version, so the age gate does not apply.",
       "matchUpdateTypes": [
         "digest",
